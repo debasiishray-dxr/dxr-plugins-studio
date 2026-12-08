@@ -31,6 +31,12 @@ jobs:
       - name: Make Gradle executable
         run: chmod +x ./gradlew
 
+      - name: Decode debug keystore
+        run: |
+          test -s debug.keystore.base64
+          base64 --decode debug.keystore.base64 > debug.keystore
+          test -s debug.keystore
+
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug
 
@@ -41,4 +47,3 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
-          
