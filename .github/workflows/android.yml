@@ -34,3 +34,4 @@ jobs:
           git ls-files | grep -i 'debug.keystore' || true
           echo "Searching repository..."
           find . -type f -iname '*debug*keystore*' -print
+          
