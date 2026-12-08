@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">DXR Plugin Studio</string>
+    <string name="studio_developer">DXR Studios</string>
+    <string name="studio_version">v0.1.0 Alpha</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_plugins">Plugins</string>
+    <string name="nav_instruments">Instruments</string>
+    <string name="nav_midi_studio">MIDI Studio</string>
+    <string name="nav_settings">Settings</string>
+    <string name="action_import_plugin">Import File</string>
+    <string name="action_virtual_keyboard">Virtual Keyboard</string>
+    <string name="action_midi_workspace">MIDI Workspace</string>
+    <string name="engine_status_title">Audio Engine</string>
+    <string name="plugin_scanner_notice">Static header scanner only. Unknown binaries (DLL/VST3) are never executed.</string>
+</resources>

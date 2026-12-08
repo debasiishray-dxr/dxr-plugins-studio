@@ -1,0 +1,6 @@
+{
+  "name": "DXR Plugin Studio",
+  "description": "Standalone native Android virtual instrument workstation, WAV sample playback engine, MIDI studio, and audio plugin compatibility scanner by DXR Studios.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

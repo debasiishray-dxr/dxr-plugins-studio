@@ -1,0 +1,476 @@
+package studio.dxr.pluginstudio.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Piano
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Piano
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import studio.dxr.pluginstudio.data.PluginEntity
+import studio.dxr.pluginstudio.model.AppDestination
+import studio.dxr.pluginstudio.ui.screens.HomeScreen
+import studio.dxr.pluginstudio.ui.screens.InstrumentsScreen
+import studio.dxr.pluginstudio.ui.screens.MidiStudioScreen
+import studio.dxr.pluginstudio.ui.screens.MixerScreen
+import studio.dxr.pluginstudio.ui.screens.PluginsScreen
+import studio.dxr.pluginstudio.ui.screens.SettingsScreen
+import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
+import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
+import studio.dxr.pluginstudio.ui.theme.StudioBorderSubtle
+import studio.dxr.pluginstudio.ui.theme.StudioNavyDeep
+import studio.dxr.pluginstudio.ui.theme.StudioObsidian
+import studio.dxr.pluginstudio.ui.theme.StudioTextSecondary
+import studio.dxr.pluginstudio.viewmodel.StudioViewModel
+
+private data class NavTabSpec(
+    val destination: AppDestination,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+)
+
+private val StudioNavTabs = listOf(
+    NavTabSpec(AppDestination.HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home),
+    NavTabSpec(AppDestination.PLUGINS, "Plugins", Icons.Filled.Extension, Icons.Outlined.Extension),
+    NavTabSpec(AppDestination.INSTRUMENTS, "Instruments", Icons.Filled.Piano, Icons.Outlined.Piano),
+    NavTabSpec(AppDestination.MIDI_STUDIO, "MIDI", Icons.Filled.Tune, Icons.Outlined.Tune),
+    NavTabSpec(AppDestination.SETTINGS, "Settings", Icons.Filled.Settings, Icons.Outlined.Settings)
+)
+
+@Composable
+fun DxrStudioApp(viewModel: StudioViewModel) {
+    var currentDestination by rememberSaveable { mutableStateOf(AppDestination.HOME) }
+    var previousNonMixerDestination by rememberSaveable { mutableStateOf(AppDestination.HOME) }
+    var pendingExportSourceWav by remember { mutableStateOf<PluginEntity?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val engineState by viewModel.engineState.collectAsStateWithLifecycle()
+    val mixerConfig by viewModel.mixerConfig.collectAsStateWithLifecycle()
+    val mixerMeters by viewModel.mixerMeters.collectAsStateWithLifecycle()
+    val isExportingWav by viewModel.isExportingWav.collectAsStateWithLifecycle()
+    val lastWavExportReport by viewModel.lastWavExportReport.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val recentInstrumentIds by viewModel.recentInstrumentIds.collectAsStateWithLifecycle()
+    val allPlugins by viewModel.allPlugins.collectAsStateWithLifecycle()
+    val filteredPlugins by viewModel.filteredPlugins.collectAsStateWithLifecycle()
+    val playableWavs by viewModel.playableWavs.collectAsStateWithLifecycle()
+    val presets by viewModel.allPresets.collectAsStateWithLifecycle()
+    val projects by viewModel.allProjects.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val pluginFilter by viewModel.pluginFilter.collectAsStateWithLifecycle()
+    val pluginSort by viewModel.pluginSort.collectAsStateWithLifecycle()
+    val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    val instrumentState by viewModel.instrumentState.collectAsStateWithLifecycle()
+    val wavPlaybackState by viewModel.wavPlaybackState.collectAsStateWithLifecycle()
+    val midiState by viewModel.midiState.collectAsStateWithLifecycle()
+    val activeNotes by viewModel.activePressedNotes.collectAsStateWithLifecycle()
+    val midiSupported by viewModel.midiSupported.collectAsStateWithLifecycle()
+    val midiDevices by viewModel.midiDevices.collectAsStateWithLifecycle()
+    val lastMidiActivity by viewModel.lastMidiActivity.collectAsStateWithLifecycle()
+    val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+
+    LaunchedEffect(statusBanner) {
+        statusBanner?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearStatusBanner()
+        }
+    }
+
+    // Back press on Mixer returns to previous tab; on secondary tabs returns cleanly to Home
+    BackHandler(enabled = currentDestination != AppDestination.HOME) {
+        currentDestination = if (currentDestination == AppDestination.MIXER) {
+            previousNonMixerDestination
+        } else {
+            AppDestination.HOME
+        }
+    }
+
+    fun openMixer() {
+        if (currentDestination != AppDestination.MIXER) {
+            previousNonMixerDestination = currentDestination
+        }
+        currentDestination = AppDestination.MIXER
+    }
+
+    // SAF launcher for importing one or multiple plugins & samples (.wav, .sf2, .sfz, .dll, .vst3, .so)
+    val pluginSafLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importPluginUris(uris)
+            currentDestination = AppDestination.PLUGINS
+        }
+    }
+
+    // SAF directory tree launcher for inspecting .vst3 bundle folders without executing any binary
+    val bundleTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        treeUri?.let {
+            viewModel.importBundleTreeUri(it)
+            currentDestination = AppDestination.PLUGINS
+        }
+    }
+
+    // SAF launcher for importing .mid Standard MIDI Files
+    val midiImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let { viewModel.importMidiFile(it) }
+    }
+
+    // SAF launcher for exporting .mid Standard MIDI Files
+    val midiExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/midi")
+    ) { uri ->
+        uri?.let { viewModel.exportMidiFile(it) }
+    }
+
+    // SAF launcher for exporting 16-bit Stereo PCM .wav (MIDI Sequence Bounce)
+    val wavSequenceExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/wav")
+    ) { uri ->
+        uri?.let { viewModel.exportMidiSequenceToWav(it) }
+    }
+
+    // SAF launcher for exporting Mixer-processed 16-bit Stereo PCM .wav from a supported WAV source
+    val wavProcessedExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/wav")
+    ) { uri ->
+        val src = pendingExportSourceWav
+        pendingExportSourceWav = null
+        if (uri != null && src != null) {
+            viewModel.exportProcessedWavToUri(src, uri)
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(StudioObsidian)
+    ) {
+        val useNavigationRail = maxWidth >= 720.dp
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = StudioObsidian,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            bottomBar = {
+                if (!useNavigationRail) {
+                    NavigationBar(
+                        containerColor = StudioNavyDeep,
+                        tonalElevation = 0.dp
+                    ) {
+                        StudioNavTabs.forEach { tab ->
+                            val selected = currentDestination == tab.destination
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { currentDestination = tab.destination },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = tab.label
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = tab.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                },
+                                modifier = Modifier.testTag("nav_${tab.destination.route}"),
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = ElectricBlueBright,
+                                    selectedTextColor = ElectricBlueBright,
+                                    indicatorColor = ElectricBlueContainer,
+                                    unselectedIconColor = StudioTextSecondary,
+                                    unselectedTextColor = StudioTextSecondary
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useNavigationRail) {
+                    NavigationRail(
+                        containerColor = StudioNavyDeep,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .windowInsetsPadding(WindowInsets(0))
+                    ) {
+                        StudioNavTabs.forEach { tab ->
+                            val selected = currentDestination == tab.destination
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { currentDestination = tab.destination },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = tab.label
+                                    )
+                                },
+                                label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("nav_rail_${tab.destination.route}"),
+                                colors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = ElectricBlueBright,
+                                    selectedTextColor = ElectricBlueBright,
+                                    indicatorColor = ElectricBlueContainer,
+                                    unselectedIconColor = StudioTextSecondary,
+                                    unselectedTextColor = StudioTextSecondary
+                                )
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(1.dp)
+                            .background(StudioBorderSubtle)
+                    )
+                }
+
+                Crossfade(
+                    targetState = currentDestination,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "studio_section_crossfade",
+                    modifier = Modifier.weight(1f)
+                ) { destination ->
+                    when (destination) {
+                        AppDestination.HOME -> HomeScreen(
+                            engineState = engineState,
+                            wavPlaybackState = wavPlaybackState,
+                            recentInstrumentIds = recentInstrumentIds,
+                            recentProjects = projects,
+                            pluginCount = allPlugins.size,
+                            supportedPluginCount = playableWavs.size,
+                            onOpenVirtualKeyboard = { currentDestination = AppDestination.INSTRUMENTS },
+                            onImportPluginClick = { pluginSafLauncher.launch(arrayOf("*/*")) },
+                            onOpenMidiStudio = { currentDestination = AppDestination.MIDI_STUDIO },
+                            onOpenMixer = { openMixer() },
+                            onSelectInstrument = { spec ->
+                                viewModel.selectInstrument(spec)
+                                currentDestination = AppDestination.INSTRUMENTS
+                            },
+                            onOpenProject = { project ->
+                                viewModel.loadProject(project)
+                                currentDestination = AppDestination.MIDI_STUDIO
+                            },
+                            onToggleEngine = { viewModel.toggleAudioEngine() },
+                            onRestartEngine = { viewModel.restartAudioEngine() },
+                            onMasterVolumeChange = { viewModel.updateMasterVolume(it) },
+                            onToggleWavPlayPause = { viewModel.toggleWavPlayPause() },
+                            onStopWavPlayback = { viewModel.stopWavPlayback() },
+                            onWavVolumeChange = { viewModel.setWavPlayerVolume(it) }
+                        )
+
+                        AppDestination.PLUGINS -> PluginsScreen(
+                            allPlugins = allPlugins,
+                            filteredPlugins = filteredPlugins,
+                            searchQuery = searchQuery,
+                            activeFilter = pluginFilter,
+                            activeSort = pluginSort,
+                            isScanning = isScanning,
+                            wavPlaybackState = wavPlaybackState,
+                            onSearchChange = { viewModel.updateSearchQuery(it) },
+                            onFilterChange = { viewModel.updatePluginFilter(it) },
+                            onSortChange = { viewModel.updatePluginSort(it) },
+                            onImportFileClick = { pluginSafLauncher.launch(arrayOf("*/*")) },
+                            onInspectBundleClick = { bundleTreeLauncher.launch(null) },
+                            onToggleFavorite = { viewModel.togglePluginFavorite(it) },
+                            onPreviewWav = { viewModel.previewWavPlugin(it) },
+                            onToggleWavPlayPause = { viewModel.toggleWavPlayPause() },
+                            onStopWavPlayback = { viewModel.stopWavPlayback() },
+                            onWavVolumeChange = { viewModel.setWavPlayerVolume(it) },
+                            onLoadInSampler = { plugin ->
+                                viewModel.loadWavIntoSampler(plugin, switchToSampler = true)
+                                currentDestination = AppDestination.INSTRUMENTS
+                            },
+                            onDeletePlugin = { viewModel.deletePlugin(it) }
+                        )
+
+                        AppDestination.INSTRUMENTS -> InstrumentsScreen(
+                            instrumentState = instrumentState,
+                            engineState = engineState,
+                            wavPlaybackState = wavPlaybackState,
+                            presets = presets,
+                            wavSamples = playableWavs,
+                            midiDevices = midiDevices,
+                            activeNotes = activeNotes,
+                            showKeyLabels = settings.showKeyLabels,
+                            onSelectInstrument = { viewModel.selectInstrument(it) },
+                            onMasterVolumeChange = { viewModel.updateMasterVolume(it) },
+                            onVolumeChange = { viewModel.updateInstrumentVolume(it) },
+                            onPanChange = { viewModel.updateInstrumentPan(it) },
+                            onAdsrChange = { viewModel.updateAdsr(it) },
+                            onPitchBendChange = { viewModel.updatePitchBend(it) },
+                            onModWheelChange = { viewModel.updateModWheel(it) },
+                            onStepPreset = { viewModel.stepPreset(it) },
+                            onResetPreset = { viewModel.resetToActivePreset() },
+                            onApplyPreset = { viewModel.applyPreset(it) },
+                            onSavePreset = { viewModel.saveCurrentAsPreset(it) },
+                            onDeletePreset = { viewModel.deletePreset(it) },
+                            onToggleAudioEngine = { viewModel.toggleAudioEngine() },
+                            onOpenMixer = { openMixer() },
+                            onPreviewWav = { viewModel.previewWavPlugin(it) },
+                            onToggleWavPlayPause = { viewModel.toggleWavPlayPause() },
+                            onStopWavPlayback = { viewModel.stopWavPlayback() },
+                            onWavVolumeChange = { viewModel.setWavPlayerVolume(it) },
+                            onLoadWavSampler = { viewModel.loadWavIntoSampler(it, switchToSampler = true) },
+                            onImportWavClick = { pluginSafLauncher.launch(arrayOf("audio/wav", "audio/x-wav", "*/*")) },
+                            onNoteOn = { note, vel -> viewModel.triggerNoteOn(note, vel, allowMidiRecord = false) },
+                            onNoteOff = { note -> viewModel.triggerNoteOff(note) },
+                            onOctaveShift = { viewModel.shiftKeyboardOctave(it) },
+                            onSelectOctave = { viewModel.selectKeyboardOctave(it) },
+                            onOctaveCountChange = { viewModel.updateInstrumentKeyboardOctaveCount(it) },
+                            onVelocityModeChange = { viewModel.updateInstrumentVelocityMode(it) },
+                            onFixedVelocityChange = { viewModel.updateInstrumentFixedVelocity(it) }
+                        )
+
+                        AppDestination.MIDI_STUDIO -> MidiStudioScreen(
+                            midiState = midiState,
+                            engineState = engineState,
+                            activeInstrumentName = instrumentState.selectedInstrument.name,
+                            projects = projects,
+                            activeNotes = activeNotes,
+                            midiSupported = midiSupported,
+                            midiDevices = midiDevices,
+                            lastMidiActivity = lastMidiActivity,
+                            showKeyLabels = settings.showKeyLabels,
+                            onTogglePlay = { viewModel.togglePlayback() },
+                            onToggleLoop = { viewModel.toggleLoop() },
+                            onToggleRecord = { viewModel.toggleRecording() },
+                            onToggleMetronome = { viewModel.toggleMetronome() },
+                            onBpmChange = { viewModel.updateBpm(it) },
+                            onQuantizationChange = { viewModel.updateQuantization(it) },
+                            onQuantizeAll = { viewModel.quantizeAllNotes() },
+                            onStepCountChange = { viewModel.updateStepCount(it) },
+                            onRollOctaveShift = { viewModel.shiftRollOctave(it) },
+                            onKeyboardOctaveCountChange = { viewModel.updateMidiKeyboardOctaveCount(it) },
+                            onVelocityModeChange = { viewModel.updateMidiVelocityMode(it) },
+                            onFixedVelocityChange = { viewModel.updateMidiFixedVelocity(it) },
+                            onPlaceOrSelectNote = { note, step -> viewModel.placeOrSelectMidiNote(note, step) },
+                            onSelectNote = { viewModel.selectMidiNote(it) },
+                            onMoveNote = { id, pitch, step -> viewModel.moveMidiNote(id, pitch, step) },
+                            onResizeNote = { id, dur -> viewModel.resizeMidiNote(id, dur) },
+                            onNudgeSelectedNote = { dStep, dPitch -> viewModel.nudgeSelectedMidiNote(dStep, dPitch) },
+                            onVelocityChange = { viewModel.updateSelectedNoteVelocity(it) },
+                            onDurationChange = { viewModel.updateSelectedNoteDuration(it) },
+                            onDeleteSelectedNote = { viewModel.deleteSelectedNote() },
+                            onClearAll = { viewModel.clearAllMidiNotes() },
+                            onSaveProject = { viewModel.saveCurrentProject() },
+                            onCreateProject = { viewModel.createNewProject(it) },
+                            onLoadProject = { viewModel.loadProject(it) },
+                            onImportMidiClick = { midiImportLauncher.launch(arrayOf("audio/midi", "audio/x-midi", "*/*")) },
+                            onExportMidiClick = {
+                                val safeName = midiState.projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                                midiExportLauncher.launch("${safeName}.mid")
+                            },
+                            onRefreshMidiDevices = { viewModel.refreshMidiDevices() },
+                            onToggleAudioEngine = { viewModel.toggleAudioEngine() },
+                            onKeyboardNoteOn = { note, vel -> viewModel.triggerNoteOn(note, vel, allowMidiRecord = true) },
+                            onKeyboardNoteOff = { note -> viewModel.triggerNoteOff(note) }
+                        )
+
+                        AppDestination.MIXER -> MixerScreen(
+                            mixerConfig = mixerConfig,
+                            meters = mixerMeters,
+                            engineState = engineState,
+                            activeInstrumentName = instrumentState.selectedInstrument.name,
+                            activeSequenceName = midiState.projectName,
+                            activeSequenceNoteCount = midiState.notes.size,
+                            activeSequenceBpm = midiState.bpm,
+                            isSequencePlaying = midiState.isPlaying,
+                            playableWavs = playableWavs,
+                            isExportingWav = isExportingWav,
+                            lastExportReport = lastWavExportReport,
+                            onBackClick = { currentDestination = previousNonMixerDestination },
+                            onToggleAudioEngine = { viewModel.toggleAudioEngine() },
+                            onToggleSequencePlay = { viewModel.togglePlayback() },
+                            onUpdateMixer = { viewModel.updateMixerConfig(it) },
+                            onMasterVolumeChange = { viewModel.updateMasterVolume(it) },
+                            onResetClipIndicators = { viewModel.resetMixerClipIndicators() },
+                            onExportSequenceWavClick = {
+                                val safeName = midiState.projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                                wavSequenceExportLauncher.launch("${safeName}_mix.wav")
+                            },
+                            onExportProcessedWavClick = { wav ->
+                                pendingExportSourceWav = wav
+                                val base = wav.name.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                                wavProcessedExportLauncher.launch("${base}_mixed.wav")
+                            }
+                        )
+
+                        AppDestination.SETTINGS -> SettingsScreen(
+                            settings = settings,
+                            engineState = engineState,
+                            midiSupported = midiSupported,
+                            midiDevices = midiDevices,
+                            onMasterVolumeChange = { viewModel.updateMasterVolume(it) },
+                            onSampleRateChange = { viewModel.updateSampleRate(it) },
+                            onBufferFramesChange = { viewModel.updateBufferFrames(it) },
+                            onMetronomeVolumeChange = { viewModel.updateMetronomeVolume(it) },
+                            onDefaultOctaveChange = { viewModel.updateDefaultOctave(it) },
+                            onShowKeyLabelsChange = { viewModel.updateShowKeyLabels(it) },
+                            onPauseInBackgroundChange = { viewModel.updatePauseInBackground(it) },
+                            onRestartEngine = { viewModel.restartAudioEngine() },
+                            onRefreshMidi = { viewModel.refreshMidiDevices() }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
