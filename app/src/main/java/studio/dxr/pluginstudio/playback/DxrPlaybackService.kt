@@ -19,7 +19,10 @@ import android.media.session.PlaybackState
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
+import studio.dxr.pluginstudio.audio.WavAudioPlayerController
+import kotlin.math.abs
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
@@ -58,6 +61,29 @@ class DxrPlaybackService : Service() {
 
     private var isInForeground = false
     private var noisyReceiverRegistered = false
+
+    private data class NotificationVisualKey(
+        val title: String,
+        val subtitle: String,
+        val isPlaying: Boolean,
+        val isPaused: Boolean,
+        val isSessionActive: Boolean
+    )
+
+    private data class MediaMetadataKey(
+        val title: String,
+        val subtitle: String,
+        val durationMs: Long,
+        val isSeekable: Boolean
+    )
+
+    private var lastNotificationKey: NotificationVisualKey? = null
+    private var lastMetadataKey: MediaMetadataKey? = null
+    private var lastPublishedIsPlaying: Boolean? = null
+    private var lastPublishedIsPaused: Boolean? = null
+    private var lastPublishedIsSeekable: Boolean? = null
+    private var lastPublishedPositionMs: Long = -1L
+    private var lastPublishedElapsedRealtimeMs: Long = 0L
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -175,6 +201,15 @@ class DxrPlaybackService : Service() {
                     playbackHost.stopAllPlaybackFromUser()
                     stopForegroundAndShutdown()
                 }
+
+                override fun onSeekTo(pos: Long) {
+                    val current = playbackHost.playbackSessionState.value
+                    if (!current.isSeekable) return
+                    val clamped = WavAudioPlayerController.clampSeekPositionMs(pos, current.durationMs)
+                    playbackHost.seekTo(clamped)
+                    // Immediately reflect sought position to Android SystemUI scrubber without restarting service
+                    updateMediaSession(current.copy(positionMs = clamped), force = true)
+                }
             })
             isActive = true
         }
@@ -185,16 +220,33 @@ class DxrPlaybackService : Service() {
             playbackHost.playbackSessionState.collectLatest { state ->
                 updateMediaSession(state)
 
+                val visualKey = NotificationVisualKey(
+                    title = state.title,
+                    subtitle = state.subtitle,
+                    isPlaying = state.isPlaying,
+                    isPaused = state.isPaused,
+                    isSessionActive = state.isSessionActive
+                )
+
                 when {
                     state.isPlaying -> {
                         if (isInForeground) {
-                            notificationManager.notify(NOTIFICATION_ID, buildMediaNotification(state))
+                            if (visualKey != lastNotificationKey) {
+                                try {
+                                    notificationManager.notify(NOTIFICATION_ID, buildMediaNotification(state))
+                                    lastNotificationKey = visualKey
+                                } catch (e: SecurityException) {
+                                    Log.w(TAG, "Notification permission not granted for update: ${e.message}")
+                                }
+                            }
                         } else if (state.isForegroundServiceRunning) {
                             promoteToForeground(state)
                         }
                     }
                     state.isPaused && state.isSessionActive -> {
-                        handlePausedNotificationState(state)
+                        if (isInForeground || visualKey != lastNotificationKey) {
+                            handlePausedNotificationState(state)
+                        }
                     }
                     !state.isSessionActive && isInForeground -> {
                         stopForegroundAndShutdown()
@@ -205,7 +257,7 @@ class DxrPlaybackService : Service() {
     }
 
     private fun promoteToForeground(state: BackgroundPlaybackState) {
-        updateMediaSession(state)
+        updateMediaSession(state, force = true)
         val notification = buildMediaNotification(state)
         try {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -215,6 +267,13 @@ class DxrPlaybackService : Service() {
             }
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
             isInForeground = true
+            lastNotificationKey = NotificationVisualKey(
+                title = state.title,
+                subtitle = state.subtitle,
+                isPlaying = state.isPlaying,
+                isPaused = state.isPaused,
+                isSessionActive = state.isSessionActive
+            )
             playbackHost.setForegroundServiceRunning(true)
         } catch (e: Exception) {
             Log.w(TAG, "Unable to promote mediaPlayback foreground service: ${e.message}")
@@ -224,7 +283,7 @@ class DxrPlaybackService : Service() {
     }
 
     private fun handlePausedNotificationState(state: BackgroundPlaybackState) {
-        updateMediaSession(state)
+        updateMediaSession(state, force = true)
         if (isInForeground) {
             // Detach foreground status so paused notification remains visible & resumable, yet dismissible
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
@@ -233,6 +292,13 @@ class DxrPlaybackService : Service() {
         if (state.isSessionActive) {
             try {
                 notificationManager.notify(NOTIFICATION_ID, buildMediaNotification(state))
+                lastNotificationKey = NotificationVisualKey(
+                    title = state.title,
+                    subtitle = state.subtitle,
+                    isPlaying = state.isPlaying,
+                    isPaused = state.isPaused,
+                    isSessionActive = state.isSessionActive
+                )
             } catch (e: SecurityException) {
                 Log.w(TAG, "Notification permission not granted for paused update: ${e.message}")
             }
@@ -244,7 +310,7 @@ class DxrPlaybackService : Service() {
             session.setPlaybackState(
                 PlaybackState.Builder()
                     .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE)
-                    .setState(PlaybackState.STATE_STOPPED, 0L, 0f)
+                    .setState(PlaybackState.STATE_STOPPED, 0L, 0f, SystemClock.elapsedRealtime())
                     .build()
             )
             session.isActive = false
@@ -253,45 +319,81 @@ class DxrPlaybackService : Service() {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             isInForeground = false
         }
+        lastNotificationKey = null
+        lastMetadataKey = null
+        lastPublishedIsPlaying = null
+        lastPublishedIsPaused = null
+        lastPublishedIsSeekable = null
+        lastPublishedPositionMs = -1L
+        lastPublishedElapsedRealtimeMs = 0L
         notificationManager.cancel(NOTIFICATION_ID)
         playbackHost.setForegroundServiceRunning(false)
         stopSelf()
     }
 
-    private fun updateMediaSession(state: BackgroundPlaybackState) {
+    private fun updateMediaSession(state: BackgroundPlaybackState, force: Boolean = false) {
         val session = mediaSession ?: return
-        val metadata = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, state.title)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, getString(R.string.app_name))
-            .putString(MediaMetadata.METADATA_KEY_ALBUM, state.subtitle)
-            .apply {
-                if (state.durationMs > 0L) {
-                    putLong(MediaMetadata.METADATA_KEY_DURATION, state.durationMs)
-                }
-            }
-            .build()
-        session.setMetadata(metadata)
-
-        val pbState = when {
-            state.isPlaying -> PlaybackState.STATE_PLAYING
-            state.isPaused -> PlaybackState.STATE_PAUSED
-            else -> PlaybackState.STATE_STOPPED
-        }
-        val actions = PlaybackState.ACTION_PLAY or
-            PlaybackState.ACTION_PAUSE or
-            PlaybackState.ACTION_PLAY_PAUSE or
-            PlaybackState.ACTION_STOP
-
-        session.setPlaybackState(
-            PlaybackState.Builder()
-                .setActions(actions)
-                .setState(
-                    pbState,
-                    state.positionMs.coerceAtLeast(0L),
-                    if (state.isPlaying) 1.0f else 0.0f
-                )
-                .build()
+        val metadataKey = MediaMetadataKey(
+            title = state.title,
+            subtitle = state.subtitle,
+            durationMs = if (state.isSeekable) state.durationMs else 0L,
+            isSeekable = state.isSeekable
         )
+        if (force || metadataKey != lastMetadataKey) {
+            val metadata = MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, state.title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, getString(R.string.app_name))
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, state.subtitle)
+                .apply {
+                    if (state.isSeekable && state.durationMs > 0L) {
+                        putLong(MediaMetadata.METADATA_KEY_DURATION, state.durationMs)
+                    }
+                }
+                .build()
+            session.setMetadata(metadata)
+            lastMetadataKey = metadataKey
+        }
+
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val shouldPublishState = shouldPublishPlaybackState(
+            force = force,
+            isPlaying = state.isPlaying,
+            isPaused = state.isPaused,
+            isSeekable = state.isSeekable,
+            positionMs = state.positionMs,
+            lastIsPlaying = lastPublishedIsPlaying,
+            lastIsPaused = lastPublishedIsPaused,
+            lastIsSeekable = lastPublishedIsSeekable,
+            lastPositionMs = lastPublishedPositionMs,
+            elapsedSinceLastPublishMs = (nowElapsedMs - lastPublishedElapsedRealtimeMs).coerceAtLeast(0L)
+        )
+
+        if (shouldPublishState) {
+            val pbState = when {
+                state.isPlaying -> PlaybackState.STATE_PLAYING
+                state.isPaused -> PlaybackState.STATE_PAUSED
+                else -> PlaybackState.STATE_STOPPED
+            }
+            val actions = computeMediaSessionActions(isSeekable = state.isSeekable)
+            val safePosMs = if (state.isSeekable) {
+                WavAudioPlayerController.clampSeekPositionMs(state.positionMs, state.durationMs)
+            } else {
+                0L
+            }
+            val playbackSpeed = if (state.isPlaying) 1.0f else 0.0f
+
+            session.setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(actions)
+                    .setState(pbState, safePosMs, playbackSpeed, nowElapsedMs)
+                    .build()
+            )
+            lastPublishedIsPlaying = state.isPlaying
+            lastPublishedIsPaused = state.isPaused
+            lastPublishedIsSeekable = state.isSeekable
+            lastPublishedPositionMs = safePosMs
+            lastPublishedElapsedRealtimeMs = nowElapsedMs
+        }
         session.isActive = state.isSessionActive || state.isPlaying
     }
 
@@ -465,6 +567,40 @@ class DxrPlaybackService : Service() {
                 appCtx.startService(intent)
             } catch (_: Exception) {
             }
+        }
+
+        internal fun computeMediaSessionActions(isSeekable: Boolean): Long {
+            var actions = PlaybackState.ACTION_PLAY or
+                PlaybackState.ACTION_PAUSE or
+                PlaybackState.ACTION_PLAY_PAUSE or
+                PlaybackState.ACTION_STOP
+            if (isSeekable) {
+                actions = actions or PlaybackState.ACTION_SEEK_TO
+            }
+            return actions
+        }
+
+        internal fun shouldPublishPlaybackState(
+            force: Boolean,
+            isPlaying: Boolean,
+            isPaused: Boolean,
+            isSeekable: Boolean,
+            positionMs: Long,
+            lastIsPlaying: Boolean?,
+            lastIsPaused: Boolean?,
+            lastIsSeekable: Boolean?,
+            lastPositionMs: Long,
+            elapsedSinceLastPublishMs: Long
+        ): Boolean {
+            if (force) return true
+            if (lastIsPlaying != isPlaying || lastIsPaused != isPaused || lastIsSeekable != isSeekable) return true
+            if (!isSeekable) return false
+            if (!isPlaying) {
+                return positionMs != lastPositionMs
+            }
+            val expectedPos = lastPositionMs + elapsedSinceLastPublishMs.coerceAtLeast(0L)
+            val driftMs = abs(positionMs - expectedPos)
+            return driftMs > 350L || elapsedSinceLastPublishMs >= 1000L
         }
     }
 }

@@ -346,6 +346,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onMasterVolumeChange = { viewModel.updateMasterVolume(it) },
                             onToggleWavPlayPause = { viewModel.toggleWavPlayPause() },
                             onStopWavPlayback = { viewModel.stopWavPlayback() },
+                            onSeekWavTo = { viewModel.seekWavTo(it) },
                             onWavVolumeChange = { viewModel.setWavPlayerVolume(it) }
                         )
 
@@ -366,6 +367,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onPreviewWav = { viewModel.previewWavPlugin(it) },
                             onToggleWavPlayPause = { viewModel.toggleWavPlayPause() },
                             onStopWavPlayback = { viewModel.stopWavPlayback() },
+                            onSeekWavTo = { viewModel.seekWavTo(it) },
                             onWavVolumeChange = { viewModel.setWavPlayerVolume(it) },
                             onLoadInSampler = { plugin ->
                                 viewModel.loadWavIntoSampler(plugin, switchToSampler = true)
@@ -400,6 +402,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onPreviewWav = { viewModel.previewWavPlugin(it) },
                             onToggleWavPlayPause = { viewModel.toggleWavPlayPause() },
                             onStopWavPlayback = { viewModel.stopWavPlayback() },
+                            onSeekWavTo = { viewModel.seekWavTo(it) },
                             onWavVolumeChange = { viewModel.setWavPlayerVolume(it) },
                             onLoadWavSampler = { viewModel.loadWavIntoSampler(it, switchToSampler = true) },
                             onImportWavClick = { pluginSafLauncher.launch(arrayOf("audio/wav", "audio/x-wav", "*/*")) },

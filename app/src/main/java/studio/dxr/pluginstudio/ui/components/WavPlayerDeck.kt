@@ -30,6 +30,11 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,10 +71,29 @@ fun WavPlayerDeck(
     state: WavPlaybackState,
     onTogglePlayPause: () -> Unit,
     onStop: () -> Unit,
+    onSeekTo: (Long) -> Unit,
     onVolumeChange: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (state.status == WavPlaybackStatus.IDLE && state.trackName == null) return
+
+    val canSeek = state.durationMs > 0L &&
+        state.status != WavPlaybackStatus.LOADING &&
+        state.status != WavPlaybackStatus.ERROR
+    var isDragging by remember(state.uriString) { mutableStateOf(false) }
+    var dragPositionMs by remember(state.uriString) { mutableFloatStateOf(0f) }
+
+    val maxDurationFloat = state.durationMs.coerceAtLeast(1L).toFloat()
+    val displayedPositionMs = if (isDragging && canSeek) {
+        dragPositionMs.toLong().coerceIn(0L, state.durationMs)
+    } else {
+        state.positionMs.coerceIn(0L, state.durationMs.coerceAtLeast(0L))
+    }
+    val sliderValue = if (isDragging && canSeek) {
+        dragPositionMs.coerceIn(0f, maxDurationFloat)
+    } else {
+        state.positionMs.toFloat().coerceIn(0f, maxDurationFloat)
+    }
 
     val (badgeBg, badgeFg) = when (state.status) {
         WavPlaybackStatus.PLAYING -> StatusSupportedBg to StatusSupported
@@ -157,7 +181,7 @@ fun WavPlayerDeck(
 
         Spacer(Modifier.height(10.dp))
 
-        // Real AudioTrack Progress Bar & Elapsed / Total Duration
+        // Real AudioTrack Interactive Seek Bar & Elapsed / Total Duration
         if (state.status == WavPlaybackStatus.LOADING) {
             LinearProgressIndicator(
                 modifier = Modifier
@@ -167,30 +191,67 @@ fun WavPlayerDeck(
                 color = ElectricBlueBright,
                 trackColor = StudioObsidian
             )
+            Spacer(Modifier.height(4.dp))
         } else {
-            LinearProgressIndicator(
-                progress = { state.progress },
+            Slider(
+                value = if (canSeek) sliderValue else 0f,
+                onValueChange = { nextMs ->
+                    if (canSeek) {
+                        isDragging = true
+                        dragPositionMs = nextMs.coerceIn(0f, maxDurationFloat)
+                    }
+                },
+                onValueChangeFinished = {
+                    if (isDragging && canSeek) {
+                        val targetMs = dragPositionMs.toLong().coerceIn(0L, state.durationMs)
+                        isDragging = false
+                        onSeekTo(targetMs)
+                    } else {
+                        isDragging = false
+                    }
+                },
+                valueRange = 0f..maxDurationFloat,
+                enabled = canSeek,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp))
-                    .testTag("wav_player_progress"),
-                color = if (state.status == WavPlaybackStatus.PAUSED) VividVioletBright else ElectricBlueBright,
-                trackColor = StudioObsidian
+                    .testTag("wav_player_seek_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = if (isDragging || state.status == WavPlaybackStatus.PAUSED) {
+                        VividVioletBright
+                    } else {
+                        ElectricBlueBright
+                    },
+                    activeTrackColor = if (isDragging || state.status == WavPlaybackStatus.PAUSED) {
+                        VividViolet
+                    } else {
+                        ElectricBlueBright
+                    },
+                    inactiveTrackColor = StudioObsidian,
+                    disabledThumbColor = StudioTextSecondary.copy(alpha = 0.4f),
+                    disabledActiveTrackColor = StudioBorderSubtle,
+                    disabledInactiveTrackColor = StudioObsidian
+                )
             )
         }
 
-        Spacer(Modifier.height(4.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = formatPlaybackTime(state.positionMs),
+                text = formatPlaybackTime(displayedPositionMs),
                 style = MaterialTheme.typography.labelSmall,
-                color = ElectricBlueBright,
+                color = if (isDragging) VividVioletBright else ElectricBlueBright,
                 modifier = Modifier.testTag("wav_player_elapsed")
             )
+            if (isDragging) {
+                Text(
+                    text = "SCRUBBING",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VividVioletBright
+                )
+            }
             Text(
                 text = formatPlaybackTime(state.durationMs),
                 style = MaterialTheme.typography.labelSmall,
@@ -215,7 +276,7 @@ fun WavPlayerDeck(
                     contentColor = Color.White
                 ),
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .testTag("wav_player_play_pause_button")
             ) {
                 Icon(
@@ -244,7 +305,7 @@ fun WavPlayerDeck(
                     contentColor = MaterialTheme.colorScheme.onSurface
                 ),
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .testTag("wav_player_stop_button")
             ) {
                 Icon(

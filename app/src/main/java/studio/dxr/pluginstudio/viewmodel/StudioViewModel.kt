@@ -646,6 +646,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stopWavPlayback() = playbackHost.stopWavFromUi()
 
+    fun seekWavTo(positionMs: Long) = playbackHost.seekTo(positionMs)
+
     fun setWavPlayerVolume(volume: Float) = wavPlayer.setVolume(volume)
 
     fun loadWavIntoSampler(plugin: PluginEntity, switchToSampler: Boolean = true, announce: Boolean = true) {

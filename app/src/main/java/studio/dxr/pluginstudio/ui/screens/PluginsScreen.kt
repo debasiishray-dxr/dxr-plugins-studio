@@ -101,6 +101,7 @@ fun PluginsScreen(
     onPreviewWav: (PluginEntity) -> Unit,
     onToggleWavPlayPause: () -> Unit,
     onStopWavPlayback: () -> Unit,
+    onSeekWavTo: (Long) -> Unit,
     onWavVolumeChange: (Float) -> Unit,
     onLoadInSampler: (PluginEntity) -> Unit,
     onDeletePlugin: (PluginEntity) -> Unit,
@@ -329,6 +330,7 @@ fun PluginsScreen(
                             state = wavPlaybackState,
                             onTogglePlayPause = onToggleWavPlayPause,
                             onStop = onStopWavPlayback,
+                            onSeekTo = onSeekWavTo,
                             onVolumeChange = onWavVolumeChange
                         )
                     }

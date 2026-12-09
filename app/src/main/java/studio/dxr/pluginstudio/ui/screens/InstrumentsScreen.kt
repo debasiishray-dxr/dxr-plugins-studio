@@ -121,6 +121,7 @@ fun InstrumentsScreen(
     onPreviewWav: (PluginEntity) -> Unit,
     onToggleWavPlayPause: () -> Unit,
     onStopWavPlayback: () -> Unit,
+    onSeekWavTo: (Long) -> Unit,
     onWavVolumeChange: (Float) -> Unit,
     onLoadWavSampler: (PluginEntity) -> Unit,
     onImportWavClick: () -> Unit,
@@ -301,6 +302,7 @@ fun InstrumentsScreen(
                         onPreview = onPreviewWav,
                         onToggleWavPlayPause = onToggleWavPlayPause,
                         onStopWavPlayback = onStopWavPlayback,
+                        onSeekWavTo = onSeekWavTo,
                         onWavVolumeChange = onWavVolumeChange,
                         onLoad = onLoadWavSampler,
                         onImportWav = onImportWavClick,
@@ -792,6 +794,7 @@ private fun SampleLibraryTab(
     onPreview: (PluginEntity) -> Unit,
     onToggleWavPlayPause: () -> Unit,
     onStopWavPlayback: () -> Unit,
+    onSeekWavTo: (Long) -> Unit,
     onWavVolumeChange: (Float) -> Unit,
     onLoad: (PluginEntity) -> Unit,
     onImportWav: () -> Unit,
@@ -825,6 +828,7 @@ private fun SampleLibraryTab(
                     state = wavPlaybackState,
                     onTogglePlayPause = onToggleWavPlayPause,
                     onStop = onStopWavPlayback,
+                    onSeekTo = onSeekWavTo,
                     onVolumeChange = onWavVolumeChange
                 )
             }

@@ -30,6 +30,7 @@ import java.io.FileInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 
@@ -106,6 +107,13 @@ class WavAudioPlayerController(context: Context) {
     @Volatile private var pausedByFocusLoss: Boolean = false
     @Volatile private var noisyReceiverRegistered: Boolean = false
 
+    // Seek state: tracks absolute PCM frame offset & AudioTrack head baseline across flushes
+    private val seekSequence = AtomicLong(0L)
+    @Volatile private var currentHeader: ValidatedPcm16WavHeader? = null
+    @Volatile private var seekBaseFrames: Long = 0L
+    @Volatile private var headBaselineFrames: Long = 0L
+    @Volatile private var needsStreamRepositionOnResume: Boolean = false
+
     private var activePlaybackJob: Job? = null
     private var progressMonitorJob: Job? = null
 
@@ -157,10 +165,40 @@ class WavAudioPlayerController(context: Context) {
         }
     )
 
-    fun play(uriString: String, displayName: String) {
+    fun play(uriString: String, displayName: String, startPositionMs: Long = 0L) {
+        seekSequence.incrementAndGet()
         controllerScope.launch {
             commandMutex.withLock {
-                startPlaybackInternal(uriString, displayName)
+                startPlaybackInternal(uriString, displayName, startPositionMs)
+            }
+        }
+    }
+
+    /**
+     * Performs real, frame-accurate WAV seeking on the active PCM stream and AudioTrack.
+     * Supports seeking while PLAYING, PAUSED, STOPPED, or COMPLETED.
+     * Coalesces rapid repeated seeks via [seekSequence] to prevent glitches and race conditions.
+     */
+    fun seekTo(positionMs: Long) {
+        val snapshot = _playbackState.value
+        val header = currentHeader
+        val durationMs = header?.durationMs ?: snapshot.durationMs
+        if (snapshot.uriString == null || durationMs <= 0L) return
+
+        val clampedMs = clampSeekPositionMs(positionMs, durationMs)
+        val seq = seekSequence.incrementAndGet()
+
+        // Immediately reflect clamped position so rapid UI/MediaSession scrubbing stays responsive
+        _playbackState.update { current ->
+            if (current.uriString != snapshot.uriString) return@update current
+            current.copy(positionMs = clampedMs)
+        }
+
+        controllerScope.launch {
+            commandMutex.withLock {
+                // Skip stale intermediate seek requests when user scrubs rapidly
+                if (seekSequence.get() != seq) return@withLock
+                performSeekLocked(clampedMs)
             }
         }
     }
@@ -170,13 +208,24 @@ class WavAudioPlayerController(context: Context) {
             commandMutex.withLock {
                 val track = synchronized(trackLock) { audioTrack } ?: return@withLock
                 if (track.state != AudioTrack.STATE_INITIALIZED) return@withLock
+                val header = currentHeader
                 try {
                     isPausedFlag = true
                     track.pause()
                     unregisterNoisyReceiver()
                     val headFrames = readUnsignedPlaybackHeadFrames(track)
                     val current = _playbackState.value
-                    val posMs = framesToMs(headFrames, current.sampleRate).coerceAtMost(current.durationMs)
+                    val posMs = if (header != null && !needsStreamRepositionOnResume) {
+                        val absFrame = computeAbsolutePlaybackFrame(
+                            seekBaseFrames = seekBaseFrames,
+                            currentHeadFrames = headFrames,
+                            headBaselineFrames = headBaselineFrames,
+                            totalFrames = header.totalFrames
+                        )
+                        framesToMs(absFrame, header.sampleRate).coerceIn(0L, header.durationMs)
+                    } else {
+                        current.positionMs.coerceIn(0L, current.durationMs)
+                    }
                     val realState = track.playState
                     _playbackState.update {
                         it.copy(
@@ -203,12 +252,24 @@ class WavAudioPlayerController(context: Context) {
             commandMutex.withLock {
                 val track = synchronized(trackLock) { audioTrack }
                 val state = _playbackState.value
+                val header = currentHeader
+                val uri = currentUri
+                val name = currentTrackName
 
                 if (track != null &&
+                    header != null &&
+                    uri != null &&
                     track.state == AudioTrack.STATE_INITIALIZED &&
                     track.playState == AudioTrack.PLAYSTATE_PAUSED &&
-                    activePlaybackJob?.isActive == true
+                    (activePlaybackJob?.isActive == true || needsStreamRepositionOnResume)
                 ) {
+                    if (seekBaseFrames >= header.totalFrames && needsStreamRepositionOnResume) {
+                        // User seeked all the way to the exact end while paused; complete cleanly
+                        needsStreamRepositionOnResume = false
+                        completePlaybackLocked(track, header)
+                        return@withLock
+                    }
+
                     val granted = focusController.requestFocus()
                     if (!granted) {
                         emitError("Unable to regain audio focus to resume playback.")
@@ -219,7 +280,17 @@ class WavAudioPlayerController(context: Context) {
                         applyVolumeToTrack()
                         isPausedFlag = false
                         pausedByFocusLoss = false
-                        track.play()
+
+                        if (needsStreamRepositionOnResume) {
+                            needsStreamRepositionOnResume = false
+                            track.flush()
+                            headBaselineFrames = readUnsignedPlaybackHeadFrames(track)
+                            track.play()
+                            launchStreamAndMonitorLocked(track, uri, header, seekBaseFrames)
+                        } else {
+                            track.play()
+                        }
+
                         val realState = track.playState
                         _playbackState.update {
                             it.copy(
@@ -237,12 +308,21 @@ class WavAudioPlayerController(context: Context) {
                         emitError("Failed to resume AudioTrack: ${e.message ?: "Unknown error"}")
                     }
                 } else {
-                    val uri = currentUri
-                    val name = currentTrackName
                     if (uri != null && name != null &&
-                        state.status in setOf(WavPlaybackStatus.STOPPED, WavPlaybackStatus.COMPLETED, WavPlaybackStatus.ERROR)
+                        state.status in setOf(
+                            WavPlaybackStatus.PAUSED,
+                            WavPlaybackStatus.STOPPED,
+                            WavPlaybackStatus.COMPLETED,
+                            WavPlaybackStatus.ERROR
+                        )
                     ) {
-                        startPlaybackInternal(uri, name)
+                        val resumePosMs = if (state.status == WavPlaybackStatus.COMPLETED && !needsStreamRepositionOnResume) {
+                            0L
+                        } else {
+                            state.positionMs.coerceIn(0L, state.durationMs)
+                        }
+                        needsStreamRepositionOnResume = false
+                        startPlaybackInternal(uri, name, startPositionMs = resumePosMs)
                     }
                 }
             }
@@ -261,12 +341,16 @@ class WavAudioPlayerController(context: Context) {
     }
 
     fun stop() {
+        seekSequence.incrementAndGet()
         controllerScope.launch {
             commandMutex.withLock {
                 stopAndReleaseTrackLocked()
                 focusController.abandonFocus()
                 pausedByFocusLoss = false
                 isPausedFlag = false
+                seekBaseFrames = 0L
+                headBaselineFrames = 0L
+                needsStreamRepositionOnResume = false
                 _playbackState.update {
                     it.copy(
                         status = if (it.uriString != null) WavPlaybackStatus.STOPPED else WavPlaybackStatus.IDLE,
@@ -304,20 +388,112 @@ class WavAudioPlayerController(context: Context) {
         controllerScope.cancel()
     }
 
-    private suspend fun startPlaybackInternal(uriString: String, displayName: String) {
+    private suspend fun performSeekLocked(targetPositionMs: Long) {
+        val header = currentHeader ?: return
+        val uri = currentUri ?: return
+        val clampedMs = clampSeekPositionMs(targetPositionMs, header.durationMs)
+        val targetFrame = msToFrameIndex(clampedMs, header.sampleRate, header.totalFrames)
+        val exactPositionMs = framesToMs(targetFrame, header.sampleRate).coerceIn(0L, header.durationMs)
+
+        val currentStatus = _playbackState.value.status
+        val track = synchronized(trackLock) { audioTrack }
+
+        // Stop and join existing streaming & monitor jobs cleanly before flushing AudioTrack
+        cancelAndJoinPlaybackJobsLocked()
+
+        // Case 1: Active initialized AudioTrack exists (PLAYING or PAUSED) -> reuse the same AudioTrack!
+        if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+            val wasPlaying = currentStatus == WavPlaybackStatus.PLAYING && !isPausedFlag
+            try {
+                track.pause()
+                track.flush()
+            } catch (e: Exception) {
+                emitError("AudioTrack seek flush failed: ${e.message ?: "Unknown error"}")
+                return
+            }
+
+            seekBaseFrames = targetFrame
+            headBaselineFrames = readUnsignedPlaybackHeadFrames(track)
+
+            if (wasPlaying) {
+                if (targetFrame >= header.totalFrames) {
+                    needsStreamRepositionOnResume = false
+                    completePlaybackLocked(track, header)
+                    return
+                }
+                needsStreamRepositionOnResume = false
+                isPausedFlag = false
+                try {
+                    applyVolumeToTrack()
+                    track.play()
+                } catch (e: Exception) {
+                    emitError("AudioTrack resume after seek failed: ${e.message ?: "Unknown error"}")
+                    return
+                }
+                val realState = track.playState
+                _playbackState.update {
+                    it.copy(
+                        status = mapPlayState(realState),
+                        audioTrackPlayState = realState,
+                        positionMs = exactPositionMs,
+                        errorMessage = null
+                    )
+                }
+                launchStreamAndMonitorLocked(track, uri, header, targetFrame)
+            } else {
+                // Seeking while PAUSED: keep AudioTrack paused & remember target frame for resume()
+                isPausedFlag = true
+                needsStreamRepositionOnResume = true
+                _playbackState.update {
+                    it.copy(
+                        status = WavPlaybackStatus.PAUSED,
+                        audioTrackPlayState = track.playState,
+                        positionMs = exactPositionMs,
+                        errorMessage = null
+                    )
+                }
+            }
+        } else {
+            // Case 2: Track is STOPPED or COMPLETED (no active AudioTrack yet)
+            seekBaseFrames = targetFrame
+            headBaselineFrames = 0L
+            needsStreamRepositionOnResume = true
+            _playbackState.update {
+                it.copy(
+                    status = if (currentStatus == WavPlaybackStatus.COMPLETED) {
+                        WavPlaybackStatus.STOPPED
+                    } else {
+                        currentStatus
+                    },
+                    positionMs = exactPositionMs,
+                    errorMessage = null
+                )
+            }
+        }
+    }
+
+    private suspend fun startPlaybackInternal(
+        uriString: String,
+        displayName: String,
+        startPositionMs: Long = 0L
+    ) {
         stopAndReleaseTrackLocked()
 
         currentUri = uriString
         currentTrackName = displayName
+        currentHeader = null
         isPausedFlag = false
         pausedByFocusLoss = false
+        seekBaseFrames = 0L
+        headBaselineFrames = 0L
+        needsStreamRepositionOnResume = false
 
         _playbackState.update {
             it.copy(
                 status = WavPlaybackStatus.LOADING,
                 trackName = displayName,
                 uriString = uriString,
-                positionMs = 0L,
+                positionMs = startPositionMs.coerceAtLeast(0L),
                 durationMs = 0L,
                 sampleRate = 0,
                 channels = 0,
@@ -336,6 +512,27 @@ class WavAudioPlayerController(context: Context) {
 
         val header = headerResult.getOrElse { err ->
             emitError(err.message ?: "Unsupported or unreadable WAV file.")
+            return
+        }
+        currentHeader = header
+
+        val clampedStartMs = clampSeekPositionMs(startPositionMs, header.durationMs)
+        val startFrame = msToFrameIndex(clampedStartMs, header.sampleRate, header.totalFrames)
+        if (startFrame >= header.totalFrames) {
+            _playbackState.update {
+                it.copy(
+                    status = WavPlaybackStatus.COMPLETED,
+                    trackName = displayName,
+                    uriString = uriString,
+                    sampleRate = header.sampleRate,
+                    channels = header.channels,
+                    bitDepth = header.bitDepth,
+                    positionMs = header.durationMs,
+                    durationMs = header.durationMs,
+                    audioTrackPlayState = AudioTrack.PLAYSTATE_STOPPED,
+                    errorMessage = null
+                )
+            }
             return
         }
 
@@ -400,6 +597,9 @@ class WavAudioPlayerController(context: Context) {
             audioTrack = track
         }
 
+        seekBaseFrames = startFrame
+        headBaselineFrames = readUnsignedPlaybackHeadFrames(track)
+
         applyVolumeToTrack()
         registerNoisyReceiver()
 
@@ -413,6 +613,7 @@ class WavAudioPlayerController(context: Context) {
         }
 
         val initialPlayState = track.playState
+        val initialPosMs = framesToMs(startFrame, header.sampleRate).coerceIn(0L, header.durationMs)
         _playbackState.update {
             it.copy(
                 status = mapPlayState(initialPlayState),
@@ -421,7 +622,7 @@ class WavAudioPlayerController(context: Context) {
                 sampleRate = header.sampleRate,
                 channels = header.channels,
                 bitDepth = header.bitDepth,
-                positionMs = 0L,
+                positionMs = initialPosMs,
                 durationMs = header.durationMs,
                 volume = playerVolume,
                 isDucked = isDucked,
@@ -431,16 +632,42 @@ class WavAudioPlayerController(context: Context) {
             )
         }
 
+        launchStreamAndMonitorLocked(track, uriString, header, startFrame)
+    }
+
+    private fun launchStreamAndMonitorLocked(
+        track: AudioTrack,
+        uriString: String,
+        header: ValidatedPcm16WavHeader,
+        startFrame: Long
+    ) {
+        val generationSeq = seekSequence.get()
+        val dataByteSkip = frameToDataByteOffset(startFrame, header.bytesPerFrame)
+        val totalStartOffsetBytes = header.dataOffsetBytes + dataByteSkip
+        val remainingBytesToStream = (header.dataSizeBytes - dataByteSkip).coerceAtLeast(0L)
+
         // Launch real AudioTrack hardware playback head monitor
         progressMonitorJob = controllerScope.launch {
             while (isActive) {
+                if (seekSequence.get() != generationSeq) break
                 val activeTrack = synchronized(trackLock) { audioTrack } ?: break
                 if (activeTrack !== track || activeTrack.state != AudioTrack.STATE_INITIALIZED) break
 
                 val playState = activeTrack.playState
-                val playedFrames = readUnsignedPlaybackHeadFrames(activeTrack)
-                val posMs = framesToMs(playedFrames, header.sampleRate).coerceAtMost(header.durationMs)
+                val headFrames = readUnsignedPlaybackHeadFrames(activeTrack)
+                // Handle HALs that asynchronously reset playbackHeadPosition to 0 after flush()
+                if (headFrames < headBaselineFrames) {
+                    headBaselineFrames = 0L
+                }
+                val absoluteFrame = computeAbsolutePlaybackFrame(
+                    seekBaseFrames = seekBaseFrames,
+                    currentHeadFrames = headFrames,
+                    headBaselineFrames = headBaselineFrames,
+                    totalFrames = header.totalFrames
+                )
+                val posMs = framesToMs(absoluteFrame, header.sampleRate).coerceIn(0L, header.durationMs)
 
+                if (seekSequence.get() != generationSeq) break
                 _playbackState.update { current ->
                     if (current.uriString != uriString) return@update current
                     val mapped = if (current.status == WavPlaybackStatus.COMPLETED ||
@@ -460,13 +687,13 @@ class WavAudioPlayerController(context: Context) {
             }
         }
 
-        // Launch streaming PCM writer on Dispatchers.IO
+        // Launch streaming PCM writer on Dispatchers.IO starting at exact seeked PCM frame offset
         activePlaybackJob = controllerScope.launch {
             try {
                 openStream(uriString).use { input ->
-                    skipExact(input, header.dataOffsetBytes)
+                    skipToByteOffset(input, totalStartOffsetBytes)
                     val chunkBytes = ByteArray(max(4096, header.bytesPerFrame * 1024))
-                    var remainingData = header.dataSizeBytes
+                    var remainingData = remainingBytesToStream
 
                     while (isActive && remainingData > 0L) {
                         while (isActive && isPausedFlag) {
@@ -475,7 +702,7 @@ class WavAudioPlayerController(context: Context) {
                         if (!isActive) break
 
                         val maxRead = min(chunkBytes.size.toLong(), remainingData).toInt()
-                        // Align reads to frame boundary
+                        // Align reads strictly to PCM frame boundary
                         val alignedMaxRead = (maxRead / header.bytesPerFrame) * header.bytesPerFrame
                         if (alignedMaxRead <= 0) break
 
@@ -515,9 +742,8 @@ class WavAudioPlayerController(context: Context) {
                 if (isActive) {
                     val activeTrack = synchronized(trackLock) { audioTrack }
                     if (activeTrack != null && activeTrack === track && activeTrack.state == AudioTrack.STATE_INITIALIZED) {
-                        // Wait while hardware finishes playing remaining buffered frames
                         var stallTicks = 0
-                        var lastHead = -1L
+                        var lastAbsoluteFrame = -1L
                         while (isActive) {
                             while (isActive && isPausedFlag) {
                                 delay(25L)
@@ -525,13 +751,22 @@ class WavAudioPlayerController(context: Context) {
                             if (!isActive) break
 
                             val head = readUnsignedPlaybackHeadFrames(activeTrack)
-                            if (head >= header.totalFrames) break
-                            if (head == lastHead) {
+                            if (head < headBaselineFrames) {
+                                headBaselineFrames = 0L
+                            }
+                            val absoluteFrame = computeAbsolutePlaybackFrame(
+                                seekBaseFrames = seekBaseFrames,
+                                currentHeadFrames = head,
+                                headBaselineFrames = headBaselineFrames,
+                                totalFrames = header.totalFrames
+                            )
+                            if (absoluteFrame >= header.totalFrames) break
+                            if (absoluteFrame == lastAbsoluteFrame) {
                                 stallTicks++
                                 if (stallTicks >= 12) break
                             } else {
                                 stallTicks = 0
-                                lastHead = head
+                                lastAbsoluteFrame = absoluteFrame
                             }
                             delay(25L)
                         }
@@ -539,30 +774,14 @@ class WavAudioPlayerController(context: Context) {
                         if (isActive) {
                             commandMutex.withLock {
                                 if (synchronized(trackLock) { audioTrack } === track) {
-                                    progressMonitorJob?.cancel()
-                                    progressMonitorJob = null
-                                    unregisterNoisyReceiver()
-                                    synchronized(trackLock) {
-                                        releaseTrackUnsafe(audioTrack)
-                                        audioTrack = null
-                                    }
-                                    focusController.abandonFocus()
-                                    _playbackState.update {
-                                        it.copy(
-                                            status = WavPlaybackStatus.COMPLETED,
-                                            audioTrackPlayState = AudioTrack.PLAYSTATE_STOPPED,
-                                            positionMs = header.durationMs,
-                                            statusNote = null,
-                                            errorMessage = null
-                                        )
-                                    }
+                                    completePlaybackLocked(track, header)
                                 }
                             }
                         }
                     }
                 }
             } catch (_: CancellationException) {
-                // Normal cancellation from stop() or switching tracks
+                // Normal cancellation from stop(), seekTo(), or switching tracks
             } catch (e: Exception) {
                 commandMutex.withLock {
                     if (synchronized(trackLock) { audioTrack } === track) {
@@ -575,11 +794,46 @@ class WavAudioPlayerController(context: Context) {
         }
     }
 
-    private fun stopAndReleaseTrackLocked() {
-        activePlaybackJob?.cancel()
-        activePlaybackJob = null
+    private fun completePlaybackLocked(track: AudioTrack, header: ValidatedPcm16WavHeader) {
         progressMonitorJob?.cancel()
         progressMonitorJob = null
+        activePlaybackJob = null
+        unregisterNoisyReceiver()
+        synchronized(trackLock) {
+            if (audioTrack === track) {
+                releaseTrackUnsafe(audioTrack)
+                audioTrack = null
+            }
+        }
+        focusController.abandonFocus()
+        isPausedFlag = false
+        needsStreamRepositionOnResume = false
+        seekBaseFrames = 0L
+        headBaselineFrames = 0L
+        _playbackState.update {
+            it.copy(
+                status = WavPlaybackStatus.COMPLETED,
+                audioTrackPlayState = AudioTrack.PLAYSTATE_STOPPED,
+                positionMs = header.durationMs,
+                statusNote = null,
+                errorMessage = null
+            )
+        }
+    }
+
+    private suspend fun cancelAndJoinPlaybackJobsLocked() {
+        val playJob = activePlaybackJob
+        val monJob = progressMonitorJob
+        activePlaybackJob = null
+        progressMonitorJob = null
+        playJob?.cancel()
+        monJob?.cancel()
+        playJob?.join()
+        monJob?.join()
+    }
+
+    private suspend fun stopAndReleaseTrackLocked() {
+        cancelAndJoinPlaybackJobsLocked()
         unregisterNoisyReceiver()
         synchronized(trackLock) {
             releaseTrackUnsafe(audioTrack)
@@ -792,6 +1046,19 @@ class WavAudioPlayerController(context: Context) {
         return (read / frameAlign) * frameAlign
     }
 
+    private fun skipToByteOffset(input: InputStream, offsetBytes: Long) {
+        if (offsetBytes <= 0L) return
+        if (input is FileInputStream) {
+            try {
+                input.channel.position(offsetBytes)
+                return
+            } catch (_: Exception) {
+                // Fall back to sequential stream skipping for non-seekable descriptors
+            }
+        }
+        skipExact(input, offsetBytes)
+    }
+
     private fun skipExact(input: InputStream, bytes: Long) {
         var remaining = bytes
         while (remaining > 0L) {
@@ -802,6 +1069,34 @@ class WavAudioPlayerController(context: Context) {
             } else {
                 remaining -= skipped
             }
+        }
+    }
+
+    companion object {
+        internal fun clampSeekPositionMs(positionMs: Long, durationMs: Long): Long {
+            if (durationMs <= 0L) return 0L
+            return positionMs.coerceIn(0L, durationMs)
+        }
+
+        internal fun msToFrameIndex(positionMs: Long, sampleRate: Int, totalFrames: Long): Long {
+            if (sampleRate <= 0 || totalFrames <= 0L) return 0L
+            val rawFrame = (positionMs.coerceAtLeast(0L) * sampleRate.toLong()) / 1000L
+            return rawFrame.coerceIn(0L, totalFrames)
+        }
+
+        internal fun frameToDataByteOffset(frameIndex: Long, bytesPerFrame: Int): Long {
+            if (frameIndex <= 0L || bytesPerFrame <= 0) return 0L
+            return frameIndex * bytesPerFrame.toLong()
+        }
+
+        internal fun computeAbsolutePlaybackFrame(
+            seekBaseFrames: Long,
+            currentHeadFrames: Long,
+            headBaselineFrames: Long,
+            totalFrames: Long
+        ): Long {
+            val delta = (currentHeadFrames - headBaselineFrames).coerceAtLeast(0L)
+            return (seekBaseFrames + delta).coerceIn(0L, totalFrames.coerceAtLeast(0L))
         }
     }
 }

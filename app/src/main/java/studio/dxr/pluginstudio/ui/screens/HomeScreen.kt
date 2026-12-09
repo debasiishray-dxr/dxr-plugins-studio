@@ -97,6 +97,7 @@ fun HomeScreen(
     onMasterVolumeChange: (Float) -> Unit,
     onToggleWavPlayPause: () -> Unit,
     onStopWavPlayback: () -> Unit,
+    onSeekWavTo: (Long) -> Unit,
     onWavVolumeChange: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -350,6 +351,7 @@ fun HomeScreen(
                     state = wavPlaybackState,
                     onTogglePlayPause = onToggleWavPlayPause,
                     onStop = onStopWavPlayback,
+                    onSeekTo = onSeekWavTo,
                     onVolumeChange = onWavVolumeChange
                 )
             }

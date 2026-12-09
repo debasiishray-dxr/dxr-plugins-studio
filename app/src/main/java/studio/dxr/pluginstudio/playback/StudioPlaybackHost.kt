@@ -41,6 +41,7 @@ data class BackgroundPlaybackState(
     val subtitle: String = "Standby",
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val isSeekable: Boolean = false,
     val isForegroundServiceRunning: Boolean = false,
     val backgroundPlaybackEnabled: Boolean = true,
     val lastControlMessage: String? = null
@@ -416,6 +417,19 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         }
     }
 
+    /**
+     * Centralized seek entrypoint shared by the app UI and Android MediaSession.
+     * Delegates to the single active [WavAudioPlayerController] without creating duplicate players
+     * or restarting the foreground service. Non-seekable sources (MIDI / Live DSP) are ignored.
+     */
+    fun seekTo(positionMs: Long) {
+        val wav = wavPlayer.playbackState.value
+        if (wav.uriString == null || wav.durationMs <= 0L) return
+        if (wav.status == WavPlaybackStatus.LOADING || wav.status == WavPlaybackStatus.ERROR) return
+        val clamped = WavAudioPlayerController.clampSeekPositionMs(positionMs, wav.durationMs)
+        wavPlayer.seekTo(clamped)
+    }
+
     fun toggleMidiPlaybackFromUi() {
         if (midiWorkspaceEngine.state.value.isPlaying) {
             midiWorkspaceEngine.stopPlayback()
@@ -654,6 +668,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     },
                     positionMs = wav.positionMs,
                     durationMs = wav.durationMs,
+                    isSeekable = wav.status == WavPlaybackStatus.PLAYING && wav.durationMs > 0L,
                     isForegroundServiceRunning = flags.isForegroundServiceRunning,
                     backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                     lastControlMessage = flags.lastControlMessage
@@ -668,6 +683,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     subtitle = "MIDI · ${midi.bpm} BPM · ${inst.selectedInstrument.name}",
                     positionMs = 0L,
                     durationMs = 0L,
+                    isSeekable = false,
                     isForegroundServiceRunning = flags.isForegroundServiceRunning,
                     backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                     lastControlMessage = flags.lastControlMessage
@@ -682,6 +698,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     subtitle = wav.statusNote ?: "Paused · WAV Audio",
                     positionMs = wav.positionMs,
                     durationMs = wav.durationMs,
+                    isSeekable = wav.durationMs > 0L,
                     isForegroundServiceRunning = flags.isForegroundServiceRunning,
                     backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                     lastControlMessage = flags.lastControlMessage
@@ -696,6 +713,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     subtitle = "Paused · ${midi.bpm} BPM · ${inst.selectedInstrument.name}",
                     positionMs = 0L,
                     durationMs = 0L,
+                    isSeekable = false,
                     isForegroundServiceRunning = flags.isForegroundServiceRunning,
                     backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                     lastControlMessage = flags.lastControlMessage
@@ -710,6 +728,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     subtitle = "Live Instrument · ${engine.sampleRate / 1000.0} kHz DSP",
                     positionMs = 0L,
                     durationMs = 0L,
+                    isSeekable = false,
                     isForegroundServiceRunning = flags.isForegroundServiceRunning,
                     backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                     lastControlMessage = flags.lastControlMessage
@@ -725,6 +744,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                         subtitle = wav.statusNote ?: "Ready to resume WAV",
                         positionMs = wav.positionMs,
                         durationMs = wav.durationMs,
+                        isSeekable = wav.durationMs > 0L,
                         isForegroundServiceRunning = flags.isForegroundServiceRunning,
                         backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                         lastControlMessage = flags.lastControlMessage
@@ -741,6 +761,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                         subtitle = "Paused · ${midi.bpm} BPM · ${inst.selectedInstrument.name}",
                         positionMs = 0L,
                         durationMs = 0L,
+                        isSeekable = false,
                         isForegroundServiceRunning = flags.isForegroundServiceRunning,
                         backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                         lastControlMessage = flags.lastControlMessage
@@ -756,6 +777,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     subtitle = "Playback stopped",
                     positionMs = 0L,
                     durationMs = 0L,
+                    isSeekable = false,
                     isForegroundServiceRunning = flags.isForegroundServiceRunning,
                     backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                     lastControlMessage = flags.lastControlMessage
