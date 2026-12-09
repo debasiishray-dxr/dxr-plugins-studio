@@ -207,7 +207,7 @@ data class StudioSettings(
     val metronomeVolume: Float = 0.65f,
     val defaultOctave: Int = 4,
     val showKeyLabels: Boolean = true,
-    val pauseAudioInBackground: Boolean = true
+    val pauseAudioInBackground: Boolean = false
 )
 
 object MidiNoteUtils {

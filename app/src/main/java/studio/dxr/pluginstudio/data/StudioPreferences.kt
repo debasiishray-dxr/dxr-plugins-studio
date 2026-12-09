@@ -38,7 +38,7 @@ class StudioPreferences(private val context: Context) {
             metronomeVolume = prefs[Keys.METRONOME_VOLUME] ?: 0.65f,
             defaultOctave = prefs[Keys.DEFAULT_OCTAVE] ?: 4,
             showKeyLabels = prefs[Keys.SHOW_KEY_LABELS] ?: true,
-            pauseAudioInBackground = prefs[Keys.PAUSE_IN_BACKGROUND] ?: true
+            pauseAudioInBackground = prefs[Keys.PAUSE_IN_BACKGROUND] ?: false
         )
     }
 

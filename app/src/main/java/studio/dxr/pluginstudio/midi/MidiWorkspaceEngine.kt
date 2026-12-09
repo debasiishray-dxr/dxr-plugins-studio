@@ -30,6 +30,7 @@ data class MidiWorkspaceState(
     val notes: List<MidiNoteEvent> = emptyList(),
     val selectedNoteId: String? = null,
     val isPlaying: Boolean = false,
+    val isPaused: Boolean = false,
     val isLooping: Boolean = true,
     val isRecording: Boolean = false,
     val metronomeEnabled: Boolean = false,
@@ -56,6 +57,7 @@ class MidiWorkspaceEngine(
     val activeNotes: StateFlow<Set<Int>> = _activeNotes.asStateFlow()
 
     private var sequencerJob: Job? = null
+    @Volatile private var pausedStep: Int = -1
 
     private data class RecordingNoteTracker(
         val noteId: String,
@@ -156,20 +158,28 @@ class MidiWorkspaceEngine(
     }
 
     fun togglePlayback() {
-        if (_state.value.isPlaying) stopPlayback() else startPlayback()
+        if (_state.value.isPlaying) {
+            stopPlayback()
+        } else {
+            val resumeStep = if (_state.value.isPaused && pausedStep >= 0) pausedStep else 0
+            startPlayback(startAtStep = resumeStep)
+        }
     }
 
-    fun startPlayback() {
+    fun startPlayback(startAtStep: Int = 0) {
         sequencerJob?.cancel()
-        _state.update { it.copy(isPlaying = true) }
+        pausedStep = -1
+        val stepCount = _state.value.stepCount.coerceAtLeast(16)
+        val initialStep = startAtStep.coerceIn(0, stepCount - 1)
+        _state.update { it.copy(isPlaying = true, isPaused = false) }
 
         sequencerJob = scope.launch {
-            var step = 0
+            var step = initialStep
             val scheduledReleases = mutableListOf<Pair<Int, Int>>() // (midiNote, releaseAtStep)
 
             while (isActive && _state.value.isPlaying) {
                 val st = _state.value
-                val stepCount = st.stepCount.coerceAtLeast(16)
+                val currentStepCount = st.stepCount.coerceAtLeast(16)
                 val stepMs = stepDurationMs(st.bpm)
 
                 _state.update { it.copy(currentStep = step) }
@@ -189,13 +199,13 @@ class MidiWorkspaceEngine(
                 triggering.forEach { ev ->
                     onAudioNoteOn(ev.midiNote, ev.velocity)
                     _activeNotes.update { it + ev.midiNote }
-                    val endStep = (step + ev.durationSteps.coerceAtLeast(1)) % stepCount
+                    val endStep = (step + ev.durationSteps.coerceAtLeast(1)) % currentStepCount
                     scheduledReleases.add(ev.midiNote to endStep)
                 }
 
                 delay(stepMs)
                 step++
-                if (step >= stepCount) {
+                if (step >= currentStepCount) {
                     if (st.isLooping) step = 0 else break
                 }
             }
@@ -203,17 +213,41 @@ class MidiWorkspaceEngine(
             synchronized(recordingHeldNotes) { recordingHeldNotes.clear() }
             onAudioAllNotesOff()
             _activeNotes.value = emptySet()
-            _state.update { it.copy(isPlaying = false, currentStep = -1) }
+            _state.update { current ->
+                if (current.isPaused) {
+                    current.copy(isPlaying = false)
+                } else {
+                    current.copy(isPlaying = false, isPaused = false, currentStep = -1)
+                }
+            }
         }
     }
 
-    fun stopPlayback() {
+    fun pausePlayback() {
+        if (!_state.value.isPlaying) return
+        pausedStep = _state.value.currentStep.coerceAtLeast(0)
+        _state.update { it.copy(isPlaying = false, isPaused = true) }
         sequencerJob?.cancel()
         sequencerJob = null
         synchronized(recordingHeldNotes) { recordingHeldNotes.clear() }
         onAudioAllNotesOff()
         _activeNotes.value = emptySet()
-        _state.update { it.copy(isPlaying = false, currentStep = -1, stepRecordCursor = 0) }
+    }
+
+    fun resumePlayback() {
+        if (_state.value.isPlaying) return
+        val step = if (_state.value.isPaused && pausedStep >= 0) pausedStep else 0
+        startPlayback(startAtStep = step)
+    }
+
+    fun stopPlayback() {
+        pausedStep = -1
+        sequencerJob?.cancel()
+        sequencerJob = null
+        synchronized(recordingHeldNotes) { recordingHeldNotes.clear() }
+        onAudioAllNotesOff()
+        _activeNotes.value = emptySet()
+        _state.update { it.copy(isPlaying = false, isPaused = false, currentStep = -1, stepRecordCursor = 0) }
     }
 
     // --- Piano Roll Note Editing (Add, Select, Move, Resize, Velocity, Quantize) ---

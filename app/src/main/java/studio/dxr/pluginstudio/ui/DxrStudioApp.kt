@@ -1,8 +1,12 @@
 package studio.dxr.pluginstudio.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -48,6 +52,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -112,7 +117,35 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     val midiSupported by viewModel.midiSupported.collectAsStateWithLifecycle()
     val midiDevices by viewModel.midiDevices.collectAsStateWithLifecycle()
     val lastMidiActivity by viewModel.lastMidiActivity.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val playbackSessionState by viewModel.playbackSessionState.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+
+    // Android 13+ runtime POST_NOTIFICATIONS permission for persistent media controls
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            viewModel.postStatus("Background audio stays active; enable Notifications to see lock-screen controls.")
+        }
+    }
+
+    LaunchedEffect(playbackSessionState.isSessionActive) {
+        if (playbackSessionState.isSessionActive &&
+            !hasRequestedNotificationPermission &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        ) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                hasRequestedNotificationPermission = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     LaunchedEffect(statusBanner) {
         statusBanner?.let { msg ->

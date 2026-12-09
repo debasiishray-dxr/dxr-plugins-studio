@@ -43,6 +43,8 @@ import studio.dxr.pluginstudio.model.InstrumentSpec
 import studio.dxr.pluginstudio.model.MidiActivitySignal
 import studio.dxr.pluginstudio.model.MidiDeviceUiInfo
 import studio.dxr.pluginstudio.model.MidiNoteUtils
+import studio.dxr.pluginstudio.playback.BackgroundPlaybackState
+import studio.dxr.pluginstudio.playback.StudioPlaybackHost
 import studio.dxr.pluginstudio.model.MidiQuantization
 import studio.dxr.pluginstudio.model.StudioSettings
 import studio.dxr.pluginstudio.model.VelocityMode
@@ -92,63 +94,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val preferences = StudioPreferences(appContext)
     private val repository = StudioRepository(appContext, database, preferences)
 
-    val audioEngine = DspAudioEngine(appContext)
-    val wavPlayer = WavAudioPlayerController(appContext)
+    private val playbackHost = StudioPlaybackHost.getInstance(appContext)
+
+    val audioEngine: DspAudioEngine = playbackHost.audioEngine
+    val wavPlayer: WavAudioPlayerController = playbackHost.wavPlayer
     val wavPlaybackState: StateFlow<WavPlaybackState> = wavPlayer.playbackState
 
-    // Dedicated MIDI event processor separated cleanly from Compose UI
-    val midiWorkspaceEngine = MidiWorkspaceEngine(
-        scope = viewModelScope,
-        onAudioNoteOn = { note, vel ->
-            if (audioEngine.engineState.value.status == AudioEngineStatus.RUNNING) {
-                audioEngine.noteOn(note, vel)
-            }
-        },
-        onAudioNoteOff = { note ->
-            audioEngine.noteOff(note)
-        },
-        onAudioAllNotesOff = {
-            audioEngine.allNotesOff()
-        },
-        onMetronomeTick = { accent ->
-            if (audioEngine.engineState.value.status == AudioEngineStatus.RUNNING) {
-                audioEngine.triggerMetronomeClick(accent, settings.value.metronomeVolume)
-            }
-        }
-    )
+    // Dedicated MIDI event processor & external hardware controller owned by StudioPlaybackHost
+    val midiWorkspaceEngine: MidiWorkspaceEngine = playbackHost.midiWorkspaceEngine
+    val midiController: MidiDeviceController = playbackHost.midiController
 
-    val midiController = MidiDeviceController(
-        context = appContext,
-        onNoteOn = { note, vel, _, source ->
-            recordMidiActivity(
-                summary = "ON ${MidiNoteUtils.noteName(note)} · V$vel",
-                source = source,
-                isExternal = true
-            )
-            midiWorkspaceEngine.processNoteOn(note, vel, source = source, allowRecording = true)
-        },
-        onNoteOff = { note, _, source ->
-            recordMidiActivity(
-                summary = "OFF ${MidiNoteUtils.noteName(note)}",
-                source = source,
-                isExternal = true
-            )
-            midiWorkspaceEngine.processNoteOff(note, source = source)
-        },
-        onPitchBend = { bend, _, source ->
-            updatePitchBend(bend, source = source, isExternal = true)
-        },
-        onControlChange = { cc, value, _, source ->
-            when (cc) {
-                1 -> updateModWheel(value / 127f, source = source, isExternal = true)
-                123 -> {
-                    audioEngine.allNotesOff()
-                    recordMidiActivity("CC#123 ALL OFF", source = source, isExternal = true)
-                }
-                else -> recordMidiActivity("CC#$cc = $value", source = source, isExternal = true)
-            }
-        }
-    )
+    val playbackSessionState: StateFlow<BackgroundPlaybackState> = playbackHost.playbackSessionState
 
     val engineState: StateFlow<AudioEngineState> = audioEngine.engineState
     val mixerConfig: StateFlow<AudioMixerConfig> = audioEngine.mixerConfig
@@ -232,7 +188,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _instrumentState = MutableStateFlow(InstrumentUiState())
+    private val _instrumentState: MutableStateFlow<InstrumentUiState> = playbackHost.instrumentState
     val instrumentState: StateFlow<InstrumentUiState> = _instrumentState.asStateFlow()
 
     private val _statusBanner = MutableStateFlow<String?>(null)
@@ -247,21 +203,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _lastWavExportReport = MutableStateFlow<WavExportReport?>(null)
     val lastWavExportReport: StateFlow<WavExportReport?> = _lastWavExportReport.asStateFlow()
 
-    private var hasInitializedProjects = false
-    private var hasInitializedDefaultWav = false
-    private var hasAppliedPersistedOctave = false
-
     init {
-        midiController.start()
-
         viewModelScope.launch {
             repository.initializeFactoryContentIfNeeded()
         }
 
         viewModelScope.launch {
+            playbackHost.controlNotification.collect { msg ->
+                if (msg != null) {
+                    postStatus(msg)
+                    playbackHost.clearControlNotification()
+                }
+            }
+        }
+
+        viewModelScope.launch {
             preferences.settingsFlow.collect { s ->
-                if (!hasAppliedPersistedOctave) {
-                    hasAppliedPersistedOctave = true
+                playbackHost.updateBackgroundPolicy(s.pauseAudioInBackground)
+                playbackHost.updateEngineSettings(s.sampleRate, s.bufferFrames, s.metronomeVolume)
+                if (!playbackHost.hasAppliedPersistedOctave) {
+                    playbackHost.hasAppliedPersistedOctave = true
                     val clampedOctave = s.defaultOctave.coerceIn(1, 5)
                     _instrumentState.update { it.copy(keyboardOctave = clampedOctave) }
                 }
@@ -272,7 +233,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             settings.collect { s ->
                 audioEngine.setMasterVolume(s.masterVolume)
                 midiWorkspaceEngine.setMetronomeEnabled(s.metronomeEnabled)
-                if (audioEngine.engineState.value.status == AudioEngineStatus.STANDBY) {
+                playbackHost.updateBackgroundPolicy(s.pauseAudioInBackground)
+                playbackHost.updateEngineSettings(s.sampleRate, s.bufferFrames, s.metronomeVolume)
+                if (audioEngine.engineState.value.status == AudioEngineStatus.STANDBY &&
+                    wavPlaybackState.value.status != WavPlaybackStatus.PLAYING
+                ) {
                     audioEngine.startEngine(s.sampleRate, s.bufferFrames)
                 }
             }
@@ -280,8 +245,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             allProjects.collect { projects ->
-                if (!hasInitializedProjects && projects.isNotEmpty()) {
-                    hasInitializedProjects = true
+                if (!playbackHost.hasInitializedProjects && projects.isNotEmpty()) {
+                    playbackHost.hasInitializedProjects = true
                     loadProject(projects.first())
                 }
             }
@@ -289,8 +254,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             playableWavs.collect { wavs ->
-                if (!hasInitializedDefaultWav && wavs.isNotEmpty()) {
-                    hasInitializedDefaultWav = true
+                if (!playbackHost.hasInitializedDefaultWav && wavs.isNotEmpty()) {
+                    playbackHost.hasInitializedDefaultWav = true
                     loadWavIntoSampler(wavs.first(), switchToSampler = false, announce = false)
                 }
             }
@@ -303,39 +268,32 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _statusBanner.value = null
     }
 
-    private fun postStatus(message: String) {
+    fun postStatus(message: String) {
         _statusBanner.value = message
     }
 
-    // --- Audio Engine Lifecycle ---
+    // --- Audio Engine & Background Service Lifecycle ---
 
     fun onAppResumed() {
         val s = settings.value
-        if (audioEngine.engineState.value.status != AudioEngineStatus.RUNNING) {
-            audioEngine.startEngine(s.sampleRate, s.bufferFrames)
-        }
+        playbackHost.updateBackgroundPolicy(s.pauseAudioInBackground)
+        playbackHost.updateEngineSettings(s.sampleRate, s.bufferFrames, s.metronomeVolume)
+        playbackHost.onAppResumed()
     }
 
     fun onAppPaused() {
-        midiWorkspaceEngine.stopPlayback()
-        wavPlayer.onLifecyclePause(settings.value.pauseAudioInBackground)
-        if (settings.value.pauseAudioInBackground) {
-            audioEngine.pauseEngine()
-        } else {
-            audioEngine.allNotesOff()
-        }
+        playbackHost.updateBackgroundPolicy(settings.value.pauseAudioInBackground)
+        playbackHost.onAppPaused()
     }
 
     fun toggleAudioEngine() {
         val current = audioEngine.engineState.value.status
         if (current == AudioEngineStatus.RUNNING) {
-            midiWorkspaceEngine.stopPlayback()
-            audioEngine.pauseEngine()
+            playbackHost.pauseAudioEngineFromUser()
             postStatus("Audio engine paused (MIDI events will record without sound)")
         } else {
             val s = settings.value
-            audioEngine.startEngine(s.sampleRate, s.bufferFrames)
-            syncInstrumentToEngine()
+            playbackHost.startAudioEngineFromUser(s.sampleRate, s.bufferFrames)
             postStatus("Audio engine started (${s.sampleRate} Hz)")
         }
     }
@@ -581,27 +539,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun triggerNoteOn(midiNote: Int, velocity: Int = 104, allowMidiRecord: Boolean = false) {
-        val source = if (allowMidiRecord) "MIDI Keyboard" else "Touch Keyboard"
-        recordMidiActivity(
-            summary = "ON ${MidiNoteUtils.noteName(midiNote)} · V$velocity",
-            source = source,
-            isExternal = false
-        )
-        midiWorkspaceEngine.processNoteOn(
-            midiNote = midiNote,
-            velocity = velocity,
-            source = source,
-            allowRecording = allowMidiRecord
-        )
+        playbackHost.triggerNoteOnFromUi(midiNote, velocity, allowMidiRecord)
     }
 
     fun triggerNoteOff(midiNote: Int) {
-        recordMidiActivity(
-            summary = "OFF ${MidiNoteUtils.noteName(midiNote)}",
-            source = "Touch Keyboard",
-            isExternal = false
-        )
-        midiWorkspaceEngine.processNoteOff(midiNote, source = "Touch Keyboard")
+        playbackHost.triggerNoteOffFromUi(midiNote)
     }
 
     // --- Plugin Manager & WAV AudioTrack Playback ---
@@ -680,7 +622,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun deletePlugin(plugin: PluginEntity) {
         viewModelScope.launch {
             if (wavPlaybackState.value.uriString == plugin.uriString) {
-                wavPlayer.stop()
+                playbackHost.stopWavFromUi()
             }
             repository.deletePlugin(plugin)
             postStatus("Removed ${plugin.name} from library")
@@ -690,19 +632,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun previewWavPlugin(plugin: PluginEntity) {
         val current = wavPlaybackState.value
         if (current.uriString == plugin.uriString && current.status == WavPlaybackStatus.PLAYING) {
-            wavPlayer.pause()
+            playbackHost.pauseWavFromUi()
             return
         }
         if (current.uriString == plugin.uriString && current.status == WavPlaybackStatus.PAUSED) {
-            wavPlayer.resume()
+            playbackHost.resumeWavFromUi()
             return
         }
-        wavPlayer.play(plugin.uriString, plugin.name)
+        playbackHost.playWavFromUi(plugin.uriString, plugin.name)
     }
 
-    fun toggleWavPlayPause() = wavPlayer.togglePlayPause()
+    fun toggleWavPlayPause() = playbackHost.toggleWavPlayPauseFromUi()
 
-    fun stopWavPlayback() = wavPlayer.stop()
+    fun stopWavPlayback() = playbackHost.stopWavFromUi()
 
     fun setWavPlayerVolume(volume: Float) = wavPlayer.setVolume(volume)
 
@@ -768,7 +710,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- MIDI Workspace Delegates ---
 
-    fun togglePlayback() = midiWorkspaceEngine.togglePlayback()
+    fun togglePlayback() = playbackHost.toggleMidiPlaybackFromUi()
     fun toggleLoop() = midiWorkspaceEngine.toggleLoop()
     fun toggleRecording() = midiWorkspaceEngine.toggleRecording()
 
@@ -1030,14 +972,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updatePauseInBackground(pause: Boolean) {
+        playbackHost.updateBackgroundPolicy(pause)
         viewModelScope.launch { preferences.updatePauseInBackground(pause) }
     }
 
     override fun onCleared() {
         super.onCleared()
-        midiWorkspaceEngine.stopPlayback()
-        wavPlayer.release()
-        midiController.release()
-        audioEngine.release()
+        // Active audio engines, MIDI sequencer, and WAV playback are owned by StudioPlaybackHost
+        // and coordinated by DxrPlaybackService so playback survives Activity/ViewModel destruction.
     }
 }

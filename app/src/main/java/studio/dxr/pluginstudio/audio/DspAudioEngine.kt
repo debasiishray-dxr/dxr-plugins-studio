@@ -22,10 +22,18 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
+enum class DspFocusEvent {
+    GAINED,
+    LOST,
+    LOST_TRANSIENT
+}
+
 /**
  * Standalone real-time stereo polyphonic DSP & WAV sample playback engine using Android AudioTrack.
  */
 class DspAudioEngine(context: Context) {
+
+    @Volatile var onFocusEvent: ((DspFocusEvent) -> Unit)? = null
 
     private val _engineState = MutableStateFlow(AudioEngineState())
     val engineState: StateFlow<AudioEngineState> = _engineState.asStateFlow()
@@ -39,6 +47,7 @@ class DspAudioEngine(context: Context) {
 
     @Volatile private var running = false
     @Volatile private var paused = false
+    @Volatile private var pausedByTransientFocusLoss = false
     @Volatile private var ducked = false
     @Volatile private var sampleRate = 44100
     @Volatile private var bufferFrames = 512
@@ -67,13 +76,24 @@ class DspAudioEngine(context: Context) {
     private val focusController = AudioFocusController(
         context = context.applicationContext,
         onFocusGained = {
-            if (paused) resumeEngine()
+            ducked = false
+            if (pausedByTransientFocusLoss) {
+                pausedByTransientFocusLoss = false
+                resumeEngine()
+            }
+            onFocusEvent?.invoke(DspFocusEvent.GAINED)
         },
         onFocusLost = {
-            pauseForFocusLoss()
+            pausedByTransientFocusLoss = false
+            pauseForFocusLoss(transient = false)
+            onFocusEvent?.invoke(DspFocusEvent.LOST)
         },
         onFocusLostTransient = {
-            pauseForFocusLoss()
+            if (running) {
+                pausedByTransientFocusLoss = true
+            }
+            pauseForFocusLoss(transient = true)
+            onFocusEvent?.invoke(DspFocusEvent.LOST_TRANSIENT)
         },
         onDuckChanged = { isDucked ->
             ducked = isDucked
@@ -222,6 +242,7 @@ class DspAudioEngine(context: Context) {
     @Synchronized
     fun pauseEngine() {
         paused = true
+        pausedByTransientFocusLoss = false
         stopInternal(abandonFocus = true)
         _engineState.update {
             it.copy(
@@ -248,8 +269,11 @@ class DspAudioEngine(context: Context) {
     }
 
     @Synchronized
-    private fun pauseForFocusLoss() {
+    private fun pauseForFocusLoss(transient: Boolean) {
         paused = true
+        if (!transient) {
+            pausedByTransientFocusLoss = false
+        }
         stopInternal(abandonFocus = false)
         _engineState.update {
             it.copy(
@@ -263,6 +287,7 @@ class DspAudioEngine(context: Context) {
 
     @Synchronized
     fun resumeEngine() {
+        pausedByTransientFocusLoss = false
         if (!running) {
             startEngine(sampleRate, bufferFrames)
         }

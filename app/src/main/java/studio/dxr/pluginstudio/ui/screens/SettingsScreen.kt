@@ -163,7 +163,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 SettingsSwitchRow(
                     title = "Pause Audio in Background",
-                    subtitle = "Automatically release AudioTrack & focus when leaving the app",
+                    subtitle = "Off: continue WAV, MIDI & instrument playback in background and on lock screen via media service",
                     checked = settings.pauseAudioInBackground,
                     onCheckedChange = onPauseInBackgroundChange
                 )
