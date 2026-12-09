@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Usb
+import androidx.compose.material.icons.filled.ViewTimeline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -136,6 +137,7 @@ fun MidiStudioScreen(
     onKeyboardNoteOn: (Int, Int) -> Unit,
     onKeyboardNoteOff: (Int) -> Unit,
     onAuditionPitch: (Int) -> Unit = {},
+    onOpenArrangement: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showProjectDialog by remember { mutableStateOf(false) }
@@ -186,6 +188,12 @@ fun MidiStudioScreen(
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onOpenArrangement,
+                    modifier = Modifier.testTag("midi_open_arrangement_button")
+                ) {
+                    Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright)
+                }
                 IconButton(
                     onClick = onSaveProject,
                     modifier = Modifier.testTag("midi_save_project_button")

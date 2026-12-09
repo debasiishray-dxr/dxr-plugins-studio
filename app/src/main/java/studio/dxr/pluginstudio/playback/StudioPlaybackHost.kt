@@ -11,6 +11,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackEngine
+import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackState
+import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackStatus
+import studio.dxr.pluginstudio.arrangement.ArrangementStateController
 import studio.dxr.pluginstudio.audio.DspAudioEngine
 import studio.dxr.pluginstudio.audio.DspFocusEvent
 import studio.dxr.pluginstudio.audio.WavAudioPlayerController
@@ -29,7 +34,8 @@ enum class PlaybackSource {
     NONE,
     WAV,
     MIDI_SEQUENCER,
-    INSTRUMENT_ENGINE
+    INSTRUMENT_ENGINE,
+    ARRANGEMENT
 }
 
 data class BackgroundPlaybackState(
@@ -63,6 +69,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
 
     val audioEngine: DspAudioEngine = DspAudioEngine(appContext)
     val wavPlayer: WavAudioPlayerController = WavAudioPlayerController(appContext)
+    val arrangementPlaybackEngine: ArrangementPlaybackEngine = ArrangementPlaybackEngine(appContext)
 
     val instrumentState: MutableStateFlow<InstrumentUiState> = MutableStateFlow(InstrumentUiState())
 
@@ -165,14 +172,44 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         }
     )
 
-    val playbackSessionState: StateFlow<BackgroundPlaybackState> = combine(
+    val arrangementController: ArrangementStateController = ArrangementStateController(
+        initialBpm = midiWorkspaceEngine.state.value.bpm,
+        seedStarterLayout = false
+    )
+
+    private val corePlaybackSessionFlow = combine(
         wavPlayer.playbackState,
         midiWorkspaceEngine.state,
         audioEngine.engineState,
         instrumentState,
         _controlFlags
     ) { wav, midi, engine, inst, flags ->
-        computePlaybackSessionState(wav, midi, engine, inst, flags)
+        CoreSessionInputs(wav, midi, engine, inst, flags)
+    }
+
+    private data class CoreSessionInputs(
+        val wav: WavPlaybackState,
+        val midi: MidiWorkspaceState,
+        val engine: AudioEngineState,
+        val inst: InstrumentUiState,
+        val flags: HostControlFlags
+    )
+
+    val playbackSessionState: StateFlow<BackgroundPlaybackState> = combine(
+        corePlaybackSessionFlow,
+        arrangementPlaybackEngine.playbackState,
+        arrangementController.state
+    ) { core, arrPlayback, arrState ->
+        computePlaybackSessionState(
+            wav = core.wav,
+            midi = core.midi,
+            engine = core.engine,
+            inst = core.inst,
+            flags = core.flags,
+            arrangement = arrPlayback,
+            arrangementTitle = arrState.projectName,
+            arrangementBpm = arrState.bpm
+        )
     }.stateIn(
         scope = hostScope,
         started = SharingStarted.Eagerly,
@@ -182,6 +219,24 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     init {
         midiController.start()
         syncInstrumentToEngine()
+
+        // Continuously publish atomic Arrangement snapshots (clips, track mute/solo, BPM) to the multi-clip engine
+        hostScope.launch {
+            arrangementController.state.collect { arrState ->
+                arrangementPlaybackEngine.updateSnapshot(arrState)
+            }
+        }
+
+        // Sync authoritative audio playback clock back to the Arrangement timeline playhead
+        hostScope.launch {
+            arrangementPlaybackEngine.playbackState.collect { st ->
+                if (st.status == ArrangementPlaybackStatus.PLAYING ||
+                    st.status == ArrangementPlaybackStatus.COMPLETED
+                ) {
+                    arrangementController.setPlayheadBeat(st.positionBeat, applySnap = false)
+                }
+            }
+        }
 
         audioEngine.onFocusEvent = { event ->
             when (event) {
@@ -300,13 +355,15 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         instrumentSessionRequested = false
         midiWorkspaceEngine.stopPlayback()
         audioEngine.pauseEngine()
+        val otherPlaying = wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING ||
+            arrangementPlaybackEngine.playbackState.value.isPlaying
         _controlFlags.update {
             it.copy(
                 instrumentSessionRequested = false,
-                explicitlyStopped = wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING
+                explicitlyStopped = !otherPlaying
             )
         }
-        if (wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING) {
+        if (!otherPlaying) {
             DxrPlaybackService.stopIfIdle(appContext)
         }
     }
@@ -362,9 +419,12 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     fun playWavFromUi(uriString: String, displayName: String) {
         explicitlyStoppedOrPausedByUser = false
         pausedByLifecycleBackground = false
-        // Pause MIDI sequencer if running so WAV playback owns focus cleanly
+        // Pause MIDI sequencer & Arrangement mix if running so WAV playback owns focus cleanly
         if (midiWorkspaceEngine.state.value.isPlaying) {
             midiWorkspaceEngine.pausePlayback()
+        }
+        if (arrangementPlaybackEngine.playbackState.value.isPlaying) {
+            arrangementPlaybackEngine.pause("Paused for WAV preview")
         }
         _controlFlags.update {
             it.copy(
@@ -386,6 +446,9 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         pausedByLifecycleBackground = false
         if (midiWorkspaceEngine.state.value.isPlaying) {
             midiWorkspaceEngine.pausePlayback()
+        }
+        if (arrangementPlaybackEngine.playbackState.value.isPlaying) {
+            arrangementPlaybackEngine.pause("Paused for WAV preview")
         }
         _controlFlags.update {
             it.copy(
@@ -411,18 +474,115 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
 
     fun stopWavFromUi() {
         wavPlayer.stop()
-        if (!midiWorkspaceEngine.state.value.isPlaying && !instrumentSessionRequested) {
+        if (!midiWorkspaceEngine.state.value.isPlaying &&
+            !arrangementPlaybackEngine.playbackState.value.isPlaying &&
+            !instrumentSessionRequested
+        ) {
             _controlFlags.update { it.copy(lastActiveSource = PlaybackSource.NONE) }
             DxrPlaybackService.stopIfIdle(appContext)
         }
     }
 
+    // --- Phase 3.4 Multi-Clip Arrangement Transport Controls ---
+
+    fun playArrangementFromUi() {
+        explicitlyStoppedOrPausedByUser = false
+        pausedByLifecycleBackground = false
+        if (wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING) {
+            wavPlayer.pause(reason = "Paused for Arrangement playback")
+        }
+        if (midiWorkspaceEngine.state.value.isPlaying) {
+            midiWorkspaceEngine.pausePlayback()
+        }
+        // Sync latest state & start from current timeline playhead if idle/stopped
+        val currentArr = arrangementController.state.value
+        arrangementPlaybackEngine.updateSnapshot(currentArr)
+        val status = arrangementPlaybackEngine.playbackState.value.status
+        if (status == ArrangementPlaybackStatus.IDLE || status == ArrangementPlaybackStatus.STOPPED) {
+            arrangementPlaybackEngine.seekToBeat(currentArr.playheadBeat)
+        }
+        _controlFlags.update {
+            it.copy(
+                lastActiveSource = PlaybackSource.ARRANGEMENT,
+                explicitlyStopped = false,
+                lastControlMessage = null
+            )
+        }
+        DxrPlaybackService.startForPlayback(appContext)
+        arrangementPlaybackEngine.play()
+    }
+
+    fun pauseArrangementFromUi() {
+        arrangementPlaybackEngine.pause()
+    }
+
+    fun toggleArrangementPlayPauseFromUi() {
+        if (arrangementPlaybackEngine.playbackState.value.isPlaying) {
+            pauseArrangementFromUi()
+        } else {
+            playArrangementFromUi()
+        }
+    }
+
+    fun stopArrangementFromUi() {
+        arrangementPlaybackEngine.stop()
+        arrangementController.setPlayheadBeat(0.0, applySnap = false)
+        if (wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING &&
+            !midiWorkspaceEngine.state.value.isPlaying &&
+            !instrumentSessionRequested
+        ) {
+            _controlFlags.update { it.copy(lastActiveSource = PlaybackSource.NONE) }
+            DxrPlaybackService.stopIfIdle(appContext)
+        }
+    }
+
+    fun restartArrangementFromUi() {
+        explicitlyStoppedOrPausedByUser = false
+        pausedByLifecycleBackground = false
+        if (wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING) {
+            wavPlayer.pause(reason = "Paused for Arrangement playback")
+        }
+        if (midiWorkspaceEngine.state.value.isPlaying) {
+            midiWorkspaceEngine.pausePlayback()
+        }
+        arrangementPlaybackEngine.updateSnapshot(arrangementController.state.value)
+        arrangementController.setPlayheadBeat(0.0, applySnap = false)
+        _controlFlags.update {
+            it.copy(
+                lastActiveSource = PlaybackSource.ARRANGEMENT,
+                explicitlyStopped = false,
+                lastControlMessage = null
+            )
+        }
+        DxrPlaybackService.startForPlayback(appContext)
+        arrangementPlaybackEngine.restart()
+    }
+
+    fun seekArrangementToBeat(rawBeat: Double, applySnap: Boolean = true) {
+        arrangementController.setPlayheadBeat(rawBeat, applySnap = applySnap)
+        val clampedBeat = arrangementController.state.value.playheadBeat
+        arrangementPlaybackEngine.seekToBeat(clampedBeat)
+    }
+
     /**
      * Centralized seek entrypoint shared by the app UI and Android MediaSession.
-     * Delegates to the single active [WavAudioPlayerController] without creating duplicate players
-     * or restarting the foreground service. Non-seekable sources (MIDI / Live DSP) are ignored.
+     * Routes cleanly to either the active [ArrangementPlaybackEngine] or [WavAudioPlayerController]
+     * without creating duplicate engines or restarting the foreground service.
      */
     fun seekTo(positionMs: Long) {
+        val activeSource = playbackSessionState.value.activeSource
+        val arr = arrangementPlaybackEngine.playbackState.value
+        if (activeSource == PlaybackSource.ARRANGEMENT ||
+            (arr.isActiveOrPaused && wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING)
+        ) {
+            if (arr.durationMs <= 0L) return
+            val clamped = WavAudioPlayerController.clampSeekPositionMs(positionMs, arr.durationMs)
+            arrangementPlaybackEngine.seekToMs(clamped)
+            val newBeat = arrangementPlaybackEngine.playbackState.value.positionBeat
+            arrangementController.setPlayheadBeat(newBeat, applySnap = false)
+            return
+        }
+
         val wav = wavPlayer.playbackState.value
         if (wav.uriString == null || wav.durationMs <= 0L) return
         if (wav.status == WavPlaybackStatus.LOADING || wav.status == WavPlaybackStatus.ERROR) return
@@ -433,15 +593,21 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     fun toggleMidiPlaybackFromUi() {
         if (midiWorkspaceEngine.state.value.isPlaying) {
             midiWorkspaceEngine.stopPlayback()
-            if (wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING && !instrumentSessionRequested) {
+            if (wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING &&
+                !arrangementPlaybackEngine.playbackState.value.isPlaying &&
+                !instrumentSessionRequested
+            ) {
                 DxrPlaybackService.stopIfIdle(appContext)
             }
         } else {
             explicitlyStoppedOrPausedByUser = false
             pausedByLifecycleBackground = false
-            // Pause WAV streaming player if playing so MIDI synth owns audio focus cleanly
+            // Pause WAV streaming player & Arrangement mix if playing so MIDI synth owns focus cleanly
             if (wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING) {
                 wavPlayer.pause(reason = "Paused for MIDI playback")
+            }
+            if (arrangementPlaybackEngine.playbackState.value.isPlaying) {
+                arrangementPlaybackEngine.pause("Paused for MIDI playback")
             }
             if (audioEngine.engineState.value.status != AudioEngineStatus.RUNNING) {
                 audioEngine.startEngine(sampleRate, bufferFrames)
@@ -468,13 +634,33 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
 
         val wav = wavPlayer.playbackState.value
         val midi = midiWorkspaceEngine.state.value
+        val arr = arrangementPlaybackEngine.playbackState.value
         val preferred = _controlFlags.value.lastActiveSource
 
         when {
+            arr.status == ArrangementPlaybackStatus.PAUSED ||
+                (preferred == PlaybackSource.ARRANGEMENT &&
+                    arr.status in setOf(
+                        ArrangementPlaybackStatus.STOPPED,
+                        ArrangementPlaybackStatus.COMPLETED,
+                        ArrangementPlaybackStatus.IDLE
+                    )) -> {
+                if (wav.status == WavPlaybackStatus.PLAYING) wavPlayer.pause("Paused for Arrangement playback")
+                if (midi.isPlaying) midiWorkspaceEngine.pausePlayback()
+                _controlFlags.update {
+                    it.copy(
+                        lastActiveSource = PlaybackSource.ARRANGEMENT,
+                        explicitlyStopped = false,
+                        lastControlMessage = null
+                    )
+                }
+                arrangementPlaybackEngine.resume()
+            }
             wav.status == WavPlaybackStatus.PAUSED ||
                 (preferred == PlaybackSource.WAV && wav.uriString != null &&
                     wav.status in setOf(WavPlaybackStatus.STOPPED, WavPlaybackStatus.COMPLETED)) -> {
                 if (midi.isPlaying) midiWorkspaceEngine.pausePlayback()
+                if (arr.isPlaying) arrangementPlaybackEngine.pause("Paused for WAV preview")
                 _controlFlags.update {
                     it.copy(lastActiveSource = PlaybackSource.WAV, explicitlyStopped = false, lastControlMessage = null)
                 }
@@ -483,6 +669,9 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
             midi.isPaused || preferred == PlaybackSource.MIDI_SEQUENCER || midi.notes.isNotEmpty() -> {
                 if (wav.status == WavPlaybackStatus.PLAYING) {
                     wavPlayer.pause(reason = "Paused for MIDI playback")
+                }
+                if (arr.isPlaying) {
+                    arrangementPlaybackEngine.pause("Paused for MIDI playback")
                 }
                 if (audioEngine.engineState.value.status != AudioEngineStatus.RUNNING) {
                     audioEngine.startEngine(sampleRate, bufferFrames)
@@ -520,15 +709,19 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         midiPausedByFocusLoss = false
 
         val wavPlaying = wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING
+        val arrPlaying = arrangementPlaybackEngine.playbackState.value.isPlaying
         val midiPlaying = midiWorkspaceEngine.state.value.isPlaying
 
+        if (arrPlaying) {
+            arrangementPlaybackEngine.pause(reason = reason)
+        }
         if (wavPlaying) {
             wavPlayer.pause(reason = reason)
         }
         if (midiPlaying) {
             midiWorkspaceEngine.pausePlayback()
         }
-        if (!wavPlaying && !midiPlaying && audioEngine.engineState.value.status == AudioEngineStatus.RUNNING) {
+        if (!wavPlaying && !arrPlaying && !midiPlaying && audioEngine.engineState.value.status == AudioEngineStatus.RUNNING) {
             audioEngine.pauseEngine()
         }
         if (reason != null) {
@@ -543,6 +736,8 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         instrumentSessionRequested = false
 
         releaseTouchHeldNotesOnly()
+        arrangementPlaybackEngine.stop()
+        arrangementController.setPlayheadBeat(0.0, applySnap = false)
         midiWorkspaceEngine.stopPlayback()
         wavPlayer.stop()
         audioEngine.pauseEngine()
@@ -560,10 +755,14 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
 
     fun onAudioBecomingNoisy() {
         val wavPlaying = wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING
+        val arrPlaying = arrangementPlaybackEngine.playbackState.value.isPlaying
         val midiPlaying = midiWorkspaceEngine.state.value.isPlaying
         val engineRunning = audioEngine.engineState.value.status == AudioEngineStatus.RUNNING
 
-        if (wavPlaying || midiPlaying || (engineRunning && instrumentSessionRequested)) {
+        if (wavPlaying || arrPlaying || midiPlaying || (engineRunning && instrumentSessionRequested)) {
+            if (arrPlaying) {
+                arrangementPlaybackEngine.pause(reason = "Paused: headphones disconnected")
+            }
             if (midiPlaying) {
                 midiWorkspaceEngine.pausePlayback()
             }
@@ -583,10 +782,11 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     fun onAppResumed() {
         val status = audioEngine.engineState.value.status
         val wavActive = wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING
+        val arrActive = arrangementPlaybackEngine.playbackState.value.isPlaying
 
         // Never override an explicit user pause/stop from the notification or lock screen.
         // Only auto-start on cold launch (STANDBY) or when restoring a lifecycle-only background pause.
-        if (!wavActive && !explicitlyStoppedOrPausedByUser) {
+        if (!wavActive && !arrActive && !explicitlyStoppedOrPausedByUser) {
             if (status == AudioEngineStatus.STANDBY || pausedByLifecycleBackground) {
                 pausedByLifecycleBackground = false
                 audioEngine.startEngine(sampleRate, bufferFrames)
@@ -599,7 +799,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
 
     fun onAppPaused() {
         // Always release touchscreen-held keys so leaving the screen never leaves stuck notes,
-        // without disturbing scheduled MIDI sequencer playback.
+        // without disturbing scheduled MIDI sequencer or Arrangement playback.
         releaseTouchHeldNotesOnly()
 
         if (pauseAudioInBackground) {
@@ -609,6 +809,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                 midiWorkspaceEngine.pausePlayback()
             }
             wavPlayer.onLifecyclePause(pauseInBackground = true)
+            arrangementPlaybackEngine.onLifecyclePause(pauseInBackground = true)
             if (wasEngineRunning) {
                 audioEngine.pauseEngine()
                 pausedByLifecycleBackground = true
@@ -616,8 +817,9 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
             DxrPlaybackService.stopIfIdle(appContext)
         }
         // When pauseAudioInBackground == false (default):
-        // Active WAV playback, MIDI sequencer playback, and live AudioTrack DSP continue uninterrupted
-        // in the foreground mediaPlayback service across Home, app switching, screen lock, and Activity destruction.
+        // Active Arrangement multi-clip playback, WAV playback, MIDI sequencer playback, and live
+        // AudioTrack DSP continue uninterrupted in the foreground mediaPlayback service across Home,
+        // app switching, screen lock, and Activity destruction.
     }
 
     private fun releaseTouchHeldNotesOnly() {
@@ -646,8 +848,13 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
             midi: MidiWorkspaceState,
             engine: AudioEngineState,
             inst: InstrumentUiState,
-            flags: HostControlFlags
+            flags: HostControlFlags,
+            arrangement: ArrangementPlaybackState = ArrangementPlaybackState(),
+            arrangementTitle: String = "DXR Arrangement",
+            arrangementBpm: Int = 120
         ): BackgroundPlaybackState {
+            val arrPlaying = arrangement.status == ArrangementPlaybackStatus.PLAYING
+            val arrPaused = arrangement.status == ArrangementPlaybackStatus.PAUSED
             val wavPlaying = wav.status == WavPlaybackStatus.PLAYING || wav.status == WavPlaybackStatus.LOADING
             val wavPaused = wav.status == WavPlaybackStatus.PAUSED
             val midiPlaying = midi.isPlaying
@@ -655,6 +862,21 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
             val engineRunning = engine.status == AudioEngineStatus.RUNNING
 
             return when {
+                arrPlaying -> BackgroundPlaybackState(
+                    activeSource = PlaybackSource.ARRANGEMENT,
+                    isPlaying = true,
+                    isPaused = false,
+                    isSessionActive = true,
+                    title = arrangementTitle.ifBlank { "DXR Arrangement" },
+                    subtitle = "Arrangement · $arrangementBpm BPM · ${arrangement.totalScheduledClips} clip(s)",
+                    positionMs = arrangement.positionMs,
+                    durationMs = arrangement.durationMs,
+                    isSeekable = arrangement.durationMs > 0L,
+                    isForegroundServiceRunning = flags.isForegroundServiceRunning,
+                    backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
+                    lastControlMessage = flags.lastControlMessage
+                )
+
                 wavPlaying -> BackgroundPlaybackState(
                     activeSource = PlaybackSource.WAV,
                     isPlaying = true,
@@ -684,6 +906,21 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     positionMs = 0L,
                     durationMs = 0L,
                     isSeekable = false,
+                    isForegroundServiceRunning = flags.isForegroundServiceRunning,
+                    backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
+                    lastControlMessage = flags.lastControlMessage
+                )
+
+                arrPaused && !flags.explicitlyStopped -> BackgroundPlaybackState(
+                    activeSource = PlaybackSource.ARRANGEMENT,
+                    isPlaying = false,
+                    isPaused = true,
+                    isSessionActive = true,
+                    title = arrangementTitle.ifBlank { "DXR Arrangement" },
+                    subtitle = arrangement.statusNote ?: "Paused · Arrangement ($arrangementBpm BPM)",
+                    positionMs = arrangement.positionMs,
+                    durationMs = arrangement.durationMs,
+                    isSeekable = arrangement.durationMs > 0L,
                     isForegroundServiceRunning = flags.isForegroundServiceRunning,
                     backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                     lastControlMessage = flags.lastControlMessage
@@ -733,6 +970,23 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
                     lastControlMessage = flags.lastControlMessage
                 )
+
+                flags.lastActiveSource == PlaybackSource.ARRANGEMENT && !flags.explicitlyStopped -> {
+                    BackgroundPlaybackState(
+                        activeSource = PlaybackSource.ARRANGEMENT,
+                        isPlaying = false,
+                        isPaused = true,
+                        isSessionActive = flags.isForegroundServiceRunning,
+                        title = arrangementTitle.ifBlank { "DXR Arrangement" },
+                        subtitle = arrangement.statusNote ?: "Ready to resume Arrangement",
+                        positionMs = arrangement.positionMs,
+                        durationMs = arrangement.durationMs,
+                        isSeekable = arrangement.durationMs > 0L,
+                        isForegroundServiceRunning = flags.isForegroundServiceRunning,
+                        backgroundPlaybackEnabled = flags.backgroundPlaybackEnabled,
+                        lastControlMessage = flags.lastControlMessage
+                    )
+                }
 
                 flags.lastActiveSource == PlaybackSource.WAV && wav.uriString != null && !flags.explicitlyStopped -> {
                     BackgroundPlaybackState(

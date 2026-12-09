@@ -4,7 +4,9 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +16,10 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackState
+import studio.dxr.pluginstudio.arrangement.ArrangementStateController
+import studio.dxr.pluginstudio.arrangement.ArrangementWavImporter
+import studio.dxr.pluginstudio.arrangement.ArrangementWaveformRepository
 import studio.dxr.pluginstudio.audio.AudioMixerConfig
 import studio.dxr.pluginstudio.audio.AudioWavExporter
 import studio.dxr.pluginstudio.audio.DspAudioEngine
@@ -45,6 +51,13 @@ import studio.dxr.pluginstudio.model.MidiDeviceUiInfo
 import studio.dxr.pluginstudio.model.MidiNoteUtils
 import studio.dxr.pluginstudio.playback.BackgroundPlaybackState
 import studio.dxr.pluginstudio.playback.StudioPlaybackHost
+import studio.dxr.pluginstudio.model.ArrangementClip
+import studio.dxr.pluginstudio.model.ArrangementImportFeedback
+import studio.dxr.pluginstudio.model.ArrangementSnapMode
+import studio.dxr.pluginstudio.model.ArrangementState
+import studio.dxr.pluginstudio.model.ArrangementTimelineMath
+import studio.dxr.pluginstudio.model.ArrangementViewport
+import studio.dxr.pluginstudio.model.ClipWaveformState
 import studio.dxr.pluginstudio.model.MidiQuantization
 import studio.dxr.pluginstudio.model.StudioSettings
 import studio.dxr.pluginstudio.model.VelocityMode
@@ -111,6 +124,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val mixerMeters: StateFlow<MixerMeterSnapshot> = audioEngine.mixerMeters
     val midiState: StateFlow<MidiWorkspaceState> = midiWorkspaceEngine.state
     val activePressedNotes: StateFlow<Set<Int>> = midiWorkspaceEngine.activeNotes
+
+    // Phase 3.1–3.4 Audio Arrangement state & shared multi-clip playback owned by StudioPlaybackHost
+    val arrangementController: ArrangementStateController = playbackHost.arrangementController
+    val arrangementState: StateFlow<ArrangementState> = arrangementController.state
+    val arrangementPlaybackState: StateFlow<ArrangementPlaybackState> =
+        playbackHost.arrangementPlaybackEngine.playbackState
+    private val waveformRepository = ArrangementWaveformRepository(appContext)
+    private val waveformJobs = mutableMapOf<String, Job>()
 
     val settings: StateFlow<StudioSettings> = preferences.settingsFlow.stateIn(
         viewModelScope, SharingStarted.Eagerly, StudioSettings()
@@ -232,11 +253,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             settings.collect { s ->
                 audioEngine.setMasterVolume(s.masterVolume)
+                playbackHost.arrangementPlaybackEngine.setMasterVolume(s.masterVolume)
                 midiWorkspaceEngine.setMetronomeEnabled(s.metronomeEnabled)
                 playbackHost.updateBackgroundPolicy(s.pauseAudioInBackground)
                 playbackHost.updateEngineSettings(s.sampleRate, s.bufferFrames, s.metronomeVolume)
                 if (audioEngine.engineState.value.status == AudioEngineStatus.STANDBY &&
-                    wavPlaybackState.value.status != WavPlaybackStatus.PLAYING
+                    wavPlaybackState.value.status != WavPlaybackStatus.PLAYING &&
+                    !arrangementPlaybackState.value.isPlaying
                 ) {
                     audioEngine.startEngine(s.sampleRate, s.bufferFrames)
                 }
@@ -722,7 +745,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { preferences.updateMetronomeEnabled(next) }
     }
 
-    fun updateBpm(bpm: Int) = midiWorkspaceEngine.setBpm(bpm)
+    fun updateBpm(bpm: Int) {
+        midiWorkspaceEngine.setBpm(bpm)
+        arrangementController.setBpm(bpm)
+    }
     fun updateQuantization(q: MidiQuantization) = midiWorkspaceEngine.setQuantization(q)
 
     fun quantizeAllNotes() {
@@ -763,6 +789,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             stepCount = project.stepCount,
             notes = notes
         )
+        arrangementController.setBpm(project.bpm)
         selectInstrumentById(project.instrumentId)
     }
 
@@ -938,10 +965,282 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // --- Phase 3.1 & 3.2 Audio Arrangement UI & Multi-WAV Import Delegates ---
+
+    fun addArrangementTrack() {
+        val track = arrangementController.addTrack()
+        postStatus("Added track ${track.number}: ${track.name}")
+    }
+
+    fun removeEmptyArrangementTrack(trackId: String) {
+        val removed = arrangementController.removeEmptyTrack(trackId)
+        if (!removed) {
+            postStatus("Only empty tracks can be removed (minimum 1 track required).")
+        }
+    }
+
+    fun selectArrangementTrack(trackId: String) = arrangementController.selectTrack(trackId)
+    fun toggleArrangementTrackMute(trackId: String) = arrangementController.toggleTrackMute(trackId)
+    fun toggleArrangementTrackSolo(trackId: String) = arrangementController.toggleTrackSolo(trackId)
+
+    /**
+     * Imports one or multiple SAF WAV URIs into the Audio Arrangement timeline using
+     * header-only streaming metadata extraction without loading audio samples into RAM.
+     */
+    fun importArrangementWavUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            arrangementController.setImportingWavs(true)
+            val result = ArrangementWavImporter.importFromUris(appContext, uris)
+            val addedClips = arrangementController.importWavClips(result.imported)
+            arrangementController.setImportingWavs(false)
+
+            // Kick off background streaming PCM waveform peak decoding for newly imported WAVs
+            addedClips.distinctBy { it.sourceUri }.forEach { clip ->
+                ensureWaveformForClip(clip)
+            }
+
+            val okCount = addedClips.size
+            val failCount = result.failures.size
+            when {
+                okCount > 0 && failCount == 0 -> {
+                    val first = addedClips.first()
+                    val feedback = if (okCount == 1) {
+                        val meta = first.formatMetadataSummary()
+                        val dur = ArrangementTimelineMath.formatClipDuration(first.durationMs, first.durationBeats)
+                        ArrangementImportFeedback(
+                            title = "Imported \"${first.name}\"",
+                            detail = listOfNotNull(meta, dur).joinToString(" · ")
+                        )
+                    } else {
+                        ArrangementImportFeedback(
+                            title = "Imported $okCount WAV clips",
+                            detail = "Placed across tracks starting at ${ArrangementTimelineMath.formatBarBeat(first.startBeat)}."
+                        )
+                    }
+                    arrangementController.setImportFeedback(feedback)
+                    postStatus(feedback.title)
+                }
+                okCount > 0 && failCount > 0 -> {
+                    val firstFail = result.failures.first()
+                    val detail = "Skipped ${firstFail.fileName}: ${firstFail.reason}" +
+                        if (failCount > 1) " (+${failCount - 1} more)" else ""
+                    val feedback = ArrangementImportFeedback(
+                        title = "Imported $okCount of ${okCount + failCount} WAV files ($failCount skipped)",
+                        detail = detail,
+                        isWarning = true
+                    )
+                    arrangementController.setImportFeedback(feedback)
+                    postStatus(feedback.title)
+                }
+                failCount > 0 -> {
+                    val firstFail = result.failures.first()
+                    val detail = "${firstFail.fileName}: ${firstFail.reason}" +
+                        if (failCount > 1) " (+${failCount - 1} more)" else ""
+                    val feedback = ArrangementImportFeedback(
+                        title = if (failCount == 1) "Could not import WAV file" else "Could not import $failCount files",
+                        detail = detail,
+                        isError = true
+                    )
+                    arrangementController.setImportFeedback(feedback)
+                    postStatus(feedback.title)
+                }
+            }
+        }
+    }
+
+    fun addWavClipToArrangement(trackId: String?, wav: PluginEntity) {
+        viewModelScope.launch {
+            val accessible = withContext(Dispatchers.IO) {
+                ArrangementWavImporter.isSourceAccessibleSync(appContext, wav.uriString)
+            }
+            if (!accessible) {
+                val feedback = ArrangementImportFeedback(
+                    title = "Source WAV unavailable",
+                    detail = "\"${wav.name}\" could not be opened. The file may have been moved, deleted, or had its permission revoked.",
+                    isError = true
+                )
+                arrangementController.setImportFeedback(feedback)
+                postStatus(feedback.title)
+                return@launch
+            }
+
+            val bpm = arrangementState.value.bpm
+            val durationBeats = wav.durationMs?.let { ms ->
+                ArrangementTimelineMath.durationMsToBeats(ms, bpm)
+            } ?: ArrangementTimelineMath.BEATS_PER_BAR
+            val durationMs = wav.durationMs ?: ArrangementTimelineMath.beatsToDurationMs(durationBeats, bpm)
+            val created = arrangementController.addClip(
+                trackId = trackId,
+                name = wav.name,
+                durationBeats = durationBeats,
+                durationMs = durationMs,
+                sourceUri = wav.uriString,
+                sampleRate = wav.sampleRate,
+                channels = wav.channels,
+                bitDepth = wav.bitDepth,
+                hasPersistablePermission = wav.hasPersistablePermission
+            )
+            if (created != null) {
+                ensureWaveformForClip(created)
+                val meta = created.formatMetadataSummary()
+                arrangementController.setImportFeedback(
+                    ArrangementImportFeedback(
+                        title = "Added \"${created.name}\" from library",
+                        detail = listOfNotNull(
+                            meta,
+                            ArrangementTimelineMath.formatBarBeat(created.startBeat)
+                        ).joinToString(" · ")
+                    )
+                )
+                postStatus("Added \"${created.name}\" to timeline")
+            }
+        }
+    }
+
+    fun selectArrangementClip(clipId: String?) = arrangementController.selectClip(clipId)
+
+    fun moveArrangementClip(clipId: String, targetTrackId: String, targetStartBeat: Double) {
+        arrangementController.moveClip(
+            clipId = clipId,
+            targetTrackId = targetTrackId,
+            rawStartBeat = targetStartBeat
+        )
+    }
+
+    fun nudgeSelectedArrangementClip(deltaBeats: Double) =
+        arrangementController.nudgeSelectedClip(deltaBeats)
+
+    fun duplicateSelectedArrangementClip() {
+        val copy = arrangementController.duplicateSelectedClip()
+        if (copy != null) {
+            postStatus("Duplicated \"${copy.name}\" at ${ArrangementTimelineMath.formatBarBeat(copy.startBeat)}")
+        }
+    }
+
+    fun deleteSelectedArrangementClip() {
+        val selectedId = arrangementState.value.selectedClipId ?: return
+        val deletedUri = arrangementState.value.clips.firstOrNull { it.id == selectedId }?.sourceUri
+        val deleted = arrangementController.deleteSelectedClip()
+        if (deleted) {
+            if (deletedUri != null && arrangementState.value.clips.none { it.sourceUri == deletedUri }) {
+                waveformJobs.remove(deletedUri)?.cancel()
+            }
+            postStatus("Deleted selected arrangement clip")
+        }
+    }
+
+    /**
+     * Re-checks source URI readability for all imported clips without reading audio samples,
+     * invalidates missing sources, and ensures waveform peak data is generated or cache-validated.
+     */
+    fun verifyArrangementClipSources() {
+        val clipsSnapshot = arrangementState.value.clips
+        val uris = clipsSnapshot.mapNotNull { it.sourceUri }.toSet()
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val statusMap = ArrangementWavImporter.checkSourcesAccessibility(appContext, uris)
+            arrangementController.updateSourceAccessibility(statusMap)
+
+            statusMap.forEach { (uri, accessible) ->
+                if (!accessible) {
+                    waveformJobs.remove(uri)?.cancel()
+                    waveformRepository.invalidate(uri)
+                }
+            }
+
+            // Ensure every accessible clip has valid cached/decoded waveform peaks (cache hit is instant;
+            // if underlying file size or timestamp changed on disk, stale cache entry auto-refreshes)
+            arrangementState.value.clips
+                .filter { it.isSourceAccessible && it.sourceUri != null }
+                .distinctBy { it.sourceUri }
+                .forEach { clip ->
+                    val currentWave = arrangementState.value.waveformsByUri[clip.sourceUri]
+                    ensureWaveformForClip(
+                        clip = clip,
+                        validateExistingCache = currentWave is ClipWaveformState.Ready
+                    )
+                }
+
+            val missingCount = statusMap.values.count { !it }
+            if (missingCount > 0) {
+                arrangementController.setImportFeedback(
+                    ArrangementImportFeedback(
+                        title = "$missingCount clip source file${if (missingCount == 1) "" else "s"} inaccessible",
+                        detail = "The original WAV file may have been moved, deleted, or had SAF read permission revoked.",
+                        isWarning = true
+                    )
+                )
+            }
+        }
+    }
+
+    private fun ensureWaveformForClip(
+        clip: ArrangementClip,
+        validateExistingCache: Boolean = false
+    ) {
+        val uri = clip.sourceUri ?: return
+        if (!clip.isSourceAccessible) return
+
+        val existingState = arrangementState.value.waveformsByUri[uri]
+        val existingJob = waveformJobs[uri]
+        if (existingJob != null && existingJob.isActive) return
+        if (!validateExistingCache && existingState is ClipWaveformState.Ready) return
+
+        // Avoid flashing Loading if we already have peaks and are only validating cache freshness
+        if (existingState !is ClipWaveformState.Ready) {
+            arrangementController.setWaveformState(uri, ClipWaveformState.Loading)
+        }
+
+        val job = viewModelScope.launch {
+            try {
+                val result = waveformRepository.getOrGenerateWaveform(
+                    sourceUri = uri,
+                    durationMs = clip.durationMs,
+                    sampleRate = clip.sampleRate ?: 44100,
+                    channels = clip.channels ?: 2,
+                    bitDepth = clip.bitDepth ?: 16
+                )
+                // Safe guard: drop result if all clips referencing this URI were deleted mid-decode
+                if (arrangementState.value.clips.none { it.sourceUri == uri }) return@launch
+
+                result.onSuccess { peaks ->
+                    arrangementController.setWaveformState(uri, ClipWaveformState.Ready(peaks))
+                }.onFailure { err ->
+                    val reason = err.message?.takeIf { it.isNotBlank() } ?: "Unable to decode WAV waveform"
+                    arrangementController.setWaveformState(uri, ClipWaveformState.Error(reason))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (waveformJobs[uri] === coroutineContext[Job]) {
+                    waveformJobs.remove(uri)
+                }
+            }
+        }
+        waveformJobs[uri] = job
+    }
+
+    fun dismissArrangementImportFeedback() = arrangementController.dismissImportFeedback()
+
+    // --- Phase 3.4 Multi-Clip Arrangement Transport Delegates ---
+
+    fun toggleArrangementPlayPause() = playbackHost.toggleArrangementPlayPauseFromUi()
+    fun stopArrangementPlayback() = playbackHost.stopArrangementFromUi()
+    fun restartArrangementPlayback() = playbackHost.restartArrangementFromUi()
+
+    fun setArrangementPlayheadBeat(rawBeat: Double) =
+        playbackHost.seekArrangementToBeat(rawBeat, applySnap = true)
+    fun setArrangementSnapMode(mode: ArrangementSnapMode) = arrangementController.setSnapMode(mode)
+    fun setArrangementTotalBars(bars: Int) = arrangementController.setTotalBars(bars)
+    fun updateArrangementViewport(transform: (ArrangementViewport) -> ArrangementViewport) =
+        arrangementController.updateViewport(transform)
+
     // --- Settings Updates ---
 
     fun updateMasterVolume(volume: Float) {
         audioEngine.setMasterVolume(volume)
+        playbackHost.arrangementPlaybackEngine.setMasterVolume(volume)
         viewModelScope.launch { preferences.updateMasterVolume(volume) }
     }
 
@@ -981,6 +1280,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        waveformJobs.values.forEach { it.cancel() }
+        waveformJobs.clear()
         // Active audio engines, MIDI sequencer, and WAV playback are owned by StudioPlaybackHost
         // and coordinated by DxrPlaybackService so playback survives Activity/ViewModel destruction.
     }

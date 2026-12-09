@@ -55,7 +55,7 @@ object WavDecoder {
             var channels = 1
             var sampleRate = 44100
             var bitDepth = 16
-            var dataSize = 0
+            var dataSizeBytesLong = 0L
             var foundFmt = false
             var foundData = false
 
@@ -63,47 +63,59 @@ object WavDecoder {
             while (readFully(inputStream, chunkHeader) == 8) {
                 val chunkId = String(chunkHeader, 0, 4, Charsets.US_ASCII)
                 val chunkSize = ByteBuffer.wrap(chunkHeader, 4, 4)
-                    .order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(0)
+                    .order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                val paddedSize = chunkSize + (chunkSize and 1L)
 
                 when (chunkId) {
                     "fmt " -> {
-                        val fmtBytes = ByteArray(min(chunkSize, 64))
+                        if (chunkSize < 16L) return null
+                        val toRead = min(chunkSize, 64L).toInt()
+                        val fmtBytes = ByteArray(toRead)
                         if (readFully(inputStream, fmtBytes) < 16) return null
                         val bb = ByteBuffer.wrap(fmtBytes).order(ByteOrder.LITTLE_ENDIAN)
-                        audioFormat = bb.short.toInt() and 0xFFFF
+                        var formatTag = bb.short.toInt() and 0xFFFF
                         channels = bb.short.toInt() and 0xFFFF
                         sampleRate = bb.int
                         bb.int // byteRate
                         bb.short // blockAlign
                         bitDepth = bb.short.toInt() and 0xFFFF
-                        val remaining = chunkSize - fmtBytes.size
-                        if (remaining > 0) skipFully(inputStream, remaining.toLong())
+                        // Resolve WAVE_FORMAT_EXTENSIBLE (0xFFFE) true subformat tag if present
+                        if (formatTag == 0xFFFE && fmtBytes.size >= 26) {
+                            formatTag = ByteBuffer.wrap(fmtBytes, 24, 2)
+                                .order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+                        }
+                        audioFormat = formatTag
+                        val remaining = paddedSize - fmtBytes.size.toLong()
+                        if (remaining > 0L) skipFully(inputStream, remaining)
                         foundFmt = true
+                        if (foundData) break
                     }
                     "data" -> {
-                        dataSize = chunkSize
+                        dataSizeBytesLong = chunkSize
                         foundData = true
-                        break
+                        if (foundFmt) break
+                        // Rare case: data chunk appeared before fmt chunk; skip payload without buffering in RAM
+                        if (paddedSize > 0L) skipFully(inputStream, paddedSize)
                     }
                     else -> {
-                        val toSkip = chunkSize.toLong() + (chunkSize and 1)
-                        skipFully(inputStream, toSkip)
+                        if (paddedSize > 0L) skipFully(inputStream, paddedSize)
                     }
                 }
             }
 
-            if (!foundFmt || !foundData || channels <= 0 || sampleRate <= 0 || bitDepth <= 0) {
+            if (!foundFmt || !foundData || channels !in 1..16 || sampleRate !in 4000..384000 || bitDepth <= 0) {
                 return null
             }
-            val bytesPerFrame = channels * (bitDepth / 8).coerceAtLeast(1)
-            val totalFrames = if (bytesPerFrame > 0) dataSize.toLong() / bytesPerFrame else 0L
-            val durationMs = (totalFrames * 1000L) / sampleRate
+            val bytesPerSample = (bitDepth / 8).coerceAtLeast(1)
+            val bytesPerFrame = channels.toLong() * bytesPerSample.toLong()
+            val totalFrames = if (bytesPerFrame > 0L) dataSizeBytesLong / bytesPerFrame else 0L
+            val durationMs = if (sampleRate > 0) (totalFrames * 1000L) / sampleRate.toLong() else 0L
             WavMetadata(
                 sampleRate = sampleRate,
                 channels = channels,
                 bitDepth = bitDepth,
                 audioFormat = audioFormat,
-                dataSizeBytes = dataSize,
+                dataSizeBytes = dataSizeBytesLong.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                 durationMs = durationMs
             )
         } catch (_: Exception) {

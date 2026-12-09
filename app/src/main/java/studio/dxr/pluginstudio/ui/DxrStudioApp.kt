@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import studio.dxr.pluginstudio.data.PluginEntity
 import studio.dxr.pluginstudio.model.AppDestination
+import studio.dxr.pluginstudio.ui.screens.ArrangementScreen
 import studio.dxr.pluginstudio.ui.screens.HomeScreen
 import studio.dxr.pluginstudio.ui.screens.InstrumentsScreen
 import studio.dxr.pluginstudio.ui.screens.MidiStudioScreen
@@ -113,6 +114,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     val instrumentState by viewModel.instrumentState.collectAsStateWithLifecycle()
     val wavPlaybackState by viewModel.wavPlaybackState.collectAsStateWithLifecycle()
     val midiState by viewModel.midiState.collectAsStateWithLifecycle()
+    val arrangementState by viewModel.arrangementState.collectAsStateWithLifecycle()
+    val arrangementPlaybackState by viewModel.arrangementPlaybackState.collectAsStateWithLifecycle()
     val activeNotes by viewModel.activePressedNotes.collectAsStateWithLifecycle()
     val midiSupported by viewModel.midiSupported.collectAsStateWithLifecycle()
     val midiDevices by viewModel.midiDevices.collectAsStateWithLifecycle()
@@ -154,9 +157,12 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
         }
     }
 
-    // Back press on Mixer returns to previous tab; on secondary tabs returns cleanly to Home
+    // Back press on Mixer/Arrangement returns to previous primary tab; on other tabs returns to Home
     BackHandler(enabled = currentDestination != AppDestination.HOME) {
-        currentDestination = if (currentDestination == AppDestination.MIXER) {
+        currentDestination = if (
+            currentDestination == AppDestination.MIXER ||
+            currentDestination == AppDestination.ARRANGEMENT
+        ) {
             previousNonMixerDestination
         } else {
             AppDestination.HOME
@@ -164,10 +170,26 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     }
 
     fun openMixer() {
-        if (currentDestination != AppDestination.MIXER) {
+        if (currentDestination != AppDestination.MIXER && currentDestination != AppDestination.ARRANGEMENT) {
             previousNonMixerDestination = currentDestination
         }
         currentDestination = AppDestination.MIXER
+    }
+
+    fun openArrangement() {
+        if (currentDestination != AppDestination.ARRANGEMENT && currentDestination != AppDestination.MIXER) {
+            previousNonMixerDestination = currentDestination
+        }
+        currentDestination = AppDestination.ARRANGEMENT
+    }
+
+    // SAF launcher for importing one or multiple WAV files directly into the Audio Arrangement
+    val arrangementWavImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importArrangementWavUris(uris)
+        }
     }
 
     // SAF launcher for importing one or multiple plugins & samples (.wav, .sf2, .sfz, .dll, .vst3, .so)
@@ -332,6 +354,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onOpenVirtualKeyboard = { currentDestination = AppDestination.INSTRUMENTS },
                             onImportPluginClick = { pluginSafLauncher.launch(arrayOf("*/*")) },
                             onOpenMidiStudio = { currentDestination = AppDestination.MIDI_STUDIO },
+                            onOpenArrangement = { openArrangement() },
                             onOpenMixer = { openMixer() },
                             onSelectInstrument = { spec ->
                                 viewModel.selectInstrument(spec)
@@ -458,7 +481,44 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onToggleAudioEngine = { viewModel.toggleAudioEngine() },
                             onKeyboardNoteOn = { note, vel -> viewModel.triggerNoteOn(note, vel, allowMidiRecord = true) },
                             onKeyboardNoteOff = { note -> viewModel.triggerNoteOff(note) },
-                            onAuditionPitch = { pitch -> viewModel.auditionMidiPitch(pitch) }
+                            onAuditionPitch = { pitch -> viewModel.auditionMidiPitch(pitch) },
+                            onOpenArrangement = { openArrangement() }
+                        )
+
+                        AppDestination.ARRANGEMENT -> ArrangementScreen(
+                            state = arrangementState,
+                            playbackState = arrangementPlaybackState,
+                            playableWavs = playableWavs,
+                            onBackClick = { currentDestination = previousNonMixerDestination },
+                            onTogglePlayPause = { viewModel.toggleArrangementPlayPause() },
+                            onStopPlayback = { viewModel.stopArrangementPlayback() },
+                            onRestartPlayback = { viewModel.restartArrangementPlayback() },
+                            onImportWavsClick = {
+                                arrangementWavImportLauncher.launch(
+                                    arrayOf("audio/wav", "audio/x-wav", "audio/*", "*/*")
+                                )
+                            },
+                            onAddTrack = { viewModel.addArrangementTrack() },
+                            onRemoveEmptyTrack = { viewModel.removeEmptyArrangementTrack(it) },
+                            onSelectTrack = { viewModel.selectArrangementTrack(it) },
+                            onToggleTrackMute = { viewModel.toggleArrangementTrackMute(it) },
+                            onToggleTrackSolo = { viewModel.toggleArrangementTrackSolo(it) },
+                            onAddWavClip = { trackId, wav ->
+                                viewModel.addWavClipToArrangement(trackId, wav)
+                            },
+                            onSelectClip = { viewModel.selectArrangementClip(it) },
+                            onMoveClip = { id, trackId, startBeat ->
+                                viewModel.moveArrangementClip(id, trackId, startBeat)
+                            },
+                            onNudgeSelectedClip = { viewModel.nudgeSelectedArrangementClip(it) },
+                            onDuplicateSelectedClip = { viewModel.duplicateSelectedArrangementClip() },
+                            onDeleteSelectedClip = { viewModel.deleteSelectedArrangementClip() },
+                            onVerifySources = { viewModel.verifyArrangementClipSources() },
+                            onDismissImportFeedback = { viewModel.dismissArrangementImportFeedback() },
+                            onSetPlayheadBeat = { viewModel.setArrangementPlayheadBeat(it) },
+                            onSetSnapMode = { viewModel.setArrangementSnapMode(it) },
+                            onSetTotalBars = { viewModel.setArrangementTotalBars(it) },
+                            onUpdateViewport = { viewModel.updateArrangementViewport(it) }
                         )
 
                         AppDestination.MIXER -> MixerScreen(

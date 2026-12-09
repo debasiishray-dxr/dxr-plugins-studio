@@ -5,6 +5,7 @@ enum class AppDestination(val route: String, val label: String) {
     PLUGINS("plugins", "Plugins"),
     INSTRUMENTS("instruments", "Instruments"),
     MIDI_STUDIO("midi_studio", "MIDI Studio"),
+    ARRANGEMENT("arrangement", "Arrangement"),
     MIXER("mixer", "Mixer"),
     SETTINGS("settings", "Settings")
 }

@@ -1,0 +1,1117 @@
+package studio.dxr.pluginstudio.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.ViewTimeline
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackState
+import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackStatus
+import studio.dxr.pluginstudio.data.PluginEntity
+import studio.dxr.pluginstudio.model.ArrangementImportFeedback
+import studio.dxr.pluginstudio.model.ArrangementSnapMode
+import studio.dxr.pluginstudio.model.ArrangementState
+import studio.dxr.pluginstudio.model.ArrangementTimelineMath
+import studio.dxr.pluginstudio.model.ArrangementViewport
+import studio.dxr.pluginstudio.model.ClipWaveformState
+import studio.dxr.pluginstudio.ui.components.ArrangementClipBlock
+import studio.dxr.pluginstudio.ui.components.ArrangementSelectedClipBar
+import studio.dxr.pluginstudio.ui.components.ArrangementTimelineRuler
+import studio.dxr.pluginstudio.ui.components.ArrangementToolbar
+import studio.dxr.pluginstudio.ui.components.ArrangementTrackHeader
+import studio.dxr.pluginstudio.ui.components.toAccentColor
+import studio.dxr.pluginstudio.ui.theme.ElectricBlue
+import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
+import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
+import studio.dxr.pluginstudio.ui.theme.StatusSupported
+import studio.dxr.pluginstudio.ui.theme.StatusSupportedBg
+import studio.dxr.pluginstudio.ui.theme.StatusUnsupported
+import studio.dxr.pluginstudio.ui.theme.StatusUnsupportedBg
+import studio.dxr.pluginstudio.ui.theme.StatusUnverified
+import studio.dxr.pluginstudio.ui.theme.StatusUnverifiedBg
+import studio.dxr.pluginstudio.ui.theme.StudioBorderStrong
+import studio.dxr.pluginstudio.ui.theme.StudioBorderSubtle
+import studio.dxr.pluginstudio.ui.theme.StudioNavyContainer
+import studio.dxr.pluginstudio.ui.theme.StudioNavyDeep
+import studio.dxr.pluginstudio.ui.theme.StudioNavySurface
+import studio.dxr.pluginstudio.ui.theme.StudioObsidian
+import studio.dxr.pluginstudio.ui.theme.StudioTextMuted
+import studio.dxr.pluginstudio.ui.theme.StudioTextPrimary
+import studio.dxr.pluginstudio.ui.theme.StudioTextSecondary
+import studio.dxr.pluginstudio.ui.theme.VividVioletBright
+import studio.dxr.pluginstudio.ui.theme.VividVioletContainer
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+/**
+ * DXR Plugin Studio — Audio Arrangement / Playlist Timeline Screen.
+ *
+ * Supports multi-WAV SAF import with streaming header-only metadata extraction, persistable
+ * URI permissions, real PCM waveform rendering, clip selection/move/cross-track move/duplicate/delete,
+ * snap-to-grid, horizontal zoom/pan/fit, and Phase 3.4 shared multi-clip real-time audio playback.
+ */
+@Composable
+fun ArrangementScreen(
+    state: ArrangementState,
+    playbackState: ArrangementPlaybackState = ArrangementPlaybackState(),
+    playableWavs: List<PluginEntity>,
+    onBackClick: () -> Unit,
+    onTogglePlayPause: () -> Unit = {},
+    onStopPlayback: () -> Unit = {},
+    onRestartPlayback: () -> Unit = {},
+    onImportWavsClick: () -> Unit,
+    onAddTrack: () -> Unit,
+    onRemoveEmptyTrack: (String) -> Unit,
+    onSelectTrack: (String) -> Unit,
+    onToggleTrackMute: (String) -> Unit,
+    onToggleTrackSolo: (String) -> Unit,
+    onAddWavClip: (trackId: String?, wav: PluginEntity) -> Unit,
+    onSelectClip: (String?) -> Unit,
+    onMoveClip: (clipId: String, targetTrackId: String, targetStartBeat: Double) -> Unit,
+    onNudgeSelectedClip: (Double) -> Unit,
+    onDuplicateSelectedClip: () -> Unit,
+    onDeleteSelectedClip: () -> Unit,
+    onVerifySources: () -> Unit,
+    onDismissImportFeedback: () -> Unit,
+    onSetPlayheadBeat: (Double) -> Unit,
+    onSetSnapMode: (ArrangementSnapMode) -> Unit,
+    onSetTotalBars: (Int) -> Unit,
+    onUpdateViewport: ((ArrangementViewport) -> ArrangementViewport) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val baseBeatWidthPx = remember(density) {
+        with(density) { ArrangementTimelineMath.BASE_BEAT_WIDTH_DP.dp.toPx() }
+    }
+    val trackHeightPx = remember(density) {
+        with(density) { ArrangementTimelineMath.TRACK_HEIGHT_DP.dp.toPx() }
+    }
+    val trackSpacingPx = remember(density) {
+        with(density) { ArrangementTimelineMath.TRACK_SPACING_DP.dp.toPx() }
+    }
+    val trackPitchPx = trackHeightPx + trackSpacingPx
+
+    var timelineWidthPx by remember { mutableFloatStateOf(0f) }
+    var showLibraryPickerDialog by remember { mutableStateOf(false) }
+
+    val verticalScrollState = rememberScrollState()
+
+    val selectedClip = remember(state.clips, state.selectedClipId) {
+        state.clips.firstOrNull { it.id == state.selectedClipId }
+    }
+    val selectedTrackName = remember(state.tracks, selectedClip) {
+        selectedClip?.let { clip -> state.tracks.firstOrNull { it.id == clip.trackId }?.name }
+    }
+
+    // Re-verify source accessibility off the main thread whenever returning to the Arrangement screen
+    LaunchedEffect(Unit) {
+        onVerifySources()
+    }
+
+    // Re-clamp viewport smoothly whenever project bar length or timeline width changes
+    LaunchedEffect(state.totalBars, timelineWidthPx) {
+        if (timelineWidthPx > 0f) {
+            onUpdateViewport { vp ->
+                ArrangementTimelineMath.clampViewport(
+                    viewport = vp,
+                    totalBars = state.totalBars,
+                    baseBeatWidthPx = baseBeatWidthPx,
+                    viewportWidthPx = timelineWidthPx
+                )
+            }
+        }
+    }
+
+    val latestState by rememberUpdatedState(state)
+    val latestOnUpdateViewport by rememberUpdatedState(onUpdateViewport)
+    val latestOnSetPlayhead by rememberUpdatedState(onSetPlayheadBeat)
+    val latestOnSelectClip by rememberUpdatedState(onSelectClip)
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(StudioObsidian)
+    ) {
+        // Top Header Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(StudioNavySurface)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                IconButton(
+                    onClick = onBackClick,
+                    modifier = Modifier.testTag("arrangement_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back to previous screen",
+                        tint = StudioTextPrimary
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Filled.ViewTimeline,
+                    contentDescription = null,
+                    tint = ElectricBlueBright,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Column {
+                    Text(
+                        text = "Audio Arrangement",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = StudioTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${state.bpm} BPM · ${ArrangementTimelineMath.formatBarBeat(state.playheadBeat)} · ${state.clips.size} clips",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextSecondary,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            val statusPillBg = when (playbackState.status) {
+                ArrangementPlaybackStatus.PLAYING -> StatusSupportedBg
+                ArrangementPlaybackStatus.ERROR -> StatusUnsupportedBg
+                else -> VividVioletContainer
+            }
+            val statusPillColor = when (playbackState.status) {
+                ArrangementPlaybackStatus.PLAYING -> StatusSupported
+                ArrangementPlaybackStatus.ERROR -> StatusUnsupported
+                else -> VividVioletBright
+            }
+            val statusPillText = when (playbackState.status) {
+                ArrangementPlaybackStatus.PLAYING -> "LIVE · ${playbackState.activeClipCount} active"
+                ArrangementPlaybackStatus.PAUSED -> "PAUSED"
+                ArrangementPlaybackStatus.ERROR -> "ERROR"
+                else -> "MIX READY"
+            }
+
+            Surface(
+                color = statusPillBg,
+                border = BorderStroke(1.dp, statusPillColor.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = statusPillText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = statusPillColor,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        // Phase 3.4 Shared Multi-Clip Transport Strip (Play/Pause, Stop, Restart, Live Time & Status)
+        ArrangementTransportBar(
+            playbackState = playbackState,
+            playheadBeat = state.playheadBeat,
+            onTogglePlayPause = onTogglePlayPause,
+            onStopPlayback = onStopPlayback,
+            onRestartPlayback = onRestartPlayback
+        )
+
+        // Toolbar (Import WAVs, Horizontal Zoom, Fit, Reset, Snap, Bars, + Track, Library)
+        ArrangementToolbar(
+            viewport = state.viewport,
+            snapMode = state.snapMode,
+            totalBars = state.totalBars,
+            isImportingWavs = state.isImportingWavs,
+            onImportWavs = onImportWavsClick,
+            onZoomOut = {
+                val center = (timelineWidthPx * 0.5f).coerceAtLeast(0f)
+                onUpdateViewport { vp ->
+                    ArrangementTimelineMath.zoomHorizontalAroundFocal(
+                        viewport = vp,
+                        scaleX = 1f / ArrangementTimelineMath.BUTTON_ZOOM_FACTOR,
+                        prevFocalX = center,
+                        currFocalX = center,
+                        totalBars = state.totalBars,
+                        baseBeatWidthPx = baseBeatWidthPx,
+                        viewportWidthPx = timelineWidthPx
+                    )
+                }
+            },
+            onZoomIn = {
+                val center = (timelineWidthPx * 0.5f).coerceAtLeast(0f)
+                onUpdateViewport { vp ->
+                    ArrangementTimelineMath.zoomHorizontalAroundFocal(
+                        viewport = vp,
+                        scaleX = ArrangementTimelineMath.BUTTON_ZOOM_FACTOR,
+                        prevFocalX = center,
+                        currFocalX = center,
+                        totalBars = state.totalBars,
+                        baseBeatWidthPx = baseBeatWidthPx,
+                        viewportWidthPx = timelineWidthPx
+                    )
+                }
+            },
+            onFitProject = {
+                onUpdateViewport {
+                    ArrangementTimelineMath.fitToProject(
+                        clips = state.clips,
+                        totalBars = state.totalBars,
+                        baseBeatWidthPx = baseBeatWidthPx,
+                        viewportWidthPx = timelineWidthPx
+                    )
+                }
+            },
+            onResetZoom = {
+                onUpdateViewport {
+                    ArrangementTimelineMath.resetZoom(
+                        totalBars = state.totalBars,
+                        baseBeatWidthPx = baseBeatWidthPx,
+                        viewportWidthPx = timelineWidthPx
+                    )
+                }
+            },
+            onSnapModeChange = onSetSnapMode,
+            onTotalBarsChange = onSetTotalBars,
+            onAddTrack = onAddTrack,
+            onOpenLibraryPicker = { showLibraryPickerDialog = true }
+        )
+
+        if (state.isImportingWavs) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = ElectricBlueBright,
+                trackColor = StudioNavyDeep
+            )
+        }
+
+        // Dismissible Import Success / Warning / Error Banner
+        state.importFeedback?.let { feedback ->
+            ArrangementImportFeedbackBanner(
+                feedback = feedback,
+                onDismiss = onDismissImportFeedback
+            )
+        }
+
+        // Ruler Row: Corner Track Column Header + Synchronized Bar/Beat Ruler
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(ArrangementTimelineMath.RULER_HEIGHT_DP.dp)
+                .background(StudioNavyDeep)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(ArrangementTimelineMath.TRACK_HEADER_WIDTH_DP.dp)
+                    .fillMaxHeight()
+                    .background(StudioNavyDeep)
+                    .border(0.5.dp, StudioBorderSubtle)
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Text(
+                    text = "TRACKS (${state.tracks.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioTextSecondary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight()
+                    .background(StudioBorderStrong)
+            )
+            ArrangementTimelineRuler(
+                viewport = state.viewport,
+                totalBars = state.totalBars,
+                totalBeats = state.totalBeats,
+                playheadBeat = state.playheadBeat,
+                baseBeatWidthPx = baseBeatWidthPx,
+                onWidthMeasured = { w -> timelineWidthPx = w },
+                onSetPlayheadBeat = onSetPlayheadBeat,
+                onViewportTransform = onUpdateViewport,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // Main Vertically Synchronized Track Headers + Timeline Lanes
+        val trackCount = state.tracks.size
+        val contentHeightDp = remember(trackCount) {
+            val totalHeight = trackCount * ArrangementTimelineMath.TRACK_HEIGHT_DP +
+                (trackCount - 1).coerceAtLeast(0) * ArrangementTimelineMath.TRACK_SPACING_DP + 16f
+            totalHeight.dp
+        }
+        val trackIndexById = remember(state.tracks) {
+            state.tracks.mapIndexed { idx, tr -> tr.id to idx }.toMap()
+        }
+        val trackById = remember(state.tracks) {
+            state.tracks.associateBy { it.id }
+        }
+        val clipCountByTrack = remember(state.clips) {
+            state.clips.groupingBy { it.trackId }.eachCount()
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(verticalScrollState)
+                    .padding(top = 4.dp, bottom = 8.dp)
+            ) {
+                // Left Track Header Column
+                Column(
+                    modifier = Modifier
+                        .width(ArrangementTimelineMath.TRACK_HEADER_WIDTH_DP.dp)
+                        .padding(horizontal = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(ArrangementTimelineMath.TRACK_SPACING_DP.dp)
+                ) {
+                    state.tracks.forEach { track ->
+                        ArrangementTrackHeader(
+                            track = track,
+                            clipCount = clipCountByTrack[track.id] ?: 0,
+                            isSelected = state.selectedTrackId == track.id,
+                            isAudible = state.isTrackAudible(track),
+                            canRemoveTrack = state.tracks.size > 1,
+                            onSelectTrack = { onSelectTrack(track.id) },
+                            onToggleMute = { onToggleTrackMute(track.id) },
+                            onToggleSolo = { onToggleTrackSolo(track.id) },
+                            onRemoveEmptyTrack = { onRemoveEmptyTrack(track.id) }
+                        )
+                    }
+                }
+
+                // Divider between track headers and timeline canvas
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(contentHeightDp)
+                        .background(StudioBorderStrong)
+                )
+
+                // Right Timeline Lanes + Clips Overlay + Playhead
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(contentHeightDp)
+                        .clipToBounds()
+                        .pointerInput(baseBeatWidthPx, timelineWidthPx) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                var hadMultiTouch = false
+                                var hasDragged = false
+                                var totalDragDist = 0f
+                                var prevSingleX = down.position.x
+                                var prevFocalX = down.position.x
+                                var prevSpanX = 0f
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.isEmpty()) break
+
+                                    if (pressed.size >= 2) {
+                                        val p1 = pressed[0].position
+                                        val p2 = pressed[1].position
+                                        val currFocalX = (p1.x + p2.x) * 0.5f
+                                        val currSpanX = abs(p1.x - p2.x).coerceAtLeast(16f)
+                                        if (hadMultiTouch && prevSpanX > 0f) {
+                                            val scaleX = (currSpanX / prevSpanX).coerceIn(0.6f, 1.6f)
+                                            latestOnUpdateViewport { vp ->
+                                                ArrangementTimelineMath.zoomHorizontalAroundFocal(
+                                                    viewport = vp,
+                                                    scaleX = scaleX,
+                                                    prevFocalX = prevFocalX,
+                                                    currFocalX = currFocalX,
+                                                    totalBars = latestState.totalBars,
+                                                    baseBeatWidthPx = baseBeatWidthPx,
+                                                    viewportWidthPx = timelineWidthPx
+                                                )
+                                            }
+                                        }
+                                        hadMultiTouch = true
+                                        prevFocalX = currFocalX
+                                        prevSpanX = currSpanX
+                                        pressed.forEach { it.consume() }
+                                    } else if (!hadMultiTouch) {
+                                        val change = pressed.first()
+                                        val dx = change.position.x - prevSingleX
+                                        val dy = change.position.y - change.previousPosition.y
+                                        prevSingleX = change.position.x
+                                        totalDragDist += hypot(dx, dy)
+                                        if (abs(dx) > 1.5f && abs(dx) >= abs(dy) * 0.75f) {
+                                            hasDragged = true
+                                            latestOnUpdateViewport { vp ->
+                                                ArrangementTimelineMath.panHorizontal(
+                                                    viewport = vp,
+                                                    deltaScreenX = dx,
+                                                    totalBars = latestState.totalBars,
+                                                    baseBeatWidthPx = baseBeatWidthPx,
+                                                    viewportWidthPx = timelineWidthPx
+                                                )
+                                            }
+                                            change.consume()
+                                        }
+                                    }
+                                }
+
+                                // Clean tap on empty timeline positions playhead & deselects clip
+                                if (!hadMultiTouch && !hasDragged && totalDragDist < 12f) {
+                                    val tappedBeat = ArrangementTimelineMath.screenXToBeat(
+                                        screenX = down.position.x,
+                                        viewport = latestState.viewport,
+                                        totalBeats = latestState.totalBeats,
+                                        baseBeatWidthPx = baseBeatWidthPx
+                                    )
+                                    latestOnSelectClip(null)
+                                    latestOnSetPlayhead(tappedBeat)
+                                }
+                            }
+                        }
+                        .testTag("arrangement_timeline_grid")
+                ) {
+                    // Background Grid Canvas
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val beatW = ArrangementTimelineMath.beatWidthPx(baseBeatWidthPx, state.viewport.zoomX)
+                        val totalBeatsInt = state.totalBeats.toInt()
+                        val firstBeat = (state.viewport.scrollX / beatW).toInt().coerceAtLeast(0)
+                        val lastBeat = ((state.viewport.scrollX + size.width) / beatW).toInt()
+                            .coerceAtMost(totalBeatsInt)
+
+                        // Alternating bar shading
+                        val firstBar = (firstBeat / 4).coerceAtLeast(0)
+                        val lastBar = (lastBeat / 4).coerceAtMost(state.totalBars - 1)
+                        for (bar in firstBar..lastBar) {
+                            if (bar % 2 == 1) {
+                                val left = ArrangementTimelineMath.beatToScreenX(
+                                    beat = bar * 4.0,
+                                    viewport = state.viewport,
+                                    baseBeatWidthPx = baseBeatWidthPx
+                                )
+                                val width = beatW * 4f
+                                drawRect(
+                                    color = StudioNavyDeep.copy(alpha = 0.55f),
+                                    topLeft = Offset(left, 0f),
+                                    size = Size(width, size.height)
+                                )
+                            }
+                        }
+
+                        // Track lane backgrounds & lane separators
+                        state.tracks.forEachIndexed { index, track ->
+                            val topY = index * trackPitchPx
+                            val isSelectedTrack = track.id == state.selectedTrackId
+                            drawRect(
+                                color = if (isSelectedTrack) {
+                                    ElectricBlueContainer.copy(alpha = 0.16f)
+                                } else if (index % 2 == 0) {
+                                    StudioNavySurface.copy(alpha = 0.28f)
+                                } else {
+                                    Color.Transparent
+                                },
+                                topLeft = Offset(0f, topY),
+                                size = Size(size.width, trackHeightPx)
+                            )
+                            drawLine(
+                                color = StudioBorderSubtle.copy(alpha = 0.55f),
+                                start = Offset(0f, topY + trackHeightPx),
+                                end = Offset(size.width, topY + trackHeightPx),
+                                strokeWidth = 1f
+                            )
+                        }
+
+                        // Vertical bar, beat & optional 1/8th gridlines
+                        for (beat in firstBeat..lastBeat) {
+                            val x = ArrangementTimelineMath.beatToScreenX(
+                                beat = beat.toDouble(),
+                                viewport = state.viewport,
+                                baseBeatWidthPx = baseBeatWidthPx
+                            )
+                            val isBar = beat % 4 == 0
+                            drawLine(
+                                color = if (isBar) StudioBorderStrong.copy(alpha = 0.72f)
+                                else StudioBorderSubtle.copy(alpha = 0.42f),
+                                start = Offset(x, 0f),
+                                end = Offset(x, size.height),
+                                strokeWidth = if (isBar) 1.35f else 0.9f
+                            )
+                            if (beatW >= 68f && beat < totalBeatsInt) {
+                                val halfX = x + beatW * 0.5f
+                                drawLine(
+                                    color = StudioBorderSubtle.copy(alpha = 0.22f),
+                                    start = Offset(halfX, 0f),
+                                    end = Offset(halfX, size.height),
+                                    strokeWidth = 0.75f
+                                )
+                            }
+                        }
+                    }
+
+                    // Single Overlay Layer for All Clips — keyed by clip.id so cross-track drag
+                    // never unmounts a clip mid-gesture
+                    state.clips.forEach { clip ->
+                        val trIndex = trackIndexById[clip.trackId] ?: return@forEach
+                        val parentTrack = trackById[clip.trackId] ?: return@forEach
+                        val screenX = ArrangementTimelineMath.beatToScreenX(
+                            beat = clip.startBeat,
+                            viewport = state.viewport,
+                            baseBeatWidthPx = baseBeatWidthPx
+                        )
+                        val screenY = trIndex * trackPitchPx + with(density) { 2.dp.toPx() }
+                        val isSelected = clip.id == state.selectedClipId
+                        val waveformState = clip.sourceUri?.let { state.waveformsByUri[it] }
+                            ?: ClipWaveformState.Idle
+
+                        key(clip.id) {
+                            ArrangementClipBlock(
+                                clip = clip,
+                                waveformState = waveformState,
+                                trackIndex = trIndex,
+                                trackAccent = parentTrack.color.toAccentColor(),
+                                tracks = state.tracks,
+                                isSelected = isSelected,
+                                isTrackAudible = state.isTrackAudible(parentTrack),
+                                viewport = state.viewport,
+                                baseBeatWidthPx = baseBeatWidthPx,
+                                trackPitchPx = trackPitchPx,
+                                clipScreenX = screenX,
+                                timelineViewportWidthPx = timelineWidthPx,
+                                onSelectClip = { id -> onSelectClip(id) },
+                                onMoveClip = onMoveClip,
+                                modifier = Modifier
+                                    .offset { IntOffset(screenX.roundToInt(), screenY.roundToInt()) }
+                                    .zIndex(if (isSelected) 2f else 1f)
+                            )
+                        }
+                    }
+
+                    // Full-height Playhead Line Overlay
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(3f)
+                    ) {
+                        val phX = ArrangementTimelineMath.beatToScreenX(
+                            beat = state.playheadBeat,
+                            viewport = state.viewport,
+                            baseBeatWidthPx = baseBeatWidthPx
+                        )
+                        if (phX in -4f..(size.width + 4f)) {
+                            drawLine(
+                                color = ElectricBlueBright,
+                                start = Offset(phX, 0f),
+                                end = Offset(phX, size.height),
+                                strokeWidth = 2.2f
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Clear Empty State Card when no clips are placed yet
+            if (state.clips.isEmpty() && !state.isImportingWavs) {
+                ArrangementEmptyStateCard(
+                    hasLibraryWavs = playableWavs.isNotEmpty(),
+                    onImportWavsClick = onImportWavsClick,
+                    onPickLibraryClick = { showLibraryPickerDialog = true },
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(start = ArrangementTimelineMath.TRACK_HEADER_WIDTH_DP.dp + 12.dp, end = 16.dp)
+                )
+            }
+        }
+
+        // Contextual Bottom Inspector / Duplicate / Delete Bar
+        val nudgeDelta = when (state.snapMode) {
+            ArrangementSnapMode.BAR -> 4.0
+            ArrangementSnapMode.BEAT -> 1.0
+            ArrangementSnapMode.HALF_BEAT -> 0.5
+            ArrangementSnapMode.QUARTER_BEAT -> 0.25
+            ArrangementSnapMode.NONE -> 0.5
+        }
+        ArrangementSelectedClipBar(
+            selectedClip = selectedClip,
+            selectedTrackName = selectedTrackName,
+            playheadBeat = state.playheadBeat,
+            trackCount = state.tracks.size,
+            clipCount = state.clips.size,
+            snapMode = state.snapMode,
+            playbackState = playbackState,
+            onNudgeLeft = { onNudgeSelectedClip(-nudgeDelta) },
+            onNudgeRight = { onNudgeSelectedClip(nudgeDelta) },
+            onDuplicateSelectedClip = onDuplicateSelectedClip,
+            onDeleteSelectedClip = onDeleteSelectedClip
+        )
+    }
+
+    if (showLibraryPickerDialog) {
+        LibraryWavPickerDialog(
+            state = state,
+            playableWavs = playableWavs,
+            onDismiss = { showLibraryPickerDialog = false },
+            onImportFromDevice = {
+                showLibraryPickerDialog = false
+                onImportWavsClick()
+            },
+            onSelectLibraryWav = { trackId, wav ->
+                onAddWavClip(trackId, wav)
+                showLibraryPickerDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun ArrangementTransportBar(
+    playbackState: ArrangementPlaybackState,
+    playheadBeat: Double,
+    onTogglePlayPause: () -> Unit,
+    onStopPlayback: () -> Unit,
+    onRestartPlayback: () -> Unit
+) {
+    val isPlaying = playbackState.isPlaying
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(StudioNavyDeep)
+            .border(0.5.dp, StudioBorderSubtle)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // Play / Pause Primary Transport Button
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onTogglePlayPause)
+                    .testTag("arrangement_play_pause_button"),
+                color = if (isPlaying) StatusSupported else ElectricBlue,
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause arrangement playback" else "Play arrangement",
+                        tint = StudioObsidian,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (isPlaying) "Pause" else "Play",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = StudioObsidian,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // Stop Button
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onStopPlayback)
+                    .testTag("arrangement_stop_button"),
+                color = StudioNavyContainer,
+                border = BorderStroke(1.dp, StudioBorderStrong),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Stop,
+                        contentDescription = "Stop arrangement playback",
+                        tint = StudioTextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            // Restart Button
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onRestartPlayback)
+                    .testTag("arrangement_restart_button"),
+                color = StudioNavyContainer,
+                border = BorderStroke(1.dp, StudioBorderStrong),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Replay,
+                        contentDescription = "Restart arrangement from beginning",
+                        tint = ElectricBlueBright,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        Column(horizontalAlignment = Alignment.End) {
+            Text(
+                text = "${formatArrangementTime(playbackState.positionMs)} / ${formatArrangementTime(playbackState.durationMs)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (isPlaying) StatusSupported else StudioTextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+            Text(
+                text = playbackState.errorMessage
+                    ?: "${ArrangementTimelineMath.formatBarBeat(playheadBeat)} · ${
+                        String.format(Locale.US, "%.1f kHz", playbackState.outputSampleRate / 1000.0)
+                    }",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (playbackState.errorMessage != null) StatusUnsupported else StudioTextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+private fun formatArrangementTime(ms: Long): String {
+    val safe = ms.coerceAtLeast(0L)
+    val totalTenths = safe / 100L
+    val tenths = totalTenths % 10L
+    val totalSec = totalTenths / 10L
+    val sec = totalSec % 60L
+    val min = totalSec / 60L
+    return String.format(Locale.US, "%02d:%02d.%d", min, sec, tenths)
+}
+
+@Composable
+private fun ArrangementImportFeedbackBanner(
+    feedback: ArrangementImportFeedback,
+    onDismiss: () -> Unit
+) {
+    val bgColor = when {
+        feedback.isError -> StatusUnsupportedBg
+        feedback.isWarning -> StatusUnverifiedBg
+        else -> StatusSupportedBg
+    }
+    val accentColor = when {
+        feedback.isError -> StatusUnsupported
+        feedback.isWarning -> StatusUnverified
+        else -> StatusSupported
+    }
+    val icon = when {
+        feedback.isError -> Icons.Filled.ErrorOutline
+        feedback.isWarning -> Icons.Filled.Warning
+        else -> Icons.Filled.CheckCircle
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(bgColor)
+            .border(0.5.dp, accentColor.copy(alpha = 0.55f))
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .testTag("arrangement_import_feedback_banner"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(18.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = feedback.title,
+                style = MaterialTheme.typography.labelMedium,
+                color = StudioTextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            feedback.detail?.let { detail ->
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioTextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier
+                .size(28.dp)
+                .testTag("arrangement_dismiss_feedback")
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Dismiss import status",
+                tint = StudioTextSecondary,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArrangementEmptyStateCard(
+    hasLibraryWavs: Boolean,
+    onImportWavsClick: () -> Unit,
+    onPickLibraryClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.testTag("arrangement_empty_state"),
+        color = StudioNavySurface.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, StudioBorderStrong),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.AudioFile,
+                contentDescription = null,
+                tint = ElectricBlueBright,
+                modifier = Modifier.size(28.dp)
+            )
+            Text(
+                text = "No WAV Clips on Timeline",
+                style = MaterialTheme.typography.titleSmall,
+                color = StudioTextPrimary,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Import one or multiple .wav files from storage to arrange clips across tracks. Metadata is streamed from headers without loading full files into RAM.",
+                style = MaterialTheme.typography.bodySmall,
+                color = StudioTextSecondary,
+                textAlign = TextAlign.Center
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = onImportWavsClick,
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                    modifier = Modifier.testTag("arrangement_empty_import_button")
+                ) {
+                    Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Import WAVs")
+                }
+                if (hasLibraryWavs) {
+                    OutlinedButton(
+                        onClick = onPickLibraryClick,
+                        border = BorderStroke(1.dp, VividVioletBright.copy(alpha = 0.6f)),
+                        modifier = Modifier.testTag("arrangement_empty_library_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.LibraryMusic,
+                            contentDescription = null,
+                            tint = VividVioletBright,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text("Library", color = VividVioletBright)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryWavPickerDialog(
+    state: ArrangementState,
+    playableWavs: List<PluginEntity>,
+    onDismiss: () -> Unit,
+    onImportFromDevice: () -> Unit,
+    onSelectLibraryWav: (trackId: String?, wav: PluginEntity) -> Unit
+) {
+    val targetTrack = state.tracks.firstOrNull { it.id == state.selectedTrackId } ?: state.tracks.firstOrNull()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioNavySurface,
+        title = {
+            Text(
+                text = "Add WAV from Library",
+                style = MaterialTheme.typography.titleMedium,
+                color = StudioTextPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Target: ${targetTrack?.name ?: "Track 1"} at ${ArrangementTimelineMath.formatBarBeat(state.playheadBeat)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ElectricBlueBright
+                )
+
+                if (playableWavs.isEmpty()) {
+                    Text(
+                        text = "No supported WAV files in the studio library yet. Use Import WAVs to select one or multiple .wav files directly from your device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioTextSecondary
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        playableWavs.take(6).forEach { wav ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onSelectLibraryWav(targetTrack?.id, wav) }
+                                    .testTag("arrangement_library_wav_${wav.id}"),
+                                color = StudioNavyContainer,
+                                border = BorderStroke(1.dp, StudioBorderSubtle),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AudioFile,
+                                        contentDescription = null,
+                                        tint = VividVioletBright,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = wav.name,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = StudioTextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val metaText = buildList {
+                                            wav.durationMs?.let { ms ->
+                                                val beats = ArrangementTimelineMath.durationMsToBeats(ms, state.bpm)
+                                                add(ArrangementTimelineMath.formatClipDuration(ms, beats))
+                                            }
+                                            wav.sampleRate?.let { sr ->
+                                                add(String.format(Locale.US, "%.1f kHz", sr / 1000.0))
+                                            }
+                                            wav.channels?.let { ch ->
+                                                add(if (ch == 1) "Mono" else if (ch == 2) "Stereo" else "${ch}ch")
+                                            }
+                                            wav.bitDepth?.let { bits -> add("${bits}-bit") }
+                                        }.joinToString(" · ")
+                                        Text(
+                                            text = metaText.ifEmpty { "WAV audio file" },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = StudioTextMuted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onImportFromDevice,
+                colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                modifier = Modifier.testTag("arrangement_dialog_import_wavs")
+            ) {
+                Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Import WAVs")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = StudioTextSecondary)
+            }
+        }
+    )
+}

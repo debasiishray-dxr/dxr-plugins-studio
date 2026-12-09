@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Piano
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.ViewTimeline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -89,6 +90,7 @@ fun HomeScreen(
     onOpenVirtualKeyboard: () -> Unit,
     onImportPluginClick: () -> Unit,
     onOpenMidiStudio: () -> Unit,
+    onOpenArrangement: () -> Unit,
     onOpenMixer: () -> Unit,
     onSelectInstrument: (InstrumentSpec) -> Unit,
     onOpenProject: (MidiProjectEntity) -> Unit,
@@ -340,6 +342,19 @@ fun HomeScreen(
                     Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp), tint = VividVioletBright)
                     Spacer(Modifier.width(6.dp))
                     Text("Open Audio Mixer · EQ & WAV Export", color = VividVioletBright)
+                }
+
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenArrangement,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("home_open_arrangement_button"),
+                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.7f))
+                ) {
+                    Icon(Icons.Filled.ViewTimeline, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Audio Arrangement · Playlist Timeline", color = ElectricBlueBright)
                 }
             }
         }
