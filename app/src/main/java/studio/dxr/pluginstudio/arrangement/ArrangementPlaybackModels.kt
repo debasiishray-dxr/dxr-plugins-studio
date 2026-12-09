@@ -142,7 +142,7 @@ object ArrangementTimelineScheduler {
         }
 
         val timelineFrames = beatsToOutputFrames(
-            beats = state.totalBars.coerceAtLeast(4) * ArrangementTimelineMath.BEATS_PER_BAR,
+            beats = state.totalBars.coerceAtLeast(4) * state.safeBeatsPerBar.toDouble(),
             bpm = state.bpm,
             outputSampleRate = safeRate
         )

@@ -18,9 +18,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -108,18 +111,33 @@ fun PianoRollView(
     val pianoKeyColumnWidth = 52.dp
     val timelineHeight = 24.dp
 
+    val viewportSaver = remember {
+        listSaver<PianoRollViewport, Float>(
+            save = { listOf(it.zoomX, it.zoomY, it.scrollX, it.scrollY) },
+            restore = {
+                PianoRollViewport(
+                    zoomX = it.getOrElse(0) { 1f },
+                    zoomY = it.getOrElse(1) { 1f },
+                    scrollX = it.getOrElse(2) { 0f },
+                    scrollY = it.getOrElse(3) { 0f }
+                )
+            }
+        )
+    }
     var gridSize by remember { mutableStateOf(IntSize.Zero) }
-    var hasInitializedViewport by remember { mutableStateOf(false) }
-    var viewport by remember { mutableStateOf(PianoRollViewport()) }
+    var hasInitializedViewport by rememberSaveable { mutableStateOf(false) }
+    var lastAppliedBaseOctave by rememberSaveable { mutableIntStateOf(baseOctave) }
+    var viewport by rememberSaveable(stateSaver = viewportSaver) { mutableStateOf(PianoRollViewport()) }
 
     val gridWidthPx = gridSize.width.toFloat()
     val gridHeightPx = gridSize.height.toFloat()
 
-    // Initialize viewport centered on baseOctave once measured
+    // Initialize viewport centered on baseOctave once measured; preserve user zoom/scroll across layout changes
     LaunchedEffect(gridSize) {
         if (gridWidthPx > 0f && gridHeightPx > 0f) {
             viewport = if (!hasInitializedViewport) {
                 hasInitializedViewport = true
+                lastAppliedBaseOctave = baseOctave
                 PianoRollViewportMath.resetZoom(
                     baseOctave = baseOctave,
                     stepCount = stepCount,
@@ -155,9 +173,10 @@ fun PianoRollView(
         }
     }
 
-    // Smoothly align vertical viewport when bottom keyboard octave shifts (preserving current H & V zoom)
+    // Only shift vertical scroll when baseOctave explicitly changes (never during playback or tab re-entry)
     LaunchedEffect(baseOctave) {
-        if (hasInitializedViewport && gridHeightPx > 0f) {
+        if (hasInitializedViewport && gridHeightPx > 0f && baseOctave != lastAppliedBaseOctave) {
+            lastAppliedBaseOctave = baseOctave
             val targetY = PianoRollViewportMath.scrollYForOctave(
                 baseOctave = baseOctave,
                 baseRowHeightPx = baseRowHeightPx,
@@ -935,21 +954,21 @@ fun PianoRollView(
                     )
                 }
 
-                // 4. Visible MIDI Note Blocks (pure visual projection of immutable MidiNoteEvent data)
+                // 4. Visible MIDI Note Blocks (pure visual projection of immutable MidiNoteEvent data;
+                //    viewport-sliced horizontally so long notes stay visible & labeled during scroll/playback)
                 val inset = 1.5.dp.toPx().coerceAtMost(rh * 0.12f)
                 val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                val visibleProjectedNotes = PianoRollViewportMath.projectVisibleNotes(
+                    notes = notes,
+                    viewport = viewport,
+                    baseStepWidthPx = baseStepWidthPx,
+                    baseRowHeightPx = baseRowHeightPx,
+                    viewportWidthPx = size.width,
+                    viewportHeightPx = size.height
+                )
 
-                for (note in notes) {
-                    if (note.midiNote !in PianoRollViewportMath.MIN_MIDI_PITCH..PianoRollViewportMath.MAX_MIDI_PITCH) continue
-                    val rowIdx = PianoRollViewportMath.pitchToRowIndex(note.midiNote)
-                    if (rowIdx < firstRow || rowIdx > lastRow) continue
-
-                    val left = note.startStep * sw - viewport.scrollX
-                    val width = note.durationSteps.coerceAtLeast(1) * sw
-                    val right = left + width
-                    if (right < 0f || left > size.width) continue
-
-                    val top = rowIdx * rh - viewport.scrollY
+                for (projected in visibleProjectedNotes) {
+                    val note = projected.note
                     val isSelected = note.id == selectedNoteId
                     val velAlpha = (0.55f + (note.velocity / 127f) * 0.45f).coerceIn(0.55f, 1f)
                     val fillColor = if (isSelected) {
@@ -958,9 +977,11 @@ fun PianoRollView(
                         ElectricBlue.copy(alpha = velAlpha)
                     }
 
-                    val blockLeft = left + inset
-                    val blockTop = top + inset
-                    val blockW = (width - inset * 2f).coerceAtLeast(3f)
+                    val leftInset = if (projected.clippedLeft) 0f else inset
+                    val rightInset = if (projected.clippedRight) 0f else inset
+                    val blockLeft = projected.visibleLeftPx + leftInset
+                    val blockTop = projected.topPx + inset
+                    val blockW = (projected.visibleWidthPx - leftInset - rightInset).coerceAtLeast(3f)
                     val blockH = (rh - inset * 2f).coerceAtLeast(3f)
 
                     // Note body fill
@@ -980,8 +1001,8 @@ fun PianoRollView(
                         size = Size(velBarWidth, velBarHeight)
                     )
 
-                    // Right-edge resize grip indicator
-                    if (blockW >= 14f) {
+                    // Right-edge resize grip indicator (only when true right end is visible)
+                    if (!projected.clippedRight && blockW >= 14f) {
                         val gripWidth = (8.dp.toPx()).coerceAtMost(blockW * 0.3f)
                         val gripLeft = blockLeft + blockW - gripWidth
                         drawRect(
@@ -1007,7 +1028,7 @@ fun PianoRollView(
                         style = Stroke(width = if (isSelected) 1.8f else 1f)
                     )
 
-                    // Draw pitch label when note is wide & tall enough for crisp legibility
+                    // Draw pitch label pinned inside the visible slice so long notes remain legible
                     if (blockW >= 26.dp.toPx() && blockH >= 13.dp.toPx()) {
                         val measured = textMeasurer.measure(
                             text = MidiNoteUtils.noteName(note.midiNote),

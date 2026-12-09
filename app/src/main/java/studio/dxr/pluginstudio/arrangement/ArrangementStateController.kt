@@ -15,6 +15,7 @@ import studio.dxr.pluginstudio.model.ArrangementTrackColor
 import studio.dxr.pluginstudio.model.ArrangementViewport
 import studio.dxr.pluginstudio.model.ClipWaveformState
 import java.util.UUID
+import kotlin.math.ceil
 
 /**
  * Dedicated state controller for the Phase 3.1 Audio Arrangement / Playlist UI.
@@ -122,10 +123,20 @@ class ArrangementStateController(
             ?: st.tracks.firstOrNull()
             ?: return null
 
-        val safeDurBeats = durationBeats
-            .coerceIn(ArrangementTimelineMath.MIN_CLIP_DURATION_BEATS, st.totalBeats)
-        val snappedStart = ArrangementTimelineMath.snapBeat(startBeat, st.snapMode)
-        val clampedStart = ArrangementTimelineMath.clampClipStartBeat(snappedStart, safeDurBeats, st.totalBeats)
+        val safeDurBeats = durationBeats.coerceAtLeast(ArrangementTimelineMath.MIN_CLIP_DURATION_BEATS)
+        val snappedStart = ArrangementTimelineMath.snapBeat(startBeat, st.snapMode, st.safeBeatsPerBar)
+        val requiredBars = requiredBarsForEndBeat(
+            endBeat = snappedStart + safeDurBeats,
+            currentBars = st.totalBars,
+            beatsPerBar = st.safeBeatsPerBar,
+            tailBars = 4
+        )
+        val effectiveTotalBeats = requiredBars * st.safeBeatsPerBar.toDouble()
+        val clampedStart = ArrangementTimelineMath.clampClipStartBeat(
+            rawStartBeat = snappedStart,
+            clipDurationBeats = safeDurBeats,
+            totalBeats = effectiveTotalBeats
+        )
         val resolvedMs = durationMs ?: ArrangementTimelineMath.beatsToDurationMs(safeDurBeats, st.bpm)
 
         val clip = ArrangementClip(
@@ -147,6 +158,7 @@ class ArrangementStateController(
 
         _state.update { current ->
             current.copy(
+                totalBars = maxOf(current.totalBars, requiredBars),
                 clips = current.clips + clip,
                 selectedTrackId = targetTrack.id,
                 selectedClipId = clip.id
@@ -204,24 +216,26 @@ class ArrangementStateController(
             }
 
             val rawStart = (startAtBeat ?: st.playheadBeat).coerceAtLeast(0.0)
-            val snappedStart = ArrangementTimelineMath.snapBeat(rawStart, st.snapMode)
+            val snappedStart = ArrangementTimelineMath.snapBeat(rawStart, st.snapMode, st.safeBeatsPerBar)
 
-            // Auto-expand project bars up to 64 bars if an imported WAV needs more timeline room
+            // Dynamically expand timeline bars without any artificial 64-bar cap so arbitrarily long
+            // audio files (e.g., 182s WAV = 45.5 bars @ 60 BPM or 91.0 bars @ 120 BPM) keep their
+            // exact duration and have immediate room to be dragged later along the timeline.
             val maxNeededEndBeat = specs.maxOf { spec ->
                 snappedStart + ArrangementTimelineMath.durationMsToBeats(spec.durationMs, st.bpm)
             }
-            val expandedBars = when {
-                maxNeededEndBeat <= st.totalBars * ArrangementTimelineMath.BEATS_PER_BAR -> st.totalBars
-                maxNeededEndBeat <= 16 * ArrangementTimelineMath.BEATS_PER_BAR -> 16
-                maxNeededEndBeat <= 32 * ArrangementTimelineMath.BEATS_PER_BAR -> 32
-                else -> 64
-            }.coerceAtLeast(st.totalBars)
-            val effectiveTotalBeats = expandedBars * ArrangementTimelineMath.BEATS_PER_BAR
+            val expandedBars = requiredBarsForEndBeat(
+                endBeat = maxNeededEndBeat,
+                currentBars = st.totalBars,
+                beatsPerBar = st.safeBeatsPerBar,
+                tailBars = 8
+            )
+            val effectiveTotalBeats = expandedBars * st.safeBeatsPerBar.toDouble()
 
             specs.forEachIndexed { idx, spec ->
                 val targetTrack = tracksMutable[anchorTrackIdx + idx]
                 val durBeats = ArrangementTimelineMath.durationMsToBeats(spec.durationMs, st.bpm)
-                    .coerceIn(ArrangementTimelineMath.MIN_CLIP_DURATION_BEATS, effectiveTotalBeats)
+                    .coerceAtLeast(ArrangementTimelineMath.MIN_CLIP_DURATION_BEATS)
                 val clampedStart = ArrangementTimelineMath.clampClipStartBeat(
                     rawStartBeat = snappedStart,
                     clipDurationBeats = durBeats,
@@ -398,14 +412,16 @@ class ArrangementStateController(
     }
 
     /**
-     * Moves a clip to [targetTrackId] and [rawStartBeat] while honoring snap-to-grid and
-     * clamping strictly inside valid timeline bounds `[0.0 .. totalBeats - durationBeats]`.
+     * Moves a clip to [targetTrackId] and [rawStartBeat] while honoring snap-to-grid, preventing
+     * negative timeline positions, preserving duration/URI/metadata, and automatically expanding
+     * the timeline when a clip is dragged beyond the current bar count (up to [ArrangementTimelineMath.MAX_TOTAL_BARS]).
      */
     fun moveClip(
         clipId: String,
         targetTrackId: String? = null,
         rawStartBeat: Double,
-        applySnap: Boolean = true
+        applySnap: Boolean = true,
+        autoExpandTimeline: Boolean = true
     ) {
         _state.update { st ->
             val existing = st.clips.firstOrNull { it.id == clipId } ?: return@update st
@@ -415,19 +431,39 @@ class ArrangementStateController(
                 existing.trackId
             }
             val snapped = if (applySnap) {
-                ArrangementTimelineMath.snapBeat(rawStartBeat, st.snapMode)
+                ArrangementTimelineMath.snapBeat(rawStartBeat, st.snapMode, st.safeBeatsPerBar)
             } else {
-                rawStartBeat
+                rawStartBeat.coerceAtLeast(0.0)
             }
-            val clampedStart = ArrangementTimelineMath.clampClipStartBeat(
-                rawStartBeat = snapped,
-                clipDurationBeats = existing.durationBeats,
-                totalBeats = st.totalBeats
-            )
-            if (existing.trackId == resolvedTrackId && existing.startBeat == clampedStart) {
+            val maxAllowedBeats = ArrangementTimelineMath.MAX_TOTAL_BARS * st.safeBeatsPerBar.toDouble()
+            val clampedStart = if (autoExpandTimeline) {
+                val maxStart = (maxAllowedBeats - existing.durationBeats).coerceAtLeast(0.0)
+                snapped.coerceIn(0.0, maxStart)
+            } else {
+                ArrangementTimelineMath.clampClipStartBeat(
+                    rawStartBeat = snapped,
+                    clipDurationBeats = existing.durationBeats,
+                    totalBeats = st.totalBeats
+                )
+            }
+            val updatedBars = if (autoExpandTimeline) {
+                requiredBarsForEndBeat(
+                    endBeat = clampedStart + existing.durationBeats,
+                    currentBars = st.totalBars,
+                    beatsPerBar = st.safeBeatsPerBar,
+                    tailBars = 4
+                )
+            } else {
+                st.totalBars
+            }
+            if (existing.trackId == resolvedTrackId &&
+                existing.startBeat == clampedStart &&
+                updatedBars == st.totalBars
+            ) {
                 return@update st
             }
             st.copy(
+                totalBars = updatedBars,
                 clips = st.clips.map { clip ->
                     if (clip.id == clipId) {
                         clip.copy(trackId = resolvedTrackId, startBeat = clampedStart)
@@ -487,25 +523,32 @@ class ArrangementStateController(
     }
 
     fun setTotalBars(bars: Int) {
-        val normalizedBars = when {
-            bars >= 64 -> 64
-            bars >= 32 -> 32
-            bars >= 16 -> 16
-            else -> 8
-        }
+        val requestedBars = bars.coerceIn(8, ArrangementTimelineMath.MAX_TOTAL_BARS)
         _state.update { st ->
-            val newTotalBeats = normalizedBars * ArrangementTimelineMath.BEATS_PER_BAR
+            val bpb = st.safeBeatsPerBar.toDouble()
+            // Never truncate real imported audio clips when the user switches bar length presets
+            val minBarsForAudioClips = st.clips
+                .filter { it.sourceUri != null && it.durationMs > 0L }
+                .maxOfOrNull { ceil(it.durationBeats / bpb).toInt() }
+                ?: 8
+            val normalizedBars = maxOf(requestedBars, minBarsForAudioClips)
+                .coerceAtMost(ArrangementTimelineMath.MAX_TOTAL_BARS)
+            val newTotalBeats = normalizedBars * bpb
             st.copy(
                 totalBars = normalizedBars,
                 playheadBeat = st.playheadBeat.coerceIn(0.0, newTotalBeats),
                 clips = st.clips.map { clip ->
-                    val clampedDur = clip.durationBeats.coerceAtMost(newTotalBeats)
+                    val preservedDur = if (clip.sourceUri != null && clip.durationMs > 0L) {
+                        clip.durationBeats
+                    } else {
+                        clip.durationBeats.coerceAtMost(newTotalBeats)
+                    }
                     val clampedStart = ArrangementTimelineMath.clampClipStartBeat(
                         rawStartBeat = clip.startBeat,
-                        clipDurationBeats = clampedDur,
+                        clipDurationBeats = preservedDur,
                         totalBeats = newTotalBeats
                     )
-                    clip.copy(startBeat = clampedStart, durationBeats = clampedDur)
+                    clip.copy(startBeat = clampedStart, durationBeats = preservedDur)
                 }
             )
         }
@@ -514,8 +557,43 @@ class ArrangementStateController(
     fun setBpm(bpm: Int) {
         val clamped = bpm.coerceIn(40, 240)
         _state.update { st ->
-            if (st.bpm == clamped) st else st.copy(bpm = clamped)
+            if (st.bpm == clamped) return@update st
+            // Keep real imported WAV clips visually locked to their exact audio duration in seconds
+            // (e.g., 182s WAV = 45.5 bars at 60 BPM and 91.0 bars at 120 BPM) without truncation.
+            val updatedClips = st.clips.map { clip ->
+                if (clip.sourceUri != null && clip.durationMs > 0L) {
+                    clip.copy(durationBeats = ArrangementTimelineMath.durationMsToBeats(clip.durationMs, clamped))
+                } else {
+                    clip.copy(durationMs = ArrangementTimelineMath.beatsToDurationMs(clip.durationBeats, clamped))
+                }
+            }
+            val maxEndBeat = updatedClips.maxOfOrNull { it.endBeat } ?: 0.0
+            val updatedBars = requiredBarsForEndBeat(
+                endBeat = maxEndBeat,
+                currentBars = st.totalBars,
+                beatsPerBar = st.safeBeatsPerBar,
+                tailBars = 4
+            )
+            st.copy(
+                bpm = clamped,
+                totalBars = updatedBars,
+                clips = updatedClips
+            )
         }
+    }
+
+    private fun requiredBarsForEndBeat(
+        endBeat: Double,
+        currentBars: Int,
+        beatsPerBar: Int = 4,
+        tailBars: Int = 4
+    ): Int {
+        val bpb = beatsPerBar.coerceIn(2, 12).toDouble()
+        val neededBars = ceil(endBeat.coerceAtLeast(0.0) / bpb).toInt()
+        if (neededBars <= currentBars) return currentBars
+        val withTail = neededBars + tailBars
+        val aligned = ((withTail + 3) / 4) * 4
+        return aligned.coerceIn(currentBars, ArrangementTimelineMath.MAX_TOTAL_BARS)
     }
 
     fun updateViewport(transform: (ArrangementViewport) -> ArrangementViewport) {

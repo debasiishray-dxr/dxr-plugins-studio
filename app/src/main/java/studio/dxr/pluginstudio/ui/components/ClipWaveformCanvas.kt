@@ -31,8 +31,8 @@ fun ClipWaveformCanvas(
     peaks: WaveformPeakData,
     accentColor: Color,
     isSelected: Boolean,
-    clipScreenX: Float,
-    viewportWidthPx: Float,
+    visibleStartFrac: Float = 0f,
+    visibleEndFrac: Float = 1f,
     modifier: Modifier = Modifier
 ) {
     val waveColor = if (isSelected) {
@@ -47,6 +47,9 @@ fun ClipWaveformCanvas(
     }
     val dividerColor = StudioBorderSubtle.copy(alpha = 0.55f)
 
+    val safeStartFrac = visibleStartFrac.coerceIn(0f, 1f)
+    val safeEndFrac = visibleEndFrac.coerceIn(safeStartFrac, 1f)
+
     Canvas(
         modifier = modifier
             .fillMaxSize()
@@ -55,19 +58,7 @@ fun ClipWaveformCanvas(
         val w = size.width
         val h = size.height
         if (w <= 1f || h <= 2f || peaks.bucketCount <= 0) return@Canvas
-
-        // Determine visible horizontal pixel slice within this clip to skip off-screen drawing
-        val visStart = if (viewportWidthPx > 0f) {
-            (-clipScreenX).coerceIn(0f, w)
-        } else {
-            0f
-        }
-        val visEnd = if (viewportWidthPx > 0f) {
-            (viewportWidthPx - clipScreenX).coerceIn(0f, w)
-        } else {
-            w
-        }
-        if (visEnd <= visStart) return@Canvas
+        if (safeEndFrac <= safeStartFrac) return@Canvas
 
         val rightPeaks = peaks.right
         if (peaks.isStereo && rightPeaks != null) {
@@ -76,40 +67,39 @@ fun ClipWaveformCanvas(
             val rightCenterY = h * 0.75f
             val halfLaneAmp = (h * 0.22f).coerceAtLeast(2f)
 
-            // Center divider & per-channel zero-dB baselines
             drawLine(
                 color = dividerColor,
-                start = Offset(visStart, midDividerY),
-                end = Offset(visEnd, midDividerY),
+                start = Offset(0f, midDividerY),
+                end = Offset(w, midDividerY),
                 strokeWidth = 0.8f
             )
             drawLine(
                 color = baselineColor,
-                start = Offset(visStart, leftCenterY),
-                end = Offset(visEnd, leftCenterY),
+                start = Offset(0f, leftCenterY),
+                end = Offset(w, leftCenterY),
                 strokeWidth = 0.8f
             )
             drawLine(
                 color = baselineColor,
-                start = Offset(visStart, rightCenterY),
-                end = Offset(visEnd, rightCenterY),
+                start = Offset(0f, rightCenterY),
+                end = Offset(w, rightCenterY),
                 strokeWidth = 0.8f
             )
 
             drawChannelPeaks(
                 channel = peaks.left,
-                totalClipWidth = w,
-                visStartX = visStart,
-                visEndX = visEnd,
+                canvasWidth = w,
+                visibleStartFrac = safeStartFrac,
+                visibleEndFrac = safeEndFrac,
                 centerY = leftCenterY,
                 halfAmplitudePx = halfLaneAmp,
                 color = waveColor
             )
             drawChannelPeaks(
                 channel = rightPeaks,
-                totalClipWidth = w,
-                visStartX = visStart,
-                visEndX = visEnd,
+                canvasWidth = w,
+                visibleStartFrac = safeStartFrac,
+                visibleEndFrac = safeEndFrac,
                 centerY = rightCenterY,
                 halfAmplitudePx = halfLaneAmp,
                 color = waveColor.copy(alpha = if (isSelected) 0.86f else 0.78f)
@@ -120,16 +110,16 @@ fun ClipWaveformCanvas(
 
             drawLine(
                 color = baselineColor,
-                start = Offset(visStart, centerY),
-                end = Offset(visEnd, centerY),
+                start = Offset(0f, centerY),
+                end = Offset(w, centerY),
                 strokeWidth = 0.9f
             )
 
             drawChannelPeaks(
                 channel = peaks.left,
-                totalClipWidth = w,
-                visStartX = visStart,
-                visEndX = visEnd,
+                canvasWidth = w,
+                visibleStartFrac = safeStartFrac,
+                visibleEndFrac = safeEndFrac,
                 centerY = centerY,
                 halfAmplitudePx = halfAmp,
                 color = waveColor
@@ -140,28 +130,29 @@ fun ClipWaveformCanvas(
 
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawChannelPeaks(
     channel: WaveformChannelPeaks,
-    totalClipWidth: Float,
-    visStartX: Float,
-    visEndX: Float,
+    canvasWidth: Float,
+    visibleStartFrac: Float,
+    visibleEndFrac: Float,
     centerY: Float,
     halfAmplitudePx: Float,
     color: Color
 ) {
     val count = channel.size
-    if (count <= 0 || totalClipWidth <= 0f) return
+    if (count <= 0 || canvasWidth <= 0f) return
 
     val mins = channel.mins
     val maxs = channel.maxs
+    val spanFrac = (visibleEndFrac - visibleStartFrac).coerceAtLeast(1e-6f)
 
-    // Use a 2 px column step for crisp DAW-grade bars with low draw-call overhead
+    // Use a 2 px column step for crisp DAW-grade waveform envelopes with low draw-call overhead
     val columnStepPx = 2f
     val strokeW = 1.6f
-    val startCol = (floor(visStartX / columnStepPx) * columnStepPx).coerceAtLeast(0f)
 
-    var x = startCol
-    while (x <= visEndX) {
-        val fracStart = (x / totalClipWidth).coerceIn(0f, 1f)
-        val fracEnd = ((x + columnStepPx) / totalClipWidth).coerceIn(0f, 1f)
+    var x = 0f
+    while (x <= canvasWidth) {
+        val fracStart = (visibleStartFrac + (x / canvasWidth) * spanFrac).coerceIn(0f, 1f)
+        val fracEnd = (visibleStartFrac + ((x + columnStepPx) / canvasWidth) * spanFrac)
+            .coerceIn(fracStart, 1f)
 
         val bStart = floor(fracStart * count).toInt().coerceIn(0, count - 1)
         val bEnd = (ceil(fracEnd * count).toInt() - 1).coerceIn(bStart, count - 1)
@@ -183,7 +174,6 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawChannelPeaks(
             val bottomY = centerY - (minPeak.coerceIn(-1f, 1f) * halfAmplitudePx)
             val y1 = minOf(topY, bottomY)
             val y2 = maxOf(topY, bottomY)
-            // Guarantee faint non-zero audio (e.g. near-silence) remains subtly visible (1px)
             val adjustedY2 = if (y2 - y1 < 1f) y1 + 1f else y2
 
             drawLine(

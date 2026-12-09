@@ -173,12 +173,13 @@ data class ArrangementViewport(
     val scrollX: Float = 0f
 ) {
     val zoomXPercent: Int
-        get() = (zoomX * 100f).roundToInt()
+        get() = (zoomX * 100f).roundToInt().coerceAtLeast(1)
 }
 
 data class ArrangementState(
     val projectName: String = "DXR Arrangement",
     val bpm: Int = 120,
+    val beatsPerBar: Int = 4,
     val totalBars: Int = 16,
     val tracks: List<ArrangementTrack> = emptyList(),
     val clips: List<ArrangementClip> = emptyList(),
@@ -191,8 +192,17 @@ data class ArrangementState(
     val importFeedback: ArrangementImportFeedback? = null,
     val waveformsByUri: Map<String, ClipWaveformState> = emptyMap()
 ) {
+    val safeBeatsPerBar: Int
+        get() = beatsPerBar.coerceIn(2, 12)
+
     val totalBeats: Double
-        get() = totalBars.coerceAtLeast(4) * ArrangementTimelineMath.BEATS_PER_BAR
+        get() = totalBars.coerceAtLeast(4) * safeBeatsPerBar.toDouble()
+
+    val secondsPerBeat: Double
+        get() = ArrangementTimelineMath.secondsPerBeat(bpm)
+
+    val secondsPerBar: Double
+        get() = ArrangementTimelineMath.secondsPerBar(bpm, safeBeatsPerBar)
 
     val hasAnySoloedTrack: Boolean
         get() = tracks.any { it.isSoloed }
@@ -204,41 +214,96 @@ data class ArrangementState(
 }
 
 /**
- * Pure, JVM-testable horizontal zoom, scrolling, snapping, boundary clamping, and coordinate
- * projection utilities for the Phase 3.1 Audio Arrangement timeline.
+ * Viewport-clipped screen projection of an [ArrangementClip].
+ *
+ * Guarantees `screenWidthPx <= viewportWidthPx` so arbitrarily long audio clips (e.g., 182s WAV
+ * spanning 45.5–91+ bars) are NEVER silently clamped by bounded Compose parent constraints, NEVER
+ * exceed GPU max texture sizes, and NEVER vanish when scrolled past the left viewport edge.
+ */
+data class ClipViewportSlice(
+    val fullLeftPx: Double,
+    val fullRightPx: Double,
+    val fullWidthPx: Double,
+    val screenLeftPx: Float,
+    val screenRightPx: Float,
+    val screenWidthPx: Float,
+    val visibleStartFrac: Float,
+    val visibleEndFrac: Float,
+    val clippedLeft: Boolean,
+    val clippedRight: Boolean
+)
+
+/**
+ * Single authoritative coordinate system shared by the arrangement timeline ruler, grid,
+ * audio clips, waveform renderer, playhead, and clip drag hit-testing.
+ *
+ * All time <-> musical beat <-> pixel conversions use `Double` precision internally to prevent
+ * rounding drift across multi-minute / multi-hundred-bar projects.
  */
 object ArrangementTimelineMath {
     const val BEATS_PER_BAR = 4.0
     const val MIN_CLIP_DURATION_BEATS = 0.25
+    const val MAX_TOTAL_BARS = 1024
 
     const val BASE_BEAT_WIDTH_DP = 44f
     const val TRACK_HEIGHT_DP = 76f
     const val TRACK_SPACING_DP = 4f
     const val TRACK_HEADER_WIDTH_DP = 132f
-    const val RULER_HEIGHT_DP = 28f
+    const val RULER_HEIGHT_DP = 40f
 
-    const val MIN_ZOOM_X = 0.25f
-    const val MAX_ZOOM_X = 4.0f
+    const val MIN_ZOOM_X = 0.01f
+    const val MAX_ZOOM_X = 6.0f
     const val BUTTON_ZOOM_FACTOR = 1.25f
 
-    fun beatWidthPx(baseBeatWidthPx: Float, zoomX: Float): Float {
-        return baseBeatWidthPx * zoomX.coerceIn(MIN_ZOOM_X, MAX_ZOOM_X)
+    fun secondsPerBeat(bpm: Int): Double {
+        return 60.0 / bpm.coerceIn(40, 240).toDouble()
     }
 
-    fun contentWidthPx(totalBars: Int, baseBeatWidthPx: Float, zoomX: Float): Float {
-        val totalBeats = totalBars.coerceAtLeast(4) * BEATS_PER_BAR
-        return (totalBeats * beatWidthPx(baseBeatWidthPx, zoomX)).toFloat()
+    fun secondsPerBar(bpm: Int, beatsPerBar: Int = 4): Double {
+        return secondsPerBeat(bpm) * beatsPerBar.coerceIn(2, 12).toDouble()
+    }
+
+    fun beatWidthPxDouble(baseBeatWidthPx: Float, zoomX: Float): Double {
+        return baseBeatWidthPx.toDouble() * zoomX.coerceIn(MIN_ZOOM_X, MAX_ZOOM_X).toDouble()
+    }
+
+    fun beatWidthPx(baseBeatWidthPx: Float, zoomX: Float): Float {
+        return beatWidthPxDouble(baseBeatWidthPx, zoomX).toFloat()
+    }
+
+    fun pixelsPerSecond(baseBeatWidthPx: Float, zoomX: Float, bpm: Int): Double {
+        return beatWidthPxDouble(baseBeatWidthPx, zoomX) / secondsPerBeat(bpm)
+    }
+
+    fun contentWidthPxDouble(
+        totalBars: Int,
+        baseBeatWidthPx: Float,
+        zoomX: Float,
+        beatsPerBar: Int = 4
+    ): Double {
+        val totalBeats = totalBars.coerceAtLeast(4) * beatsPerBar.coerceIn(2, 12).toDouble()
+        return totalBeats * beatWidthPxDouble(baseBeatWidthPx, zoomX)
+    }
+
+    fun contentWidthPx(
+        totalBars: Int,
+        baseBeatWidthPx: Float,
+        zoomX: Float,
+        beatsPerBar: Int = 4
+    ): Float {
+        return contentWidthPxDouble(totalBars, baseBeatWidthPx, zoomX, beatsPerBar).toFloat()
     }
 
     fun clampViewport(
         viewport: ArrangementViewport,
         totalBars: Int,
         baseBeatWidthPx: Float,
-        viewportWidthPx: Float
+        viewportWidthPx: Float,
+        beatsPerBar: Int = 4
     ): ArrangementViewport {
         val clampedZoom = viewport.zoomX.coerceIn(MIN_ZOOM_X, MAX_ZOOM_X)
-        val maxScroll = (contentWidthPx(totalBars, baseBeatWidthPx, clampedZoom) - viewportWidthPx.coerceAtLeast(0f))
-            .coerceAtLeast(0f)
+        val maxScroll = (contentWidthPxDouble(totalBars, baseBeatWidthPx, clampedZoom, beatsPerBar) -
+            viewportWidthPx.coerceAtLeast(0f).toDouble()).coerceAtLeast(0.0).toFloat()
         return ArrangementViewport(
             zoomX = clampedZoom,
             scrollX = viewport.scrollX.coerceIn(0f, maxScroll)
@@ -250,13 +315,15 @@ object ArrangementTimelineMath {
         deltaScreenX: Float,
         totalBars: Int,
         baseBeatWidthPx: Float,
-        viewportWidthPx: Float
+        viewportWidthPx: Float,
+        beatsPerBar: Int = 4
     ): ArrangementViewport {
         return clampViewport(
             viewport = viewport.copy(scrollX = viewport.scrollX - deltaScreenX),
             totalBars = totalBars,
             baseBeatWidthPx = baseBeatWidthPx,
-            viewportWidthPx = viewportWidthPx
+            viewportWidthPx = viewportWidthPx,
+            beatsPerBar = beatsPerBar
         )
     }
 
@@ -271,17 +338,19 @@ object ArrangementTimelineMath {
         currFocalX: Float,
         totalBars: Int,
         baseBeatWidthPx: Float,
-        viewportWidthPx: Float
+        viewportWidthPx: Float,
+        beatsPerBar: Int = 4
     ): ArrangementViewport {
         val oldZoom = viewport.zoomX.coerceIn(MIN_ZOOM_X, MAX_ZOOM_X)
         val newZoom = (oldZoom * scaleX).coerceIn(MIN_ZOOM_X, MAX_ZOOM_X)
-        val ratio = newZoom / oldZoom
-        val newScrollX = (viewport.scrollX + prevFocalX) * ratio - currFocalX
+        val ratio = newZoom.toDouble() / oldZoom.toDouble()
+        val newScrollX = ((viewport.scrollX.toDouble() + prevFocalX.toDouble()) * ratio - currFocalX.toDouble()).toFloat()
         return clampViewport(
             viewport = ArrangementViewport(zoomX = newZoom, scrollX = newScrollX),
             totalBars = totalBars,
             baseBeatWidthPx = baseBeatWidthPx,
-            viewportWidthPx = viewportWidthPx
+            viewportWidthPx = viewportWidthPx,
+            beatsPerBar = beatsPerBar
         )
     }
 
@@ -289,48 +358,55 @@ object ArrangementTimelineMath {
         clips: List<ArrangementClip>,
         totalBars: Int,
         baseBeatWidthPx: Float,
-        viewportWidthPx: Float
+        viewportWidthPx: Float,
+        beatsPerBar: Int = 4
     ): ArrangementViewport {
         if (viewportWidthPx <= 0f || baseBeatWidthPx <= 0f) {
             return ArrangementViewport(zoomX = 1f, scrollX = 0f)
         }
-        val projectBeats = totalBars.coerceAtLeast(4) * BEATS_PER_BAR
+        val bpb = beatsPerBar.coerceIn(2, 12).toDouble()
+        val projectBeats = totalBars.coerceAtLeast(4) * bpb
         val spanBeats = if (clips.isNotEmpty()) {
             val maxEnd = clips.maxOf { it.endBeat }
-            // Round up to next full bar with a minimum 4-bar view, capped at projectBeats
-            val paddedBars = max(4, ((maxEnd / BEATS_PER_BAR).toInt() + 1))
-            (paddedBars * BEATS_PER_BAR).coerceAtMost(projectBeats)
+            val paddedBars = max(4, kotlin.math.ceil(maxEnd / bpb).toInt() + 1)
+            (paddedBars * bpb).coerceAtMost(projectBeats)
         } else {
             projectBeats
         }
-        val targetZoom = (viewportWidthPx / (spanBeats * baseBeatWidthPx).toFloat())
+        val targetZoom = (viewportWidthPx.toDouble() / (spanBeats * baseBeatWidthPx.toDouble()))
+            .toFloat()
             .coerceIn(MIN_ZOOM_X, MAX_ZOOM_X)
         return clampViewport(
             viewport = ArrangementViewport(zoomX = targetZoom, scrollX = 0f),
             totalBars = totalBars,
             baseBeatWidthPx = baseBeatWidthPx,
-            viewportWidthPx = viewportWidthPx
+            viewportWidthPx = viewportWidthPx,
+            beatsPerBar = beatsPerBar
         )
     }
 
     fun resetZoom(
         totalBars: Int,
         baseBeatWidthPx: Float,
-        viewportWidthPx: Float
+        viewportWidthPx: Float,
+        beatsPerBar: Int = 4
     ): ArrangementViewport {
         return clampViewport(
             viewport = ArrangementViewport(zoomX = 1f, scrollX = 0f),
             totalBars = totalBars,
             baseBeatWidthPx = baseBeatWidthPx,
-            viewportWidthPx = viewportWidthPx
+            viewportWidthPx = viewportWidthPx,
+            beatsPerBar = beatsPerBar
         )
     }
 
-    fun snapBeat(rawBeat: Double, snapMode: ArrangementSnapMode): Double {
+    fun snapBeat(rawBeat: Double, snapMode: ArrangementSnapMode, beatsPerBar: Int = 4): Double {
         val safeRaw = rawBeat.coerceAtLeast(0.0)
-        val div = snapMode.beatDivision
+        val div = when (snapMode) {
+            ArrangementSnapMode.BAR -> beatsPerBar.coerceIn(2, 12).toDouble()
+            else -> snapMode.beatDivision
+        }
         if (div <= 0.0) {
-            // Keep sub-millisecond precision clean to 1/100 beat in Free mode
             return round(safeRaw * 100.0) / 100.0
         }
         return round(safeRaw / div) * div
@@ -346,8 +422,35 @@ object ArrangementTimelineMath {
         return rawStartBeat.coerceIn(0.0, maxStart)
     }
 
+    fun beatToWorldX(beat: Double, baseBeatWidthPx: Float, zoomX: Float): Double {
+        return beat * beatWidthPxDouble(baseBeatWidthPx, zoomX)
+    }
+
+    fun secondsToWorldX(seconds: Double, bpm: Int, baseBeatWidthPx: Float, zoomX: Float): Double {
+        return seconds * pixelsPerSecond(baseBeatWidthPx, zoomX, bpm)
+    }
+
     fun beatToScreenX(beat: Double, viewport: ArrangementViewport, baseBeatWidthPx: Float): Float {
-        return (beat * beatWidthPx(baseBeatWidthPx, viewport.zoomX) - viewport.scrollX).toFloat()
+        return (beatToWorldX(beat, baseBeatWidthPx, viewport.zoomX) - viewport.scrollX.toDouble()).toFloat()
+    }
+
+    fun secondsToScreenX(
+        seconds: Double,
+        bpm: Int,
+        viewport: ArrangementViewport,
+        baseBeatWidthPx: Float
+    ): Float {
+        return (secondsToWorldX(seconds, bpm, baseBeatWidthPx, viewport.zoomX) - viewport.scrollX.toDouble()).toFloat()
+    }
+
+    fun screenXToBeatUnclamped(
+        screenX: Float,
+        viewport: ArrangementViewport,
+        baseBeatWidthPx: Float
+    ): Double {
+        val bw = beatWidthPxDouble(baseBeatWidthPx, viewport.zoomX)
+        if (bw <= 0.0) return 0.0
+        return (screenX.toDouble() + viewport.scrollX.toDouble()) / bw
     }
 
     fun screenXToBeat(
@@ -356,17 +459,133 @@ object ArrangementTimelineMath {
         totalBeats: Double,
         baseBeatWidthPx: Float
     ): Double {
-        val bw = beatWidthPx(baseBeatWidthPx, viewport.zoomX)
-        if (bw <= 0f) return 0.0
-        return ((screenX + viewport.scrollX) / bw).toDouble().coerceIn(0.0, totalBeats)
+        return screenXToBeatUnclamped(screenX, viewport, baseBeatWidthPx).coerceIn(0.0, totalBeats)
+    }
+
+    /**
+     * Computes the exact viewport-clipped screen slice of a clip along with the normalized
+     * `[visibleStartFrac .. visibleEndFrac]` fraction of the clip's audio/waveform currently
+     * inside `[0 .. viewportWidthPx]`.
+     *
+     * Returns `null` ONLY when the clip lies completely outside the horizontal viewport.
+     */
+    fun clipVisualSlice(
+        clipStartBeat: Double,
+        clipDurationBeats: Double,
+        viewport: ArrangementViewport,
+        baseBeatWidthPx: Float,
+        viewportWidthPx: Float
+    ): ClipViewportSlice? {
+        if (viewportWidthPx <= 0f || baseBeatWidthPx <= 0f) return null
+        val safeDur = clipDurationBeats.coerceAtLeast(MIN_CLIP_DURATION_BEATS)
+        val bw = beatWidthPxDouble(baseBeatWidthPx, viewport.zoomX)
+        val scroll = viewport.scrollX.toDouble()
+
+        val fullLeft = clipStartBeat * bw - scroll
+        val fullWidth = safeDur * bw
+        val fullRight = fullLeft + fullWidth
+        val viewW = viewportWidthPx.toDouble()
+
+        if (fullRight <= 0.0 || fullLeft >= viewW) return null
+
+        val visLeft = fullLeft.coerceIn(0.0, viewW)
+        val visRight = fullRight.coerceIn(visLeft, viewW)
+        val visWidth = (visRight - visLeft).coerceAtLeast(0.0)
+        if (visWidth <= 0.0) return null
+
+        val startFrac = if (fullWidth > 0.0) {
+            ((visLeft - fullLeft) / fullWidth).coerceIn(0.0, 1.0)
+        } else 0.0
+        val endFrac = if (fullWidth > 0.0) {
+            ((visRight - fullLeft) / fullWidth).coerceIn(startFrac, 1.0)
+        } else 1.0
+
+        return ClipViewportSlice(
+            fullLeftPx = fullLeft,
+            fullRightPx = fullRight,
+            fullWidthPx = fullWidth,
+            screenLeftPx = visLeft.toFloat(),
+            screenRightPx = visRight.toFloat(),
+            screenWidthPx = visWidth.toFloat(),
+            visibleStartFrac = startFrac.toFloat(),
+            visibleEndFrac = endFrac.toFloat(),
+            clippedLeft = fullLeft < -0.5,
+            clippedRight = fullRight > viewW + 0.5
+        )
+    }
+
+    /**
+     * Pure, JVM-testable hit-test matching the exact rendered track lanes and clip screen rects.
+     * Ensures even heavily zoomed-out short clips remain easy to grab on touchscreens while
+     * preferring the currently selected clip if clips overlap on the same track.
+     */
+    fun hitTestClip(
+        screenX: Float,
+        screenY: Float,
+        clips: List<ArrangementClip>,
+        tracks: List<ArrangementTrack>,
+        selectedClipId: String?,
+        viewport: ArrangementViewport,
+        baseBeatWidthPx: Float,
+        viewportWidthPx: Float,
+        trackHeightPx: Float,
+        trackPitchPx: Float,
+        minTouchWidthPx: Float = 28f
+    ): ArrangementClip? {
+        if (tracks.isEmpty() || trackPitchPx <= 0f || screenY < 0f) return null
+        val trackIdx = (screenY / trackPitchPx).toInt()
+        if (trackIdx !in tracks.indices) return null
+        val localY = screenY - trackIdx * trackPitchPx
+        if (localY < 0f || localY > trackHeightPx) return null
+
+        val trackId = tracks[trackIdx].id
+        val candidates = clips.filter { it.trackId == trackId }
+        if (candidates.isEmpty()) return null
+
+        // Check selected clip first, then reverse Z-order (topmost rendered clip wins)
+        val ordered = buildList {
+            candidates.firstOrNull { it.id == selectedClipId }?.let { add(it) }
+            candidates.asReversed().forEach { if (it.id != selectedClipId) add(it) }
+        }
+
+        for (clip in ordered) {
+            val slice = clipVisualSlice(
+                clipStartBeat = clip.startBeat,
+                clipDurationBeats = clip.durationBeats,
+                viewport = viewport,
+                baseBeatWidthPx = baseBeatWidthPx,
+                viewportWidthPx = viewportWidthPx
+            ) ?: continue
+
+            val halfPad = ((minTouchWidthPx - slice.screenWidthPx).coerceAtLeast(0f)) / 2f
+            if (screenX >= slice.screenLeftPx - halfPad && screenX <= slice.screenRightPx + halfPad) {
+                return clip
+            }
+        }
+        return null
+    }
+
+    /**
+     * Exact audio duration (ms) -> musical beats conversion derived strictly from project [bpm].
+     * Never truncates or coarsely rounds long audio files (e.g., 182,000 ms @ 60 BPM = 182.0 beats
+     * = 45.5 bars; @ 120 BPM = 364.0 beats = 91.0 bars).
+     */
+    fun msToExactBeats(durationMs: Long, bpm: Int): Double {
+        if (durationMs <= 0L) return 0.0
+        return (durationMs.toDouble() / 1000.0) / secondsPerBeat(bpm)
     }
 
     fun durationMsToBeats(durationMs: Long, bpm: Int): Double {
-        val safeBpm = bpm.coerceIn(40, 240)
         if (durationMs <= 0L) return BEATS_PER_BAR
-        val rawBeats = (durationMs.toDouble() * safeBpm.toDouble()) / 60_000.0
-        // Quantize lightly to 1/16th beat for clean timeline representation, minimum 0.5 beats
-        return (round(rawBeats * 4.0) / 4.0).coerceAtLeast(0.5)
+        return msToExactBeats(durationMs, bpm).coerceAtLeast(MIN_CLIP_DURATION_BEATS)
+    }
+
+    fun beatsToSeconds(beats: Double, bpm: Int): Double {
+        return beats.coerceAtLeast(0.0) * secondsPerBeat(bpm)
+    }
+
+    fun secondsToBeats(seconds: Double, bpm: Int): Double {
+        return seconds.coerceAtLeast(0.0) / secondsPerBeat(bpm)
     }
 
     fun beatsToDurationMs(beats: Double, bpm: Int): Long {
@@ -374,10 +593,11 @@ object ArrangementTimelineMath {
         return ((beats.coerceAtLeast(0.0) * 60_000.0) / safeBpm.toDouble()).toLong()
     }
 
-    fun formatBarBeat(beat: Double): String {
+    fun formatBarBeat(beat: Double, beatsPerBar: Int = 4): String {
         val safe = beat.coerceAtLeast(0.0)
-        val bar = (safe / BEATS_PER_BAR).toInt() + 1
-        val beatInBar = (safe % BEATS_PER_BAR) + 1.0
+        val bpb = beatsPerBar.coerceIn(2, 12).toDouble()
+        val bar = (safe / bpb).toInt() + 1
+        val beatInBar = (safe % bpb) + 1.0
         val whole = beatInBar.toInt()
         val frac = abs(beatInBar - whole)
         return if (frac < 0.05) {
@@ -387,13 +607,39 @@ object ArrangementTimelineMath {
         }
     }
 
-    fun formatClipDuration(durationMs: Long, durationBeats: Double): String {
+    fun formatTimeSeconds(seconds: Double, showTenths: Boolean = false): String {
+        val safe = seconds.coerceAtLeast(0.0)
+        val totalSecondsInt = safe.toInt()
+        val mins = totalSecondsInt / 60
+        val secs = totalSecondsInt % 60
+        return if (showTenths) {
+            val remSec = safe - mins * 60.0
+            String.format(Locale.US, "%d:%04.1f", mins, remSec)
+        } else {
+            String.format(Locale.US, "%d:%02d", mins, secs)
+        }
+    }
+
+    fun formatClipDuration(durationMs: Long, durationBeats: Double, beatsPerBar: Int = 4): String {
         val sec = (durationMs.coerceAtLeast(0L) / 1000.0)
-        val beatsStr = if (abs(durationBeats - durationBeats.roundToInt()) < 0.05) {
+        val bpb = beatsPerBar.coerceIn(2, 12).toDouble()
+        val bars = durationBeats / bpb
+        val timePart = if (sec >= 60.0) {
+            formatTimeSeconds(sec)
+        } else {
+            String.format(Locale.US, "%.1fs", sec)
+        }
+        val musicalPart = if (bars >= 4.0) {
+            if (abs(bars - bars.roundToInt()) < 0.05) {
+                "${bars.roundToInt()} bars"
+            } else {
+                String.format(Locale.US, "%.1f bars", bars)
+            }
+        } else if (abs(durationBeats - durationBeats.roundToInt()) < 0.05) {
             "${durationBeats.roundToInt()}b"
         } else {
             String.format(Locale.US, "%.1fb", durationBeats)
         }
-        return String.format(Locale.US, "%s · %.1fs", beatsStr, sec)
+        return "$musicalPart · $timePart"
     }
 }

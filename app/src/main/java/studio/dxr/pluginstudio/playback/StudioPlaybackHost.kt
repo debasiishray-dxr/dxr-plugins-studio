@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -220,11 +221,20 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         midiController.start()
         syncInstrumentToEngine()
 
-        // Continuously publish atomic Arrangement snapshots (clips, track mute/solo, BPM) to the multi-clip engine
+        // Continuously publish atomic Arrangement snapshots (clips, track mute/solo, BPM, bars)
+        // to the multi-clip engine, deduplicating high-frequency playhead-only UI updates.
         hostScope.launch {
-            arrangementController.state.collect { arrState ->
-                arrangementPlaybackEngine.updateSnapshot(arrState)
-            }
+            arrangementController.state
+                .distinctUntilChanged { old, new ->
+                    old.bpm == new.bpm &&
+                        old.beatsPerBar == new.beatsPerBar &&
+                        old.totalBars == new.totalBars &&
+                        old.tracks == new.tracks &&
+                        old.clips == new.clips
+                }
+                .collect { arrState ->
+                    arrangementPlaybackEngine.updateSnapshot(arrState)
+                }
         }
 
         // Sync authoritative audio playback clock back to the Arrangement timeline playhead

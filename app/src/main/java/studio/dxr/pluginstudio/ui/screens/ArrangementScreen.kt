@@ -113,6 +113,15 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
+private data class ActiveClipDragPreview(
+    val clipId: String,
+    val initialTrackIndex: Int,
+    val initialStartBeat: Double,
+    val previewTrackIndex: Int,
+    val previewStartBeat: Double,
+    val durationBeats: Double
+)
+
 /**
  * DXR Plugin Studio — Audio Arrangement / Playlist Timeline Screen.
  *
@@ -196,6 +205,8 @@ fun ArrangementScreen(
     val latestOnUpdateViewport by rememberUpdatedState(onUpdateViewport)
     val latestOnSetPlayhead by rememberUpdatedState(onSetPlayheadBeat)
     val latestOnSelectClip by rememberUpdatedState(onSelectClip)
+    val latestOnMoveClip by rememberUpdatedState(onMoveClip)
+    var activeDragPreview by remember { mutableStateOf<ActiveClipDragPreview?>(null) }
 
     Column(
         modifier = modifier
@@ -397,6 +408,8 @@ fun ArrangementScreen(
             )
             ArrangementTimelineRuler(
                 viewport = state.viewport,
+                bpm = state.bpm,
+                beatsPerBar = state.safeBeatsPerBar,
                 totalBars = state.totalBars,
                 totalBeats = state.totalBeats,
                 playheadBeat = state.playheadBeat,
@@ -467,27 +480,58 @@ fun ArrangementScreen(
                 )
 
                 // Right Timeline Lanes + Clips Overlay + Playhead
+                // Centralized gesture handling in this stationary container eliminates `.offset`
+                // pointer feedback loops and cleanly separates single-finger clip dragging from
+                // horizontal timeline panning, vertical track scrolling, and two-finger pinch zoom.
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(contentHeightDp)
                         .clipToBounds()
-                        .pointerInput(baseBeatWidthPx, timelineWidthPx) {
+                        .pointerInput(baseBeatWidthPx, timelineWidthPx, trackHeightPx, trackPitchPx) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
+                                val downState = latestState
+                                val viewportW = timelineWidthPx.coerceAtLeast(size.width.toFloat())
+
+                                val hitClip = ArrangementTimelineMath.hitTestClip(
+                                    screenX = down.position.x,
+                                    screenY = down.position.y,
+                                    clips = downState.clips,
+                                    tracks = downState.tracks,
+                                    selectedClipId = downState.selectedClipId,
+                                    viewport = downState.viewport,
+                                    baseBeatWidthPx = baseBeatWidthPx,
+                                    viewportWidthPx = viewportW,
+                                    trackHeightPx = trackHeightPx,
+                                    trackPitchPx = trackPitchPx
+                                )
+                                val hitTrackIdx = if (hitClip != null) {
+                                    downState.tracks.indexOfFirst { it.id == hitClip.trackId }.coerceAtLeast(0)
+                                } else {
+                                    -1
+                                }
+
                                 var hadMultiTouch = false
-                                var hasDragged = false
+                                var isDraggingClip = false
+                                var hasPannedTimeline = false
                                 var totalDragDist = 0f
                                 var prevSingleX = down.position.x
                                 var prevFocalX = down.position.x
                                 var prevSpanX = 0f
+                                val dragTouchSlopPx = 8f
 
                                 while (true) {
                                     val event = awaitPointerEvent()
                                     val pressed = event.changes.filter { it.pressed }
                                     if (pressed.isEmpty()) break
 
+                                    // 1. Two-finger pinch zoom & centroid pan — ALWAYS cancels any clip drag
                                     if (pressed.size >= 2) {
+                                        if (isDraggingClip || activeDragPreview != null) {
+                                            isDraggingClip = false
+                                            activeDragPreview = null
+                                        }
                                         val p1 = pressed[0].position
                                         val p2 = pressed[1].position
                                         val currFocalX = (p1.x + p2.x) * 0.5f
@@ -502,7 +546,8 @@ fun ArrangementScreen(
                                                     currFocalX = currFocalX,
                                                     totalBars = latestState.totalBars,
                                                     baseBeatWidthPx = baseBeatWidthPx,
-                                                    viewportWidthPx = timelineWidthPx
+                                                    viewportWidthPx = viewportW,
+                                                    beatsPerBar = latestState.safeBeatsPerBar
                                                 )
                                             }
                                         }
@@ -510,21 +555,77 @@ fun ArrangementScreen(
                                         prevFocalX = currFocalX
                                         prevSpanX = currSpanX
                                         pressed.forEach { it.consume() }
-                                    } else if (!hadMultiTouch) {
-                                        val change = pressed.first()
-                                        val dx = change.position.x - prevSingleX
-                                        val dy = change.position.y - change.previousPosition.y
-                                        prevSingleX = change.position.x
-                                        totalDragDist += hypot(dx, dy)
-                                        if (abs(dx) > 1.5f && abs(dx) >= abs(dy) * 0.75f) {
-                                            hasDragged = true
+                                        continue
+                                    }
+
+                                    if (hadMultiTouch) continue
+
+                                    val change = pressed.first()
+                                    val dxStep = change.position.x - prevSingleX
+                                    val dyStep = change.position.y - change.previousPosition.y
+                                    prevSingleX = change.position.x
+                                    totalDragDist += hypot(dxStep, dyStep)
+
+                                    if (hitClip != null) {
+                                        // 2. Single-finger drag on a clip -> move horizontally & vertically
+                                        val totalDx = change.position.x - down.position.x
+                                        val totalDy = change.position.y - down.position.y
+                                        if (!isDraggingClip && hypot(totalDx, totalDy) >= dragTouchSlopPx) {
+                                            isDraggingClip = true
+                                            latestOnSelectClip(hitClip.id)
+                                        }
+
+                                        if (isDraggingClip) {
+                                            // Consume both X and Y immediately so parent verticalScroll
+                                            // cannot steal cross-track vertical clip drags.
+                                            change.consume()
+
+                                            val curState = latestState
+                                            val bw = ArrangementTimelineMath.beatWidthPxDouble(
+                                                baseBeatWidthPx = baseBeatWidthPx,
+                                                zoomX = curState.viewport.zoomX
+                                            ).coerceAtLeast(0.5)
+                                            val deltaBeats = totalDx.toDouble() / bw
+                                            val rawStartBeat = (hitClip.startBeat + deltaBeats).coerceAtLeast(0.0)
+                                            val maxAllowedStart = (ArrangementTimelineMath.MAX_TOTAL_BARS *
+                                                curState.safeBeatsPerBar.toDouble() - hitClip.durationBeats)
+                                                .coerceAtLeast(0.0)
+                                            val snappedBeat = ArrangementTimelineMath.snapBeat(
+                                                rawBeat = rawStartBeat,
+                                                snapMode = curState.snapMode,
+                                                beatsPerBar = curState.safeBeatsPerBar
+                                            ).coerceIn(0.0, maxAllowedStart)
+
+                                            val trackDelta = if (trackPitchPx > 0f) {
+                                                (totalDy / trackPitchPx).roundToInt()
+                                            } else {
+                                                0
+                                            }
+                                            val targetTrackIdx = (hitTrackIdx + trackDelta)
+                                                .coerceIn(0, (curState.tracks.size - 1).coerceAtLeast(0))
+
+                                            activeDragPreview = ActiveClipDragPreview(
+                                                clipId = hitClip.id,
+                                                initialTrackIndex = hitTrackIdx,
+                                                initialStartBeat = hitClip.startBeat,
+                                                previewTrackIndex = targetTrackIdx,
+                                                previewStartBeat = snappedBeat,
+                                                durationBeats = hitClip.durationBeats
+                                            )
+                                        }
+                                    } else {
+                                        // 3. Single-finger drag on empty timeline -> horizontal pan
+                                        //    (vertical drags left unconsumed for smooth track list scroll)
+                                        if (abs(dxStep) > 2f && abs(dxStep) >= abs(dyStep) * 0.85f) {
+                                            hasPannedTimeline = true
                                             latestOnUpdateViewport { vp ->
                                                 ArrangementTimelineMath.panHorizontal(
                                                     viewport = vp,
-                                                    deltaScreenX = dx,
+                                                    deltaScreenX = dxStep,
                                                     totalBars = latestState.totalBars,
                                                     baseBeatWidthPx = baseBeatWidthPx,
-                                                    viewportWidthPx = timelineWidthPx
+                                                    viewportWidthPx = viewportW,
+                                                    beatsPerBar = latestState.safeBeatsPerBar
                                                 )
                                             }
                                             change.consume()
@@ -532,79 +633,123 @@ fun ArrangementScreen(
                                     }
                                 }
 
-                                // Clean tap on empty timeline positions playhead & deselects clip
-                                if (!hadMultiTouch && !hasDragged && totalDragDist < 12f) {
-                                    val tappedBeat = ArrangementTimelineMath.screenXToBeat(
-                                        screenX = down.position.x,
-                                        viewport = latestState.viewport,
-                                        totalBeats = latestState.totalBeats,
-                                        baseBeatWidthPx = baseBeatWidthPx
+                                // Gesture release: commit clip move OR perform clean tap action
+                                val pendingPreview = activeDragPreview
+                                if (isDraggingClip && !hadMultiTouch && pendingPreview != null && hitClip != null) {
+                                    val targetTrackId = latestState.tracks
+                                        .getOrNull(pendingPreview.previewTrackIndex)?.id
+                                        ?: hitClip.trackId
+                                    activeDragPreview = null
+                                    latestOnMoveClip(
+                                        hitClip.id,
+                                        targetTrackId,
+                                        pendingPreview.previewStartBeat
                                     )
-                                    latestOnSelectClip(null)
-                                    latestOnSetPlayhead(tappedBeat)
+                                } else {
+                                    activeDragPreview = null
+                                    if (!hadMultiTouch && !isDraggingClip && !hasPannedTimeline && totalDragDist < 12f) {
+                                        if (hitClip != null) {
+                                            // Clean tap on clip -> select ONLY (never starts playback or deletes)
+                                            latestOnSelectClip(hitClip.id)
+                                        } else {
+                                            // Clean tap on empty timeline -> deselect clip & move playhead
+                                            val tappedBeat = ArrangementTimelineMath.screenXToBeat(
+                                                screenX = down.position.x,
+                                                viewport = latestState.viewport,
+                                                totalBeats = latestState.totalBeats,
+                                                baseBeatWidthPx = baseBeatWidthPx
+                                            )
+                                            latestOnSelectClip(null)
+                                            latestOnSetPlayhead(tappedBeat)
+                                        }
+                                    }
                                 }
                             }
                         }
                         .testTag("arrangement_timeline_grid")
                 ) {
-                    // Background Grid Canvas
+                    val effectiveViewportW = timelineWidthPx.coerceAtLeast(1f)
+                    val safeBpb = state.safeBeatsPerBar
+
+                    // Background Grid Canvas (shares exact ArrangementTimelineMath coordinate system)
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val beatW = ArrangementTimelineMath.beatWidthPx(baseBeatWidthPx, state.viewport.zoomX)
+                        val beatW = ArrangementTimelineMath.beatWidthPxDouble(baseBeatWidthPx, state.viewport.zoomX)
+                        val barW = (beatW * safeBpb.toDouble()).toFloat()
                         val totalBeatsInt = state.totalBeats.toInt()
-                        val firstBeat = (state.viewport.scrollX / beatW).toInt().coerceAtLeast(0)
-                        val lastBeat = ((state.viewport.scrollX + size.width) / beatW).toInt()
+                        val firstBeat = (state.viewport.scrollX.toDouble() / beatW).toInt().coerceAtLeast(0)
+                        val lastBeat = ((state.viewport.scrollX.toDouble() + size.width.toDouble()) / beatW)
+                            .toInt()
                             .coerceAtMost(totalBeatsInt)
 
                         // Alternating bar shading
-                        val firstBar = (firstBeat / 4).coerceAtLeast(0)
-                        val lastBar = (lastBeat / 4).coerceAtMost(state.totalBars - 1)
-                        for (bar in firstBar..lastBar) {
-                            if (bar % 2 == 1) {
+                        val firstBar = (firstBeat / safeBpb).coerceAtLeast(0)
+                        val lastBar = (lastBeat / safeBpb).coerceAtMost(state.totalBars - 1)
+                        val barStride = when {
+                            barW >= 12f -> 1
+                            barW >= 4f -> 4
+                            else -> 16
+                        }
+                        for (bar in firstBar..lastBar step barStride) {
+                            if ((bar / barStride) % 2 == 1) {
                                 val left = ArrangementTimelineMath.beatToScreenX(
-                                    beat = bar * 4.0,
+                                    beat = bar * safeBpb.toDouble(),
                                     viewport = state.viewport,
                                     baseBeatWidthPx = baseBeatWidthPx
                                 )
-                                val width = beatW * 4f
                                 drawRect(
                                     color = StudioNavyDeep.copy(alpha = 0.55f),
                                     topLeft = Offset(left, 0f),
-                                    size = Size(width, size.height)
+                                    size = Size(barW * barStride, size.height)
                                 )
                             }
                         }
 
-                        // Track lane backgrounds & lane separators
+                        // Track lane backgrounds & lane separators (highlight drop target track while dragging)
+                        val dragTargetTrackIdx = activeDragPreview?.previewTrackIndex
                         state.tracks.forEachIndexed { index, track ->
                             val topY = index * trackPitchPx
+                            val isDragTarget = dragTargetTrackIdx == index
                             val isSelectedTrack = track.id == state.selectedTrackId
                             drawRect(
-                                color = if (isSelectedTrack) {
-                                    ElectricBlueContainer.copy(alpha = 0.16f)
-                                } else if (index % 2 == 0) {
-                                    StudioNavySurface.copy(alpha = 0.28f)
-                                } else {
-                                    Color.Transparent
+                                color = when {
+                                    isDragTarget -> ElectricBlueBright.copy(alpha = 0.20f)
+                                    isSelectedTrack -> ElectricBlueContainer.copy(alpha = 0.16f)
+                                    index % 2 == 0 -> StudioNavySurface.copy(alpha = 0.28f)
+                                    else -> Color.Transparent
                                 },
                                 topLeft = Offset(0f, topY),
                                 size = Size(size.width, trackHeightPx)
                             )
                             drawLine(
-                                color = StudioBorderSubtle.copy(alpha = 0.55f),
+                                color = if (isDragTarget) ElectricBlueBright.copy(alpha = 0.65f)
+                                else StudioBorderSubtle.copy(alpha = 0.55f),
                                 start = Offset(0f, topY + trackHeightPx),
                                 end = Offset(size.width, topY + trackHeightPx),
-                                strokeWidth = 1f
+                                strokeWidth = if (isDragTarget) 1.5f else 1f
                             )
                         }
 
-                        // Vertical bar, beat & optional 1/8th gridlines
+                        // Adaptive vertical bar, beat & 1/8th gridlines (never dense-cluttered at wide zoom-out)
+                        val barLineStep = when {
+                            barW >= 24f -> 1
+                            barW >= 10f -> 2
+                            barW >= 5f -> 4
+                            barW >= 2.5f -> 8
+                            else -> 16
+                        }
                         for (beat in firstBeat..lastBeat) {
+                            val isBar = beat % safeBpb == 0
+                            if (isBar) {
+                                val barIdx = beat / safeBpb
+                                if (barIdx % barLineStep != 0) continue
+                            } else if (beatW < 18.0) {
+                                continue
+                            }
                             val x = ArrangementTimelineMath.beatToScreenX(
                                 beat = beat.toDouble(),
                                 viewport = state.viewport,
                                 baseBeatWidthPx = baseBeatWidthPx
                             )
-                            val isBar = beat % 4 == 0
                             drawLine(
                                 color = if (isBar) StudioBorderStrong.copy(alpha = 0.72f)
                                 else StudioBorderSubtle.copy(alpha = 0.42f),
@@ -612,8 +757,8 @@ fun ArrangementScreen(
                                 end = Offset(x, size.height),
                                 strokeWidth = if (isBar) 1.35f else 0.9f
                             )
-                            if (beatW >= 68f && beat < totalBeatsInt) {
-                                val halfX = x + beatW * 0.5f
+                            if (beatW >= 68.0 && beat < totalBeatsInt) {
+                                val halfX = (x + beatW * 0.5).toFloat()
                                 drawLine(
                                     color = StudioBorderSubtle.copy(alpha = 0.22f),
                                     start = Offset(halfX, 0f),
@@ -624,41 +769,112 @@ fun ArrangementScreen(
                         }
                     }
 
-                    // Single Overlay Layer for All Clips — keyed by clip.id so cross-track drag
-                    // never unmounts a clip mid-gesture
+                    // Single Overlay Layer for All Clips — rendered strictly over viewport-clipped slices
+                    val clipTopInsetPx = with(density) { 2.dp.toPx() }
+                    val dragPreview = activeDragPreview
                     state.clips.forEach { clip ->
                         val trIndex = trackIndexById[clip.trackId] ?: return@forEach
                         val parentTrack = trackById[clip.trackId] ?: return@forEach
-                        val screenX = ArrangementTimelineMath.beatToScreenX(
-                            beat = clip.startBeat,
-                            viewport = state.viewport,
-                            baseBeatWidthPx = baseBeatWidthPx
-                        )
-                        val screenY = trIndex * trackPitchPx + with(density) { 2.dp.toPx() }
                         val isSelected = clip.id == state.selectedClipId
+                        val isBeingDragged = dragPreview?.clipId == clip.id
                         val waveformState = clip.sourceUri?.let { state.waveformsByUri[it] }
                             ?: ClipWaveformState.Idle
 
-                        key(clip.id) {
-                            ArrangementClipBlock(
-                                clip = clip,
-                                waveformState = waveformState,
-                                trackIndex = trIndex,
-                                trackAccent = parentTrack.color.toAccentColor(),
-                                tracks = state.tracks,
-                                isSelected = isSelected,
-                                isTrackAudible = state.isTrackAudible(parentTrack),
+                        // Render origin ghost when dragging so user can compare original vs destination
+                        val originSlice = ArrangementTimelineMath.clipVisualSlice(
+                            clipStartBeat = clip.startBeat,
+                            clipDurationBeats = clip.durationBeats,
+                            viewport = state.viewport,
+                            baseBeatWidthPx = baseBeatWidthPx,
+                            viewportWidthPx = effectiveViewportW
+                        )
+                        if (originSlice != null) {
+                            val originY = trIndex * trackPitchPx + clipTopInsetPx
+                            key(if (isBeingDragged) "ghost_${clip.id}" else clip.id) {
+                                ArrangementClipBlock(
+                                    clip = clip,
+                                    slice = originSlice,
+                                    waveformState = waveformState,
+                                    trackAccent = parentTrack.color.toAccentColor(),
+                                    isSelected = isSelected && !isBeingDragged,
+                                    isTrackAudible = state.isTrackAudible(parentTrack),
+                                    isDragging = false,
+                                    isGhostOrigin = isBeingDragged,
+                                    beatsPerBar = safeBpb,
+                                    modifier = Modifier
+                                        .offset { IntOffset(originSlice.screenLeftPx.roundToInt(), originY.roundToInt()) }
+                                        .zIndex(if (isSelected && !isBeingDragged) 2f else 1f)
+                                )
+                            }
+                        }
+
+                        // Render live prospective destination clip & position badge during active drag
+                        if (isBeingDragged && dragPreview != null) {
+                            val previewTrack = state.tracks.getOrNull(dragPreview.previewTrackIndex) ?: parentTrack
+                            val previewSlice = ArrangementTimelineMath.clipVisualSlice(
+                                clipStartBeat = dragPreview.previewStartBeat,
+                                clipDurationBeats = dragPreview.durationBeats,
                                 viewport = state.viewport,
                                 baseBeatWidthPx = baseBeatWidthPx,
-                                trackPitchPx = trackPitchPx,
-                                clipScreenX = screenX,
-                                timelineViewportWidthPx = timelineWidthPx,
-                                onSelectClip = { id -> onSelectClip(id) },
-                                onMoveClip = onMoveClip,
-                                modifier = Modifier
-                                    .offset { IntOffset(screenX.roundToInt(), screenY.roundToInt()) }
-                                    .zIndex(if (isSelected) 2f else 1f)
+                                viewportWidthPx = effectiveViewportW
                             )
+                            if (previewSlice != null) {
+                                val previewY = dragPreview.previewTrackIndex * trackPitchPx + clipTopInsetPx
+                                key("drag_${clip.id}") {
+                                    ArrangementClipBlock(
+                                        clip = clip.copy(
+                                            trackId = previewTrack.id,
+                                            startBeat = dragPreview.previewStartBeat
+                                        ),
+                                        slice = previewSlice,
+                                        waveformState = waveformState,
+                                        trackAccent = previewTrack.color.toAccentColor(),
+                                        isSelected = true,
+                                        isTrackAudible = state.isTrackAudible(previewTrack),
+                                        isDragging = true,
+                                        isGhostOrigin = false,
+                                        beatsPerBar = safeBpb,
+                                        modifier = Modifier
+                                            .offset {
+                                                IntOffset(
+                                                    previewSlice.screenLeftPx.roundToInt(),
+                                                    previewY.roundToInt()
+                                                )
+                                            }
+                                            .zIndex(4f)
+                                    )
+                                }
+                                // Floating live destination HUD pill (Track · Bar/Beat · Seconds)
+                                val secPos = ArrangementTimelineMath.beatsToSeconds(
+                                    dragPreview.previewStartBeat,
+                                    state.bpm
+                                )
+                                val hudX = previewSlice.screenLeftPx
+                                    .coerceIn(6f, (effectiveViewportW - 190f).coerceAtLeast(6f))
+                                val hudY = (previewY - with(density) { 24.dp.toPx() }).coerceAtLeast(4f)
+                                Surface(
+                                    color = StudioObsidian.copy(alpha = 0.94f),
+                                    border = BorderStroke(1.dp, ElectricBlueBright),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier
+                                        .offset { IntOffset(hudX.roundToInt(), hudY.roundToInt()) }
+                                        .zIndex(5f)
+                                        .testTag("arrangement_drag_preview_hud")
+                                ) {
+                                    Text(
+                                        text = "${previewTrack.name} · ${
+                                            ArrangementTimelineMath.formatBarBeat(
+                                                dragPreview.previewStartBeat,
+                                                safeBpb
+                                            )
+                                        } (${ArrangementTimelineMath.formatTimeSeconds(secPos, showTenths = true)})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ElectricBlueBright,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -666,7 +882,7 @@ fun ArrangementScreen(
                     Canvas(
                         modifier = Modifier
                             .fillMaxSize()
-                            .zIndex(3f)
+                            .zIndex(6f)
                     ) {
                         val phX = ArrangementTimelineMath.beatToScreenX(
                             beat = state.playheadBeat,

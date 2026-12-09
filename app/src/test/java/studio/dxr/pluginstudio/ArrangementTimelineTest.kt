@@ -90,11 +90,22 @@ class ArrangementTimelineTest {
         assertEquals(0.0, movedNeg.startBeat, 0.0001)
         assertEquals("trk_bass", movedNeg.trackId)
 
-        // Move beyond timeline end -> clamped to totalBeats - durationBeats (56.0)
+        // Move beyond timeline end with fixed bounds -> clamped to totalBeats - durationBeats (56.0)
+        controller.moveClip(
+            clip.id,
+            targetTrackId = "trk_bass",
+            rawStartBeat = 90.0,
+            autoExpandTimeline = false
+        )
+        val movedFixedEnd = controller.state.value.clips.first { it.id == clip.id }
+        assertEquals(56.0, movedFixedEnd.startBeat, 0.0001)
+        assertEquals(64.0, movedFixedEnd.endBeat, 0.0001)
+
+        // Move beyond timeline end with default auto-expand -> expands totalBars cleanly without blocking drag
         controller.moveClip(clip.id, targetTrackId = "trk_bass", rawStartBeat = 90.0)
-        val movedEnd = controller.state.value.clips.first { it.id == clip.id }
-        assertEquals(56.0, movedEnd.startBeat, 0.0001)
-        assertEquals(64.0, movedEnd.endBeat, 0.0001)
+        val movedExpanded = controller.state.value.clips.first { it.id == clip.id }
+        assertEquals(90.0, movedExpanded.startBeat, 0.0001)
+        assertTrue(movedExpanded.endBeat <= controller.state.value.totalBeats)
 
         // Snap modes: BAR (4.0), HALF_BEAT (0.5), QUARTER_BEAT (0.25), NONE
         controller.setSnapMode(ArrangementSnapMode.BAR)
@@ -194,7 +205,7 @@ class ArrangementTimelineTest {
 
         val zoomedMin = ArrangementTimelineMath.zoomHorizontalAroundFocal(
             viewport = zoomed,
-            scaleX = 0.01f,
+            scaleX = 0.001f,
             prevFocalX = focalX,
             currFocalX = focalX,
             totalBars = 16,

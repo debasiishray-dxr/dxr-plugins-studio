@@ -396,6 +396,72 @@ object PianoRollViewportMath {
     }
 
     /**
+     * Pure viewport projection of a MIDI note block. Guarantees that any note intersecting the
+     * visible viewport (including long sustained chords whose startStep scrolled off the left
+     * edge) remains visible and cleanly bounded without mutating the underlying [MidiNoteEvent].
+     */
+    data class ProjectedMidiNote(
+        val note: MidiNoteEvent,
+        val fullLeftPx: Float,
+        val fullRightPx: Float,
+        val visibleLeftPx: Float,
+        val visibleRightPx: Float,
+        val topPx: Float,
+        val bottomPx: Float,
+        val clippedLeft: Boolean,
+        val clippedRight: Boolean
+    ) {
+        val visibleWidthPx: Float get() = (visibleRightPx - visibleLeftPx).coerceAtLeast(0f)
+        val heightPx: Float get() = (bottomPx - topPx).coerceAtLeast(0f)
+    }
+
+    fun projectVisibleNotes(
+        notes: List<MidiNoteEvent>,
+        viewport: PianoRollViewport,
+        baseStepWidthPx: Float,
+        baseRowHeightPx: Float,
+        viewportWidthPx: Float,
+        viewportHeightPx: Float
+    ): List<ProjectedMidiNote> {
+        if (viewportWidthPx <= 0f || viewportHeightPx <= 0f) return emptyList()
+        val sw = stepWidthPx(baseStepWidthPx, viewport.zoomX)
+        val rh = rowHeightPx(baseRowHeightPx, viewport.zoomY)
+        if (sw <= 0f || rh <= 0f) return emptyList()
+
+        return buildList(notes.size) {
+            for (note in notes) {
+                val rowIdx = pitchToRowIndex(note.midiNote)
+                val top = rowIdx * rh - viewport.scrollY
+                val bottom = top + rh
+                if (bottom <= 0f || top >= viewportHeightPx) continue
+
+                val fullLeft = note.startStep * sw - viewport.scrollX
+                val fullWidth = note.durationSteps.coerceAtLeast(1) * sw
+                val fullRight = fullLeft + fullWidth
+                if (fullRight <= 0f || fullLeft >= viewportWidthPx) continue
+
+                val visLeft = fullLeft.coerceIn(0f, viewportWidthPx)
+                val visRight = fullRight.coerceIn(visLeft, viewportWidthPx)
+                if (visRight <= visLeft) continue
+
+                add(
+                    ProjectedMidiNote(
+                        note = note,
+                        fullLeftPx = fullLeft,
+                        fullRightPx = fullRight,
+                        visibleLeftPx = visLeft,
+                        visibleRightPx = visRight,
+                        topPx = top,
+                        bottomPx = bottom,
+                        clippedLeft = fullLeft < -0.5f,
+                        clippedRight = fullRight > viewportWidthPx + 0.5f
+                    )
+                )
+            }
+        }
+    }
+
+    /**
      * Calculates how many octaves are currently visible vertically for HUD telemetry.
      */
     fun visibleOctaves(viewportHeightPx: Float, baseRowHeightPx: Float, zoomY: Float): Float {
