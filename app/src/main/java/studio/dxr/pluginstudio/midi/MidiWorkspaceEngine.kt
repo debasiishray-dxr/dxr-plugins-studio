@@ -449,7 +449,7 @@ class MidiWorkspaceEngine(
     }
 
     fun setStepCount(steps: Int) {
-        val valid = if (steps >= 32) 32 else 16
+        val valid = normalizeStepCount(steps)
         _state.update { st ->
             st.copy(
                 stepCount = valid,
@@ -485,7 +485,7 @@ class MidiWorkspaceEngine(
                 currentProjectId = projectId,
                 projectName = projectName,
                 bpm = bpm.coerceIn(40, 240),
-                stepCount = if (stepCount >= 32) 32 else 16,
+                stepCount = normalizeStepCount(stepCount),
                 notes = notes,
                 selectedNoteId = notes.firstOrNull()?.id,
                 stepRecordCursor = 0
@@ -495,6 +495,19 @@ class MidiWorkspaceEngine(
 
     fun updateProjectMeta(projectId: Long, projectName: String) {
         _state.update { it.copy(currentProjectId = projectId, projectName = projectName) }
+    }
+
+    private fun normalizeStepCount(steps: Int): Int = when {
+        steps >= 128 -> 128
+        steps >= 64 -> 64
+        steps >= 32 -> 32
+        else -> 16
+    }
+
+    fun auditionPitch(midiNote: Int) {
+        val clamped = midiNote.coerceIn(0, 127)
+        val vel = if (_state.value.velocityMode == VelocityMode.FIXED) _state.value.fixedVelocity else 104
+        auditionNoteBriefly(clamped, vel)
     }
 
     private fun auditionNoteBriefly(midiNote: Int, velocity: Int) {

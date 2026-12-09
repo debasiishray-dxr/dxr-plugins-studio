@@ -3,10 +3,8 @@ package studio.dxr.pluginstudio.ui.components
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,34 +12,45 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import studio.dxr.pluginstudio.model.MidiNoteEvent
 import studio.dxr.pluginstudio.model.MidiNoteUtils
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
 import studio.dxr.pluginstudio.ui.theme.StatusUnsupported
+import studio.dxr.pluginstudio.ui.theme.StudioBorderStrong
 import studio.dxr.pluginstudio.ui.theme.StudioBorderSubtle
 import studio.dxr.pluginstudio.ui.theme.StudioNavyContainer
 import studio.dxr.pluginstudio.ui.theme.StudioNavyDeep
@@ -50,11 +59,29 @@ import studio.dxr.pluginstudio.ui.theme.StudioObsidian
 import studio.dxr.pluginstudio.ui.theme.StudioTextSecondary
 import studio.dxr.pluginstudio.ui.theme.VividViolet
 import studio.dxr.pluginstudio.ui.theme.VividVioletBright
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
+private enum class GridGestureMode {
+    PENDING_SINGLE,
+    SINGLE_PAN,
+    MOVE_NOTE,
+    RESIZE_NOTE,
+    MULTI_TOUCH_NAV
+}
+
 /**
- * Interactive Piano Roll with tap-to-place notes, drag-to-move pitch/step, and right-edge
- * drag-to-resize note duration. All MIDI edits are dispatched to the dedicated MidiWorkspaceEngine.
+ * FL Studio-inspired zoomable & pannable MIDI Piano Roll.
+ *
+ * - Independent horizontal (time) & vertical (pitch/key height) zoom via two-finger pinch
+ *   around the gesture focal point or via the compact [PianoRollZoomBar].
+ * - Two-finger panning and empty-grid drag scrolling across 64–128+ steps and 7 full octaves (C1..C8).
+ * - Multi-touch gesture lock guarantees zero accidental note creation, deletion, or edits during navigation.
+ * - Hardware-accelerated Canvas rendering with view-frustum culling for smooth mid-range phone performance.
+ * - All zoom/pan transforms are strictly visual projections; MIDI note data is never mutated by navigation.
  */
 @Composable
 fun PianoRollView(
@@ -69,30 +96,116 @@ fun PianoRollView(
     onSelectNote: (String) -> Unit,
     onMoveNote: (noteId: String, targetMidiNote: Int, targetStartStep: Int) -> Unit,
     onResizeNote: (noteId: String, targetDurationSteps: Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeNotes: Set<Int> = emptySet(),
+    onAuditionPitch: ((Int) -> Unit)? = null
 ) {
-    // 2 full octaves (24 semitones) visible vertically
-    val pitchRows = remember(baseOctave) {
-        val low = ((baseOctave + 1) * 12).coerceIn(24, 84)
-        val high = (low + 23).coerceAtMost(108)
-        (high downTo low).toList()
-    }
-    val highestMidi = pitchRows.first()
-    val lowestMidi = pitchRows.last()
-
-    val stepWidth = 38.dp
-    val rowHeight = 26.dp
     val density = LocalDensity.current
-    val stepWidthPx = with(density) { stepWidth.toPx() }
-    val rowHeightPx = with(density) { rowHeight.toPx() }
+    val baseStepWidthPx = with(density) { PianoRollViewportMath.BASE_STEP_WIDTH_DP.dp.toPx() }
+    val baseRowHeightPx = with(density) { PianoRollViewportMath.BASE_ROW_HEIGHT_DP.dp.toPx() }
+    val resizeHandleMinPx = with(density) { 14.dp.toPx() }
+    val minAxisSpanPx = with(density) { 26.dp.toPx() }
+    val pianoKeyColumnWidth = 52.dp
+    val timelineHeight = 24.dp
 
-    val horizScroll = rememberScrollState()
-    val vertScroll = rememberScrollState()
+    var gridSize by remember { mutableStateOf(IntSize.Zero) }
+    var hasInitializedViewport by remember { mutableStateOf(false) }
+    var viewport by remember { mutableStateOf(PianoRollViewport()) }
 
+    val gridWidthPx = gridSize.width.toFloat()
+    val gridHeightPx = gridSize.height.toFloat()
+
+    // Initialize viewport centered on baseOctave once measured
+    LaunchedEffect(gridSize) {
+        if (gridWidthPx > 0f && gridHeightPx > 0f) {
+            viewport = if (!hasInitializedViewport) {
+                hasInitializedViewport = true
+                PianoRollViewportMath.resetZoom(
+                    baseOctave = baseOctave,
+                    stepCount = stepCount,
+                    baseStepWidthPx = baseStepWidthPx,
+                    baseRowHeightPx = baseRowHeightPx,
+                    viewportWidthPx = gridWidthPx,
+                    viewportHeightPx = gridHeightPx
+                )
+            } else {
+                PianoRollViewportMath.clamp(
+                    viewport = viewport,
+                    stepCount = stepCount,
+                    baseStepWidthPx = baseStepWidthPx,
+                    baseRowHeightPx = baseRowHeightPx,
+                    viewportWidthPx = gridWidthPx,
+                    viewportHeightPx = gridHeightPx
+                )
+            }
+        }
+    }
+
+    // Re-clamp when pattern stepCount changes (e.g., 16 -> 64 -> 128 -> 32)
+    LaunchedEffect(stepCount) {
+        if (hasInitializedViewport && gridWidthPx > 0f && gridHeightPx > 0f) {
+            viewport = PianoRollViewportMath.clamp(
+                viewport = viewport,
+                stepCount = stepCount,
+                baseStepWidthPx = baseStepWidthPx,
+                baseRowHeightPx = baseRowHeightPx,
+                viewportWidthPx = gridWidthPx,
+                viewportHeightPx = gridHeightPx
+            )
+        }
+    }
+
+    // Smoothly align vertical viewport when bottom keyboard octave shifts (preserving current H & V zoom)
+    LaunchedEffect(baseOctave) {
+        if (hasInitializedViewport && gridHeightPx > 0f) {
+            val targetY = PianoRollViewportMath.scrollYForOctave(
+                baseOctave = baseOctave,
+                baseRowHeightPx = baseRowHeightPx,
+                zoomY = viewport.zoomY,
+                viewportHeightPx = gridHeightPx
+            )
+            viewport = viewport.copy(scrollY = targetY)
+        }
+    }
+
+    val currentNotes by rememberUpdatedState(notes)
+    val currentSelectedId by rememberUpdatedState(selectedNoteId)
+    val currentStepCount by rememberUpdatedState(stepCount)
+    val currentBaseOctave by rememberUpdatedState(baseOctave)
+    val currentGridSize by rememberUpdatedState(gridSize)
     val currentOnPlaceOrSelect by rememberUpdatedState(onPlaceOrSelectNote)
     val currentOnSelect by rememberUpdatedState(onSelectNote)
     val currentOnMove by rememberUpdatedState(onMoveNote)
     val currentOnResize by rememberUpdatedState(onResizeNote)
+    val currentOnAuditionPitch by rememberUpdatedState(onAuditionPitch)
+
+    val textMeasurer = rememberTextMeasurer()
+    val rulerLabelStyle = remember {
+        TextStyle(fontSize = 10.sp, fontWeight = FontWeight.Medium)
+    }
+    val keyLabelStyle = remember {
+        TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+    }
+    val noteLabelStyle = remember {
+        TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+    }
+
+    fun applyCenteredZoom(scaleX: Float, scaleY: Float) {
+        val w = gridSize.width.toFloat().coerceAtLeast(1f)
+        val h = gridSize.height.toFloat().coerceAtLeast(1f)
+        viewport = PianoRollViewportMath.zoomAroundFocalPoint(
+            viewport = viewport,
+            scaleX = scaleX,
+            scaleY = scaleY,
+            focalScreenX = w / 2f,
+            focalScreenY = h / 2f,
+            stepCount = stepCount,
+            baseStepWidthPx = baseStepWidthPx,
+            baseRowHeightPx = baseRowHeightPx,
+            viewportWidthPx = w,
+            viewportHeightPx = h
+        )
+    }
 
     Column(
         modifier = modifier
@@ -100,266 +213,828 @@ fun PianoRollView(
             .background(StudioObsidian)
             .testTag("piano_roll_view")
     ) {
-        // Step timeline header
+        // Compact Independent Horizontal & Vertical Zoom + Fit / Reset Toolbar
+        PianoRollZoomBar(
+            viewport = viewport,
+            stepCount = stepCount,
+            onZoomXIn = { applyCenteredZoom(scaleX = PianoRollViewportMath.BUTTON_ZOOM_FACTOR, scaleY = 1f) },
+            onZoomXOut = { applyCenteredZoom(scaleX = 1f / PianoRollViewportMath.BUTTON_ZOOM_FACTOR, scaleY = 1f) },
+            onZoomYIn = { applyCenteredZoom(scaleX = 1f, scaleY = PianoRollViewportMath.BUTTON_ZOOM_FACTOR) },
+            onZoomYOut = { applyCenteredZoom(scaleX = 1f, scaleY = 1f / PianoRollViewportMath.BUTTON_ZOOM_FACTOR) },
+            onFitPattern = {
+                viewport = PianoRollViewportMath.fitPattern(
+                    notes = notes,
+                    stepCount = stepCount,
+                    baseOctave = baseOctave,
+                    baseStepWidthPx = baseStepWidthPx,
+                    baseRowHeightPx = baseRowHeightPx,
+                    viewportWidthPx = gridWidthPx.coerceAtLeast(1f),
+                    viewportHeightPx = gridHeightPx.coerceAtLeast(1f)
+                )
+            },
+            onResetZoom = {
+                viewport = PianoRollViewportMath.resetZoom(
+                    baseOctave = baseOctave,
+                    stepCount = stepCount,
+                    baseStepWidthPx = baseStepWidthPx,
+                    baseRowHeightPx = baseRowHeightPx,
+                    viewportWidthPx = gridWidthPx.coerceAtLeast(1f),
+                    viewportHeightPx = gridHeightPx.coerceAtLeast(1f)
+                )
+            }
+        )
+
+        // Top Timeline Bar / Beat / Subdivision Ruler (Synced with scrollX & zoomX)
         Row(modifier = Modifier.fillMaxWidth()) {
             Box(
                 modifier = Modifier
-                    .width(48.dp)
-                    .height(22.dp)
+                    .width(pianoKeyColumnWidth)
+                    .height(timelineHeight)
                     .background(StudioNavySurface)
                     .border(0.5.dp, StudioBorderSubtle),
                 contentAlignment = Alignment.Center
             ) {
                 Text("PITCH", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
             }
-            Row(modifier = Modifier.horizontalScroll(horizScroll)) {
-                for (step in 0 until stepCount) {
+
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(timelineHeight)
+                    .clipToBounds()
+                    .background(StudioNavyDeep)
+                    .pointerInput(Unit) {
+                        // Horizontal drag & horizontal pinch directly on the timeline ruler
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var prevCentroidX: Float? = null
+                            var prevSpanX: Float? = null
+
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+
+                                val w = currentGridSize.width.toFloat().coerceAtLeast(1f)
+                                val h = currentGridSize.height.toFloat().coerceAtLeast(1f)
+
+                                if (pressed.size >= 2) {
+                                    val p0 = pressed[0].position
+                                    val p1 = pressed[1].position
+                                    val currCentroidX = (p0.x + p1.x) / 2f
+                                    val currSpanX = abs(p1.x - p0.x)
+                                    val oldCentroid = prevCentroidX
+                                    val oldSpan = prevSpanX
+                                    if (oldCentroid != null && oldSpan != null) {
+                                        val scaleX = if (oldSpan >= minAxisSpanPx && currSpanX >= minAxisSpanPx) {
+                                            (currSpanX / oldSpan).coerceIn(0.75f, 1.35f)
+                                        } else 1f
+                                        viewport = PianoRollViewportMath.zoomAndPanAroundFocalPoint(
+                                            viewport = viewport,
+                                            scaleX = scaleX,
+                                            scaleY = 1f,
+                                            prevFocalX = oldCentroid,
+                                            prevFocalY = h / 2f,
+                                            currFocalX = currCentroidX,
+                                            currFocalY = h / 2f,
+                                            stepCount = currentStepCount,
+                                            baseStepWidthPx = baseStepWidthPx,
+                                            baseRowHeightPx = baseRowHeightPx,
+                                            viewportWidthPx = w,
+                                            viewportHeightPx = h
+                                        )
+                                    }
+                                    prevCentroidX = currCentroidX
+                                    prevSpanX = currSpanX
+                                    pressed.forEach { if (it.positionChanged()) it.consume() }
+                                } else {
+                                    val currX = pressed[0].position.x
+                                    val oldX = prevCentroidX
+                                    if (oldX != null && prevSpanX == null) {
+                                        val dx = currX - oldX
+                                        if (abs(dx) > 0.5f) {
+                                            viewport = PianoRollViewportMath.panBy(
+                                                viewport = viewport,
+                                                deltaScreenX = dx,
+                                                deltaScreenY = 0f,
+                                                stepCount = currentStepCount,
+                                                baseStepWidthPx = baseStepWidthPx,
+                                                baseRowHeightPx = baseRowHeightPx,
+                                                viewportWidthPx = w,
+                                                viewportHeightPx = h
+                                            )
+                                            pressed[0].consume()
+                                        }
+                                    }
+                                    prevCentroidX = currX
+                                    prevSpanX = null
+                                }
+                            }
+                        }
+                    }
+                    .testTag("piano_roll_timeline_ruler")
+            ) {
+                val sw = PianoRollViewportMath.stepWidthPx(baseStepWidthPx, viewport.zoomX)
+                val firstStep = floor(viewport.scrollX / sw).toInt().coerceIn(0, stepCount - 1)
+                val lastStep = ceil((viewport.scrollX + size.width) / sw).toInt().coerceIn(0, stepCount - 1)
+
+                val stepWidthDp = sw / density.density
+                val showSubdivisions = stepWidthDp >= 40f
+                val showBeats = stepWidthDp >= 18f
+                val barStride = if (stepWidthDp < 7f) 2 else 1
+
+                for (step in firstStep..lastStep) {
+                    val x = step * sw - viewport.scrollX
+                    val isBar = step % 16 == 0
+                    val isBeat = step % 4 == 0
                     val isPlayhead = step == currentStep
                     val isRecordStep = isRecording && currentStep < 0 && step == stepRecordCursor
-                    val isBeat = step % 4 == 0
-                    Box(
-                        modifier = Modifier
-                            .width(stepWidth)
-                            .height(22.dp)
-                            .background(
-                                when {
-                                    isPlayhead -> ElectricBlue
-                                    isRecordStep -> StatusUnsupported.copy(alpha = 0.65f)
-                                    isBeat -> StudioNavyContainer
-                                    else -> StudioNavyDeep
-                                }
-                            )
-                            .border(0.5.dp, StudioBorderSubtle),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (isBeat) "${(step / 4) + 1}.1" else "${step + 1}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isPlayhead || isRecordStep) Color.White else StudioTextSecondary
+
+                    if (isPlayhead) {
+                        drawRect(
+                            color = ElectricBlue,
+                            topLeft = Offset(x, 0f),
+                            size = Size(sw, size.height)
+                        )
+                    } else if (isRecordStep) {
+                        drawRect(
+                            color = StatusUnsupported.copy(alpha = 0.65f),
+                            topLeft = Offset(x, 0f),
+                            size = Size(sw, size.height)
+                        )
+                    } else if (isBar) {
+                        drawRect(
+                            color = StudioNavyContainer,
+                            topLeft = Offset(x, 0f),
+                            size = Size(sw, size.height)
                         )
                     }
+
+                    // Tick marks: full height for bar, 60% for beat, 30% for 16th
+                    val tickTop = when {
+                        isBar -> 0f
+                        isBeat -> size.height * 0.42f
+                        else -> size.height * 0.68f
+                    }
+                    drawLine(
+                        color = when {
+                            isBar -> ElectricBlueBright.copy(alpha = 0.7f)
+                            isBeat -> StudioBorderStrong
+                            else -> StudioBorderSubtle.copy(alpha = 0.6f)
+                        },
+                        start = Offset(x, tickTop),
+                        end = Offset(x, size.height),
+                        strokeWidth = if (isBar) 1.6f else 1f
+                    )
+
+                    val barNum = (step / 16) + 1
+                    val beatNum = ((step % 16) / 4) + 1
+                    val subNum = (step % 4) + 1
+
+                    val label: String? = when {
+                        isBar && ((barNum - 1) % barStride == 0) -> "$barNum"
+                        isBeat && showBeats -> "$barNum.$beatNum"
+                        !isBeat && showSubdivisions -> ".$subNum"
+                        else -> null
+                    }
+
+                    if (label != null) {
+                        val color = when {
+                            isPlayhead || isRecordStep -> Color.White
+                            isBar -> ElectricBlueBright
+                            isBeat -> Color.White.copy(alpha = 0.85f)
+                            else -> StudioTextSecondary
+                        }
+                        val measured = textMeasurer.measure(
+                            text = label,
+                            style = rulerLabelStyle.copy(
+                                color = color,
+                                fontWeight = if (isBar) FontWeight.Bold else FontWeight.Medium
+                            )
+                        )
+                        val textY = ((size.height - measured.size.height) / 2f).coerceAtLeast(0f)
+                        drawText(measured, topLeft = Offset(x + 4f, textY))
+                    }
+                }
+
+                // Bottom separator border
+                drawLine(
+                    color = StudioBorderStrong,
+                    start = Offset(0f, size.height - 0.5f),
+                    end = Offset(size.width, size.height - 0.5f),
+                    strokeWidth = 1f
+                )
+
+                // Playhead triangle marker
+                if (currentStep in 0 until stepCount) {
+                    val px = currentStep * sw - viewport.scrollX
+                    val triSize = 6.dp.toPx()
+                    val path = Path().apply {
+                        moveTo(px, size.height)
+                        lineTo(px - triSize * 0.6f, size.height - triSize)
+                        lineTo(px + triSize * 0.6f, size.height - triSize)
+                        close()
+                    }
+                    drawPath(path, color = Color.White)
                 }
             }
         }
 
-        // Scrollable pitch keys + interactive note grid
+        // Main Workspace: Synchronized Piano Keys (Left) + Zoomable Note Grid (Right)
         Row(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(vertScroll)
         ) {
-            // Left pitch column
-            Column(modifier = Modifier.width(48.dp)) {
-                pitchRows.forEach { midiNote ->
+            // Left Piano Keyboard Strip (Synced with scrollY & zoomY; supports V-scroll, V-pinch, tap-audition)
+            Canvas(
+                modifier = Modifier
+                    .width(pianoKeyColumnWidth)
+                    .fillMaxHeight()
+                    .clipToBounds()
+                    .background(StudioNavyDeep)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            val downPos = firstDown.position
+                            var prevCentroidY: Float? = downPos.y
+                            var prevSpanY: Float? = null
+                            var movedBeyondSlop = false
+                            var hadMultiTouch = false
+                            val touchSlop = viewConfiguration.touchSlop
+
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+
+                                val w = currentGridSize.width.toFloat().coerceAtLeast(1f)
+                                val h = currentGridSize.height.toFloat().coerceAtLeast(1f)
+
+                                if (pressed.size >= 2) {
+                                    hadMultiTouch = true
+                                    movedBeyondSlop = true
+                                    val p0 = pressed[0].position
+                                    val p1 = pressed[1].position
+                                    val currCentroidY = (p0.y + p1.y) / 2f
+                                    val currSpanY = abs(p1.y - p0.y)
+                                    val oldCentroid = prevCentroidY
+                                    val oldSpan = prevSpanY
+                                    if (oldCentroid != null && oldSpan != null) {
+                                        val scaleY = if (oldSpan >= minAxisSpanPx && currSpanY >= minAxisSpanPx) {
+                                            (currSpanY / oldSpan).coerceIn(0.75f, 1.35f)
+                                        } else 1f
+                                        viewport = PianoRollViewportMath.zoomAndPanAroundFocalPoint(
+                                            viewport = viewport,
+                                            scaleX = 1f,
+                                            scaleY = scaleY,
+                                            prevFocalX = w / 2f,
+                                            prevFocalY = oldCentroid,
+                                            currFocalX = w / 2f,
+                                            currFocalY = currCentroidY,
+                                            stepCount = currentStepCount,
+                                            baseStepWidthPx = baseStepWidthPx,
+                                            baseRowHeightPx = baseRowHeightPx,
+                                            viewportWidthPx = w,
+                                            viewportHeightPx = h
+                                        )
+                                    }
+                                    prevCentroidY = currCentroidY
+                                    prevSpanY = currSpanY
+                                    pressed.forEach { if (it.positionChanged()) it.consume() }
+                                } else {
+                                    val curr = pressed[0].position
+                                    if (!movedBeyondSlop && hypot(curr.x - downPos.x, curr.y - downPos.y) > touchSlop) {
+                                        movedBeyondSlop = true
+                                    }
+                                    if (movedBeyondSlop && prevSpanY == null && prevCentroidY != null) {
+                                        val dy = curr.y - prevCentroidY
+                                        if (abs(dy) > 0.5f) {
+                                            viewport = PianoRollViewportMath.panBy(
+                                                viewport = viewport,
+                                                deltaScreenX = 0f,
+                                                deltaScreenY = dy,
+                                                stepCount = currentStepCount,
+                                                baseStepWidthPx = baseStepWidthPx,
+                                                baseRowHeightPx = baseRowHeightPx,
+                                                viewportWidthPx = w,
+                                                viewportHeightPx = h
+                                            )
+                                            pressed[0].consume()
+                                        }
+                                    }
+                                    prevCentroidY = curr.y
+                                    prevSpanY = null
+                                }
+                            }
+
+                            if (!movedBeyondSlop && !hadMultiTouch) {
+                                val pitch = PianoRollViewportMath.screenYToMidiPitch(
+                                    screenY = downPos.y,
+                                    viewport = viewport,
+                                    baseRowHeightPx = baseRowHeightPx
+                                )
+                                currentOnAuditionPitch?.invoke(pitch)
+                            }
+                        }
+                    }
+                    .testTag("piano_roll_keys_strip")
+            ) {
+                val rh = PianoRollViewportMath.rowHeightPx(baseRowHeightPx, viewport.zoomY)
+                val firstRow = floor(viewport.scrollY / rh).toInt()
+                    .coerceIn(0, PianoRollViewportMath.TOTAL_PITCH_ROWS - 1)
+                val lastRow = ceil((viewport.scrollY + size.height) / rh).toInt()
+                    .coerceIn(0, PianoRollViewportMath.TOTAL_PITCH_ROWS - 1)
+                val rowHeightDp = rh / density.density
+
+                for (row in firstRow..lastRow) {
+                    val midiNote = PianoRollViewportMath.rowIndexToPitch(row)
+                    val y = row * rh - viewport.scrollY
                     val isBlack = MidiNoteUtils.isBlackKey(midiNote)
                     val isC = midiNote % 12 == 0
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(rowHeight)
-                            .background(if (isBlack) StudioObsidian else StudioNavyContainer)
-                            .border(0.5.dp, StudioBorderSubtle),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
+                    val isActive = midiNote in activeNotes
+
+                    val keyBg = when {
+                        isActive -> ElectricBlue
+                        isBlack -> StudioObsidian
+                        isC -> StudioNavyContainer.copy(alpha = 0.95f)
+                        else -> StudioNavySurface
+                    }
+                    drawRect(
+                        color = keyBg,
+                        topLeft = Offset(0f, y),
+                        size = Size(size.width, rh)
+                    )
+
+                    // FL Studio-style black-key inset pill on left side
+                    if (isBlack && !isActive) {
+                        drawRect(
+                            color = Color(0xFF060912),
+                            topLeft = Offset(0f, y + 1f),
+                            size = Size(size.width * 0.66f, (rh - 2f).coerceAtLeast(1f))
+                        )
+                    }
+
+                    // Bottom row separator (stronger under C / octave boundary)
+                    drawLine(
+                        color = if (isC) ElectricBlue.copy(alpha = 0.6f) else StudioBorderSubtle.copy(alpha = 0.65f),
+                        start = Offset(0f, y + rh),
+                        end = Offset(size.width, y + rh),
+                        strokeWidth = if (isC) 1.4f else 0.8f
+                    )
+
+                    // Show all note names when tall enough, otherwise C notes (and F notes at mid zoom)
+                    val showLabel = when {
+                        rowHeightDp >= 16f -> true
+                        rowHeightDp >= 11f -> isC || (midiNote % 12 == 5)
+                        else -> isC
+                    }
+                    if (showLabel && rh >= 8f) {
+                        val labelColor = when {
+                            isActive -> Color.White
+                            isC -> ElectricBlueBright
+                            isBlack -> StudioTextSecondary
+                            else -> Color.White.copy(alpha = 0.85f)
+                        }
+                        val measured = textMeasurer.measure(
                             text = MidiNoteUtils.noteName(midiNote),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = keyLabelStyle.copy(
+                                fontSize = if (rowHeightDp < 14f) 8.5.sp else 10.sp,
+                                color = labelColor
+                            )
+                        )
+                        val textX = (size.width - measured.size.width - 5f).coerceAtLeast(2f)
+                        val textY = y + (rh - measured.size.height) / 2f
+                        drawText(measured, topLeft = Offset(textX, textY))
+                    }
+                }
+
+                // Right vertical divider separating keys from grid
+                drawLine(
+                    color = StudioBorderStrong,
+                    start = Offset(size.width - 0.5f, 0f),
+                    end = Offset(size.width - 0.5f, size.height),
+                    strokeWidth = 1.2f
+                )
+            }
+
+            // Main Interactive Note Grid Canvas
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clipToBounds()
+                    .onSizeChanged { gridSize = it }
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            val downPos = firstDown.position
+                            val touchSlop = viewConfiguration.touchSlop
+
+                            val initialHit = PianoRollViewportMath.hitTestNote(
+                                screenX = downPos.x,
+                                screenY = downPos.y,
+                                notes = currentNotes,
+                                selectedNoteId = currentSelectedId,
+                                viewport = viewport,
+                                baseStepWidthPx = baseStepWidthPx,
+                                baseRowHeightPx = baseRowHeightPx,
+                                resizeHandlePx = resizeHandleMinPx
+                            )
+
+                            var mode = GridGestureMode.PENDING_SINGLE
+                            var hadMultiTouch = false
+                            var prevSinglePos = downPos
+                            var prevMultiCentroid: Offset? = null
+                            var prevMultiDx: Float? = null
+                            var prevMultiDy: Float? = null
+
+                            // Origin values for MOVE_NOTE / RESIZE_NOTE
+                            var activeNoteId: String? = initialHit?.note?.id
+                            var originStartStep = initialHit?.note?.startStep ?: 0
+                            var originMidiNote = initialHit?.note?.midiNote ?: 60
+                            var originDuration = initialHit?.note?.durationSteps ?: 1
+                            var totalDragX = 0f
+                            var totalDragY = 0f
+
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+
+                                val w = currentGridSize.width.toFloat().coerceAtLeast(1f)
+                                val h = currentGridSize.height.toFloat().coerceAtLeast(1f)
+
+                                // Transition IMMEDIATELY to multi-touch navigation if 2+ fingers are down
+                                if (pressed.size >= 2) {
+                                    if (mode != GridGestureMode.MULTI_TOUCH_NAV) {
+                                        mode = GridGestureMode.MULTI_TOUCH_NAV
+                                        hadMultiTouch = true
+                                        prevMultiCentroid = null
+                                        prevMultiDx = null
+                                        prevMultiDy = null
+                                    }
+
+                                    val p0 = pressed[0].position
+                                    val p1 = pressed[1].position
+                                    val currCentroid = Offset((p0.x + p1.x) / 2f, (p0.y + p1.y) / 2f)
+                                    val currDx = abs(p1.x - p0.x)
+                                    val currDy = abs(p1.y - p0.y)
+
+                                    val oldCentroid = prevMultiCentroid
+                                    val oldDx = prevMultiDx
+                                    val oldDy = prevMultiDy
+
+                                    if (oldCentroid != null && oldDx != null && oldDy != null) {
+                                        val scales = PianoRollViewportMath.computeAxisPinchScales(
+                                            prevDx = oldDx,
+                                            prevDy = oldDy,
+                                            currDx = currDx,
+                                            currDy = currDy,
+                                            minAxisSpanPx = minAxisSpanPx
+                                        )
+                                        viewport = PianoRollViewportMath.zoomAndPanAroundFocalPoint(
+                                            viewport = viewport,
+                                            scaleX = scales.scaleX,
+                                            scaleY = scales.scaleY,
+                                            prevFocalX = oldCentroid.x,
+                                            prevFocalY = oldCentroid.y,
+                                            currFocalX = currCentroid.x,
+                                            currFocalY = currCentroid.y,
+                                            stepCount = currentStepCount,
+                                            baseStepWidthPx = baseStepWidthPx,
+                                            baseRowHeightPx = baseRowHeightPx,
+                                            viewportWidthPx = w,
+                                            viewportHeightPx = h
+                                        )
+                                    }
+
+                                    prevMultiCentroid = currCentroid
+                                    prevMultiDx = currDx
+                                    prevMultiDy = currDy
+                                    pressed.forEach { if (it.positionChanged()) it.consume() }
+                                    continue
+                                }
+
+                                // Single pointer remaining:
+                                // CRITICAL SAFETY: If multi-touch already occurred in this gesture,
+                                // stay locked in navigation (allow gentle pan finish, NEVER place/move/delete notes!)
+                                val ptr = pressed[0]
+                                val pos = ptr.position
+
+                                if (hadMultiTouch) {
+                                    // Reset multi-touch anchors so lifting 1 finger never jumps
+                                    prevMultiCentroid = null
+                                    prevMultiDx = null
+                                    prevMultiDy = null
+                                    if (ptr.positionChanged()) ptr.consume()
+                                    continue
+                                }
+
+                                if (mode == GridGestureMode.PENDING_SINGLE) {
+                                    val dist = hypot(pos.x - downPos.x, pos.y - downPos.y)
+                                    if (dist > touchSlop) {
+                                        mode = when {
+                                            initialHit != null && initialHit.isResizeHandle -> {
+                                                currentOnSelect(initialHit.note.id)
+                                                GridGestureMode.RESIZE_NOTE
+                                            }
+                                            initialHit != null -> {
+                                                currentOnSelect(initialHit.note.id)
+                                                GridGestureMode.MOVE_NOTE
+                                            }
+                                            else -> GridGestureMode.SINGLE_PAN
+                                        }
+                                        prevSinglePos = pos
+                                        totalDragX = pos.x - downPos.x
+                                        totalDragY = pos.y - downPos.y
+                                    }
+                                }
+
+                                val dx = pos.x - prevSinglePos.x
+                                val dy = pos.y - prevSinglePos.y
+                                prevSinglePos = pos
+
+                                when (mode) {
+                                    GridGestureMode.SINGLE_PAN -> {
+                                        if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
+                                            viewport = PianoRollViewportMath.panBy(
+                                                viewport = viewport,
+                                                deltaScreenX = dx,
+                                                deltaScreenY = dy,
+                                                stepCount = currentStepCount,
+                                                baseStepWidthPx = baseStepWidthPx,
+                                                baseRowHeightPx = baseRowHeightPx,
+                                                viewportWidthPx = w,
+                                                viewportHeightPx = h
+                                            )
+                                            ptr.consume()
+                                        }
+                                    }
+                                    GridGestureMode.MOVE_NOTE -> {
+                                        val noteId = activeNoteId
+                                        if (noteId != null && (abs(dx) > 0.25f || abs(dy) > 0.25f)) {
+                                            totalDragX += dx
+                                            totalDragY += dy
+                                            val sw = PianoRollViewportMath.stepWidthPx(baseStepWidthPx, viewport.zoomX)
+                                            val rh = PianoRollViewportMath.rowHeightPx(baseRowHeightPx, viewport.zoomY)
+                                            val deltaSteps = (totalDragX / sw).roundToInt()
+                                            val deltaPitch = -(totalDragY / rh).roundToInt()
+                                            currentOnMove(
+                                                noteId,
+                                                originMidiNote + deltaPitch,
+                                                originStartStep + deltaSteps
+                                            )
+                                            ptr.consume()
+                                        }
+                                    }
+                                    GridGestureMode.RESIZE_NOTE -> {
+                                        val noteId = activeNoteId
+                                        if (noteId != null && abs(dx) > 0.25f) {
+                                            totalDragX += dx
+                                            val sw = PianoRollViewportMath.stepWidthPx(baseStepWidthPx, viewport.zoomX)
+                                            val deltaSteps = (totalDragX / sw).roundToInt()
+                                            currentOnResize(
+                                                noteId,
+                                                (originDuration + deltaSteps).coerceIn(1, 16)
+                                            )
+                                            ptr.consume()
+                                        }
+                                    }
+                                    GridGestureMode.PENDING_SINGLE,
+                                    GridGestureMode.MULTI_TOUCH_NAV -> Unit
+                                }
+                            }
+
+                            // Clean intentional single-finger tap ONLY (never fired after pinch or pan!)
+                            if (mode == GridGestureMode.PENDING_SINGLE && !hadMultiTouch) {
+                                if (initialHit != null) {
+                                    currentOnSelect(initialHit.note.id)
+                                } else {
+                                    val stepIdx = PianoRollViewportMath.screenXToStep(
+                                        screenX = downPos.x,
+                                        viewport = viewport,
+                                        stepCount = currentStepCount,
+                                        baseStepWidthPx = baseStepWidthPx
+                                    )
+                                    val midiPitch = PianoRollViewportMath.screenYToMidiPitch(
+                                        screenY = downPos.y,
+                                        viewport = viewport,
+                                        baseRowHeightPx = baseRowHeightPx
+                                    )
+                                    currentOnPlaceOrSelect(midiPitch, stepIdx)
+                                }
+                            }
+                        }
+                    }
+                    .testTag("piano_roll_grid_canvas")
+            ) {
+                val sw = PianoRollViewportMath.stepWidthPx(baseStepWidthPx, viewport.zoomX)
+                val rh = PianoRollViewportMath.rowHeightPx(baseRowHeightPx, viewport.zoomY)
+
+                val firstRow = floor(viewport.scrollY / rh).toInt()
+                    .coerceIn(0, PianoRollViewportMath.TOTAL_PITCH_ROWS - 1)
+                val lastRow = ceil((viewport.scrollY + size.height) / rh).toInt()
+                    .coerceIn(0, PianoRollViewportMath.TOTAL_PITCH_ROWS - 1)
+                val firstStep = floor(viewport.scrollX / sw).toInt().coerceIn(0, stepCount - 1)
+                val lastStep = ceil((viewport.scrollX + size.width) / sw).toInt().coerceIn(0, stepCount - 1)
+
+                val contentEndX = (stepCount * sw - viewport.scrollX).coerceAtMost(size.width)
+
+                // 1. Alternating bar background shading (FL Studio-style bar contrast)
+                val firstBar = firstStep / 16
+                val lastBar = lastStep / 16
+                for (bar in firstBar..lastBar) {
+                    if (bar % 2 == 1) {
+                        val barLeft = (bar * 16 * sw - viewport.scrollX).coerceAtLeast(0f)
+                        val barRight = ((bar + 1) * 16 * sw - viewport.scrollX).coerceAtMost(contentEndX)
+                        if (barRight > barLeft) {
+                            drawRect(
+                                color = Color(0xFF0E162A).copy(alpha = 0.55f),
+                                topLeft = Offset(barLeft, 0f),
+                                size = Size(barRight - barLeft, size.height)
+                            )
+                        }
+                    }
+                }
+
+                // 2. Visible horizontal pitch rows (black/white key lanes + octave dividers)
+                for (row in firstRow..lastRow) {
+                    val midiNote = PianoRollViewportMath.rowIndexToPitch(row)
+                    val y = row * rh - viewport.scrollY
+                    val isBlack = MidiNoteUtils.isBlackKey(midiNote)
+                    val isC = midiNote % 12 == 0
+
+                    drawRect(
+                        color = if (isBlack) {
+                            StudioObsidian.copy(alpha = 0.58f)
+                        } else {
+                            StudioNavySurface.copy(alpha = 0.36f)
+                        },
+                        topLeft = Offset(0f, y),
+                        size = Size(contentEndX.coerceAtLeast(0f), rh)
+                    )
+                    drawLine(
+                        color = if (isC) {
+                            ElectricBlue.copy(alpha = 0.55f)
+                        } else {
+                            StudioBorderSubtle.copy(alpha = 0.38f)
+                        },
+                        start = Offset(0f, y + rh),
+                        end = Offset(contentEndX.coerceAtLeast(0f), y + rh),
+                        strokeWidth = if (isC) 1.5f else 0.75f
+                    )
+                }
+
+                // 3. Visible vertical step gridlines (bar / beat / 16th) + playhead column highlight
+                val showSubdivisionLines = (sw / density.density) >= 12f
+                for (step in firstStep..lastStep) {
+                    val x = step * sw - viewport.scrollX
+                    val isBar = step % 16 == 0
+                    val isBeat = step % 4 == 0
+
+                    if (step == currentStep) {
+                        drawRect(
+                            color = ElectricBlueContainer.copy(alpha = 0.48f),
+                            topLeft = Offset(x, 0f),
+                            size = Size(sw, size.height)
+                        )
+                    } else if (isRecording && currentStep < 0 && step == stepRecordCursor) {
+                        drawRect(
+                            color = StatusUnsupported.copy(alpha = 0.16f),
+                            topLeft = Offset(x, 0f),
+                            size = Size(sw, size.height)
+                        )
+                    }
+
+                    if (isBar || isBeat || showSubdivisionLines) {
+                        drawLine(
                             color = when {
-                                isC -> ElectricBlueBright
-                                isBlack -> StudioTextSecondary
-                                else -> MaterialTheme.colorScheme.onSurface
+                                isBar -> ElectricBlueBright.copy(alpha = 0.52f)
+                                isBeat -> StudioBorderStrong.copy(alpha = 0.85f)
+                                else -> StudioBorderSubtle.copy(alpha = 0.40f)
+                            },
+                            start = Offset(x, 0f),
+                            end = Offset(x, size.height),
+                            strokeWidth = when {
+                                isBar -> 1.8f
+                                isBeat -> 1.3f
+                                else -> 0.75f
                             }
                         )
                     }
                 }
-            }
 
-            // Horizontally scrollable grid canvas + draggable/resizable note blocks
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(horizScroll)
-            ) {
-                val totalGridWidth = stepWidth * stepCount
-                val totalGridHeight = rowHeight * pitchRows.size
+                // Right boundary line at pattern end
+                if (contentEndX <= size.width) {
+                    drawLine(
+                        color = ElectricBlueBright.copy(alpha = 0.75f),
+                        start = Offset(contentEndX, 0f),
+                        end = Offset(contentEndX, size.height),
+                        strokeWidth = 2f
+                    )
+                }
 
-                Box(
-                    modifier = Modifier
-                        .width(totalGridWidth)
-                        .height(totalGridHeight)
-                ) {
-                    // Grid background canvas + tap-to-place empty cell handler
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(pitchRows, stepCount, stepWidthPx, rowHeightPx) {
-                                detectTapGestures { offset ->
-                                    val stepIdx = (offset.x / stepWidthPx).toInt().coerceIn(0, stepCount - 1)
-                                    val rowIdx = (offset.y / rowHeightPx).toInt().coerceIn(0, pitchRows.lastIndex)
-                                    currentOnPlaceOrSelect(pitchRows[rowIdx], stepIdx)
-                                }
-                            }
-                    ) {
-                        // Draw horizontal pitch rows
-                        pitchRows.forEachIndexed { idx, midiNote ->
-                            val y = idx * rowHeightPx
-                            val isBlack = MidiNoteUtils.isBlackKey(midiNote)
-                            drawRect(
-                                color = if (isBlack) StudioObsidian else StudioNavySurface.copy(alpha = 0.55f),
-                                topLeft = Offset(0f, y),
-                                size = Size(size.width, rowHeightPx)
-                            )
-                            drawLine(
-                                color = StudioBorderSubtle.copy(alpha = if (midiNote % 12 == 0) 0.85f else 0.4f),
-                                start = Offset(0f, y + rowHeightPx),
-                                end = Offset(size.width, y + rowHeightPx),
-                                strokeWidth = if (midiNote % 12 == 0) 1.5f else 0.8f
-                            )
-                        }
+                // 4. Visible MIDI Note Blocks (pure visual projection of immutable MidiNoteEvent data)
+                val inset = 1.5.dp.toPx().coerceAtMost(rh * 0.12f)
+                val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
 
-                        // Draw vertical step gridlines & playhead highlight
-                        for (step in 0 until stepCount) {
-                            val x = step * stepWidthPx
-                            val isBeat = step % 4 == 0
-                            if (step == currentStep) {
-                                drawRect(
-                                    color = ElectricBlueContainer.copy(alpha = 0.52f),
-                                    topLeft = Offset(x, 0f),
-                                    size = Size(stepWidthPx, size.height)
+                for (note in notes) {
+                    if (note.midiNote !in PianoRollViewportMath.MIN_MIDI_PITCH..PianoRollViewportMath.MAX_MIDI_PITCH) continue
+                    val rowIdx = PianoRollViewportMath.pitchToRowIndex(note.midiNote)
+                    if (rowIdx < firstRow || rowIdx > lastRow) continue
+
+                    val left = note.startStep * sw - viewport.scrollX
+                    val width = note.durationSteps.coerceAtLeast(1) * sw
+                    val right = left + width
+                    if (right < 0f || left > size.width) continue
+
+                    val top = rowIdx * rh - viewport.scrollY
+                    val isSelected = note.id == selectedNoteId
+                    val velAlpha = (0.55f + (note.velocity / 127f) * 0.45f).coerceIn(0.55f, 1f)
+                    val fillColor = if (isSelected) {
+                        VividViolet.copy(alpha = velAlpha)
+                    } else {
+                        ElectricBlue.copy(alpha = velAlpha)
+                    }
+
+                    val blockLeft = left + inset
+                    val blockTop = top + inset
+                    val blockW = (width - inset * 2f).coerceAtLeast(3f)
+                    val blockH = (rh - inset * 2f).coerceAtLeast(3f)
+
+                    // Note body fill
+                    drawRoundRect(
+                        color = fillColor,
+                        topLeft = Offset(blockLeft, blockTop),
+                        size = Size(blockW, blockH),
+                        cornerRadius = corner
+                    )
+
+                    // Bottom velocity bar accent inside note
+                    val velBarHeight = 2.dp.toPx().coerceAtMost(blockH * 0.25f)
+                    val velBarWidth = (blockW * (note.velocity / 127f)).coerceIn(2f, blockW)
+                    drawRect(
+                        color = if (isSelected) Color.White.copy(alpha = 0.65f) else ElectricBlueBright.copy(alpha = 0.75f),
+                        topLeft = Offset(blockLeft, blockTop + blockH - velBarHeight),
+                        size = Size(velBarWidth, velBarHeight)
+                    )
+
+                    // Right-edge resize grip indicator
+                    if (blockW >= 14f) {
+                        val gripWidth = (8.dp.toPx()).coerceAtMost(blockW * 0.3f)
+                        val gripLeft = blockLeft + blockW - gripWidth
+                        drawRect(
+                            color = Color.White.copy(alpha = if (isSelected) 0.28f else 0.16f),
+                            topLeft = Offset(gripLeft, blockTop),
+                            size = Size(gripWidth, blockH)
+                        )
+                        val barH = (blockH * 0.48f).coerceAtLeast(3f)
+                        drawLine(
+                            color = if (isSelected) Color.White else VividVioletBright,
+                            start = Offset(gripLeft + gripWidth * 0.5f, blockTop + (blockH - barH) / 2f),
+                            end = Offset(gripLeft + gripWidth * 0.5f, blockTop + (blockH + barH) / 2f),
+                            strokeWidth = 1.6f
+                        )
+                    }
+
+                    // Crisp note outline
+                    drawRoundRect(
+                        color = if (isSelected) Color.White else ElectricBlueBright.copy(alpha = 0.9f),
+                        topLeft = Offset(blockLeft, blockTop),
+                        size = Size(blockW, blockH),
+                        cornerRadius = corner,
+                        style = Stroke(width = if (isSelected) 1.8f else 1f)
+                    )
+
+                    // Draw pitch label when note is wide & tall enough for crisp legibility
+                    if (blockW >= 26.dp.toPx() && blockH >= 13.dp.toPx()) {
+                        val measured = textMeasurer.measure(
+                            text = MidiNoteUtils.noteName(note.midiNote),
+                            style = noteLabelStyle
+                        )
+                        if (measured.size.width + 6f < blockW - 6f) {
+                            drawText(
+                                textLayoutResult = measured,
+                                topLeft = Offset(
+                                    blockLeft + 4.dp.toPx(),
+                                    blockTop + (blockH - measured.size.height) / 2f
                                 )
-                            } else if (isRecording && currentStep < 0 && step == stepRecordCursor) {
-                                drawRect(
-                                    color = StatusUnsupported.copy(alpha = 0.16f),
-                                    topLeft = Offset(x, 0f),
-                                    size = Size(stepWidthPx, size.height)
-                                )
-                            }
-                            drawLine(
-                                color = StudioBorderSubtle.copy(alpha = if (isBeat) 0.9f else 0.45f),
-                                start = Offset(x, 0f),
-                                end = Offset(x, size.height),
-                                strokeWidth = if (isBeat) 1.6f else 0.8f
                             )
                         }
                     }
+                }
 
-                    // Positioned draggable & resizable MIDI note blocks
-                    val visibleNotes = notes.filter { it.midiNote in lowestMidi..highestMidi }
-                    visibleNotes.forEach { note ->
-                        val rowIndex = highestMidi - note.midiNote
-                        val isSelected = note.id == selectedNoteId
-                        val alpha = (0.52f + (note.velocity / 127f) * 0.48f).coerceIn(0.52f, 1f)
-                        val blockColor = if (isSelected) VividViolet.copy(alpha = alpha) else ElectricBlue.copy(alpha = alpha)
-                        val blockWidthDp = (stepWidth * note.durationSteps.coerceAtLeast(1)).coerceAtLeast(stepWidth)
-
-                        val currentNote by rememberUpdatedState(note)
-
-                        Box(
-                            modifier = Modifier
-                                .offset(x = stepWidth * note.startStep, y = rowHeight * rowIndex)
-                                .width(blockWidthDp)
-                                .height(rowHeight)
-                                .padding(1.5.dp)
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(blockColor)
-                                .border(
-                                    width = if (isSelected) 1.5.dp else 0.8.dp,
-                                    color = if (isSelected) Color.White else ElectricBlueBright.copy(alpha = 0.85f),
-                                    shape = RoundedCornerShape(5.dp)
-                                )
-                                .testTag("piano_roll_note_${note.id}")
-                        ) {
-                            // Main note body: tap to select/remove, drag to move pitch & step
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(end = 11.dp)
-                                    .pointerInput(note.id, stepWidthPx, rowHeightPx) {
-                                        detectTapGestures(
-                                            onTap = { currentOnSelect(currentNote.id) }
-                                        )
-                                    }
-                                    .pointerInput(note.id, stepWidthPx, rowHeightPx) {
-                                        var originStep = currentNote.startStep
-                                        var originPitch = currentNote.midiNote
-                                        var totalDragX = 0f
-                                        var totalDragY = 0f
-                                        detectDragGestures(
-                                            onDragStart = {
-                                                originStep = currentNote.startStep
-                                                originPitch = currentNote.midiNote
-                                                totalDragX = 0f
-                                                totalDragY = 0f
-                                                currentOnSelect(currentNote.id)
-                                            },
-                                            onDrag = { change, dragAmount ->
-                                                change.consume()
-                                                totalDragX += dragAmount.x
-                                                totalDragY += dragAmount.y
-                                                val deltaSteps = (totalDragX / stepWidthPx).roundToInt()
-                                                val deltaPitch = -(totalDragY / rowHeightPx).roundToInt()
-                                                currentOnMove(
-                                                    currentNote.id,
-                                                    originPitch + deltaPitch,
-                                                    originStep + deltaSteps
-                                                )
-                                            }
-                                        )
-                                    },
-                                contentAlignment = Alignment.CenterStart
-                            ) {
-                                Text(
-                                    text = MidiNoteUtils.noteName(note.midiNote),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(start = 4.dp)
-                                )
-                            }
-
-                            // Right-edge resize drag handle
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .width(12.dp)
-                                    .fillMaxHeight()
-                                    .background(
-                                        if (isSelected) Color.White.copy(alpha = 0.28f)
-                                        else Color.White.copy(alpha = 0.14f)
-                                    )
-                                    .pointerInput(note.id, stepWidthPx) {
-                                        var originDuration = currentNote.durationSteps
-                                        var totalResizeX = 0f
-                                        detectHorizontalDragGestures(
-                                            onDragStart = {
-                                                originDuration = currentNote.durationSteps
-                                                totalResizeX = 0f
-                                                currentOnSelect(currentNote.id)
-                                            },
-                                            onHorizontalDrag = { change, dragAmount ->
-                                                change.consume()
-                                                totalResizeX += dragAmount
-                                                val deltaSteps = (totalResizeX / stepWidthPx).roundToInt()
-                                                currentOnResize(
-                                                    currentNote.id,
-                                                    (originDuration + deltaSteps).coerceIn(1, 16)
-                                                )
-                                            }
-                                        )
-                                    }
-                                    .testTag("piano_roll_resize_${note.id}"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(2.dp)
-                                        .height(10.dp)
-                                        .clip(RoundedCornerShape(1.dp))
-                                        .background(if (isSelected) Color.White else VividVioletBright)
-                                )
-                            }
-                        }
+                // 5. Crisp Playhead Vertical Line over notes (always aligned with timeline)
+                if (currentStep in 0 until stepCount) {
+                    val playheadX = currentStep * sw - viewport.scrollX
+                    if (playheadX in -2f..(size.width + 2f)) {
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.92f),
+                            start = Offset(playheadX, 0f),
+                            end = Offset(playheadX, size.height),
+                            strokeWidth = 2f
+                        )
                     }
                 }
             }

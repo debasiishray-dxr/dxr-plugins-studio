@@ -135,6 +135,7 @@ fun MidiStudioScreen(
     onToggleAudioEngine: () -> Unit,
     onKeyboardNoteOn: (Int, Int) -> Unit,
     onKeyboardNoteOff: (Int) -> Unit,
+    onAuditionPitch: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showProjectDialog by remember { mutableStateOf(false) }
@@ -142,6 +143,7 @@ fun MidiStudioScreen(
     var showDevicesDialog by remember { mutableStateOf(false) }
     var showTempoDialog by remember { mutableStateOf(false) }
     var quantizeMenuExpanded by remember { mutableStateOf(false) }
+    var stepCountMenuExpanded by remember { mutableStateOf(false) }
 
     val selectedNote = midiState.notes.firstOrNull { it.id == midiState.selectedNoteId }
     val connectedDeviceCount = midiDevices.count { it.isConnected }
@@ -354,22 +356,45 @@ fun MidiStudioScreen(
                 }
             }
 
-            // Step Count toggle (16 / 32)
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onStepCountChange(if (midiState.stepCount == 16) 32 else 16) }
-                    .testTag("midi_steps_toggle"),
-                color = StudioNavyContainer,
-                border = BorderStroke(1.dp, StudioBorderSubtle),
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                Text(
-                    text = "${midiState.stepCount} STEPS",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ElectricBlueBright,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp)
-                )
+            // Step Count Selector (16 / 32 / 64 / 128 steps — supports 1 to 8 bars)
+            Box {
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { stepCountMenuExpanded = true }
+                        .testTag("midi_steps_toggle"),
+                    color = StudioNavyContainer,
+                    border = BorderStroke(1.dp, StudioBorderSubtle),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "${midiState.stepCount} STEPS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricBlueBright,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = stepCountMenuExpanded,
+                    onDismissRequest = { stepCountMenuExpanded = false },
+                    containerColor = StudioNavyContainer
+                ) {
+                    listOf(16 to "1 Bar", 32 to "2 Bars", 64 to "4 Bars", 128 to "8 Bars").forEach { (steps, bars) ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "$steps Steps ($bars)",
+                                    color = if (midiState.stepCount == steps) ElectricBlueBright else MaterialTheme.colorScheme.onSurface
+                                )
+                            },
+                            onClick = {
+                                onStepCountChange(steps)
+                                stepCountMenuExpanded = false
+                            },
+                            modifier = Modifier.testTag("midi_steps_option_$steps")
+                        )
+                    }
+                }
             }
         }
 
@@ -446,7 +471,7 @@ fun MidiStudioScreen(
             }
         }
 
-        // Movable & Resizable Piano Roll
+        // FL Studio-Style Zoomable, Pannable & Resizable Piano Roll
         PianoRollView(
             notes = midiState.notes,
             selectedNoteId = midiState.selectedNoteId,
@@ -459,6 +484,8 @@ fun MidiStudioScreen(
             onSelectNote = onSelectNote,
             onMoveNote = onMoveNote,
             onResizeNote = onResizeNote,
+            activeNotes = activeNotes,
+            onAuditionPitch = onAuditionPitch,
             modifier = Modifier.weight(1f)
         )
 
@@ -549,7 +576,7 @@ fun MidiStudioScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Tap grid to add · Drag note to move · Drag right edge to resize",
+                        text = "Tap to add · Pinch H/V to zoom · 2-finger pan · Drag note/edge to edit",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextSecondary,
                         maxLines = 1,

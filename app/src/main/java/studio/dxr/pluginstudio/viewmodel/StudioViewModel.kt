@@ -738,6 +738,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun placeOrSelectMidiNote(midiNote: Int, step: Int) = midiWorkspaceEngine.placeOrSelectNote(midiNote, step)
     fun selectMidiNote(noteId: String) = midiWorkspaceEngine.selectNote(noteId)
+    fun auditionMidiPitch(midiNote: Int) = midiWorkspaceEngine.auditionPitch(midiNote)
     fun moveMidiNote(noteId: String, targetMidiNote: Int, targetStartStep: Int) =
         midiWorkspaceEngine.moveNote(noteId, targetMidiNote, targetStartStep)
     fun resizeMidiNote(noteId: String, targetDurationSteps: Int) =

@@ -457,7 +457,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onRefreshMidiDevices = { viewModel.refreshMidiDevices() },
                             onToggleAudioEngine = { viewModel.toggleAudioEngine() },
                             onKeyboardNoteOn = { note, vel -> viewModel.triggerNoteOn(note, vel, allowMidiRecord = true) },
-                            onKeyboardNoteOff = { note -> viewModel.triggerNoteOff(note) }
+                            onKeyboardNoteOff = { note -> viewModel.triggerNoteOff(note) },
+                            onAuditionPitch = { pitch -> viewModel.auditionMidiPitch(pitch) }
                         )
 
                         AppDestination.MIXER -> MixerScreen(

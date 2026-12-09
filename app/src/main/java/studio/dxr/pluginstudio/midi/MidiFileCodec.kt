@@ -211,12 +211,13 @@ object MidiFileCodec {
                 bb.position(trackEnd)
             }
 
-            val trimmedNotes = parsedNotes.filter { it.startStep in 0..63 }.take(256)
+            val trimmedNotes = parsedNotes.filter { it.startStep in 0..127 }.take(512)
             val maxEndStep = trimmedNotes.maxOfOrNull { it.startStep + it.durationSteps } ?: 16
             val stepCount = when {
                 maxEndStep <= 16 -> 16
                 maxEndStep <= 32 -> 32
-                else -> 32
+                maxEndStep <= 64 -> 64
+                else -> 128
             }
 
             ImportedMidiSequence(
