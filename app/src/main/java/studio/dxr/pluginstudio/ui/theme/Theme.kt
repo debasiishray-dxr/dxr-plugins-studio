@@ -5,6 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
@@ -49,11 +50,16 @@ val StudioShapes = Shapes(
 )
 
 @Composable
-fun DxrStudioTheme(content: @Composable () -> Unit) {
+fun DxrStudioTheme(
+    fontScale: Float = 1f,
+    content: @Composable () -> Unit
+) {
+    val typography = remember(fontScale) { scaledStudioTypography(fontScale) }
     MaterialTheme(
         colorScheme = DxrDarkColorScheme,
-        typography = StudioTypography,
+        typography = typography,
         shapes = StudioShapes,
         content = content
     )
 }
+

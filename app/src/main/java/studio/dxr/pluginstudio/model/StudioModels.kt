@@ -1,5 +1,8 @@
 package studio.dxr.pluginstudio.model
 
+import studio.dxr.pluginstudio.ui.responsive.ScreenModePreset
+import studio.dxr.pluginstudio.ui.responsive.UiScaleOptions
+
 enum class AppDestination(val route: String, val label: String) {
     HOME("home", "Home"),
     PROJECTS("projects", "Projects"),
@@ -209,7 +212,9 @@ data class StudioSettings(
     val metronomeVolume: Float = 0.65f,
     val defaultOctave: Int = 4,
     val showKeyLabels: Boolean = true,
-    val pauseAudioInBackground: Boolean = false
+    val pauseAudioInBackground: Boolean = false,
+    val screenModePreset: ScreenModePreset = ScreenModePreset.AUTO,
+    val uiScalePercent: Int = UiScaleOptions.DEFAULT_PERCENT
 )
 
 object MidiNoteUtils {

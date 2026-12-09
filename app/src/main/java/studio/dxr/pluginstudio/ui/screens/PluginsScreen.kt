@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
@@ -67,6 +68,7 @@ import studio.dxr.pluginstudio.model.MidiNoteUtils
 import studio.dxr.pluginstudio.ui.components.CompatibilityBadge
 import studio.dxr.pluginstudio.ui.components.StudioPanel
 import studio.dxr.pluginstudio.ui.components.WavPlayerDeck
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -105,8 +107,10 @@ fun PluginsScreen(
     onWavVolumeChange: (Float) -> Unit,
     onLoadInSampler: (PluginEntity) -> Unit,
     onDeletePlugin: (PluginEntity) -> Unit,
+    onOpenScreenMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     var inspectedPlugin by remember { mutableStateOf<PluginEntity?>(null) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
 
@@ -116,26 +120,52 @@ fun PluginsScreen(
     val notTestedCount = allPlugins.count { it.statusName == "NOT_TESTED" }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Header + SAF Import CTA + VST3 Bundle Scanner
+        // Pinned compact Header + SAF Import CTA + VST3 Bundle Scanner + Screen Mode
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(
+                    horizontal = screenConfig.contentPadding,
+                    vertical = if (screenConfig.isCompactHeight) 6.dp else 10.dp
+                ),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Plugin Manager", style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    text = ".wav · .sf2 · .sfz · .dll · .vst3 · .so Scanner",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioTextSecondary
+                    text = "Plugin Manager",
+                    style = if (screenConfig.isCompactHeight) {
+                        MaterialTheme.typography.titleLarge
+                    } else {
+                        MaterialTheme.typography.headlineMedium
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+                if (!screenConfig.isCompactHeight) {
+                    Text(
+                        text = ".wav · .sf2 · .sfz · .dll · .vst3 · .so Scanner",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioTextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                IconButton(
+                    onClick = onOpenScreenMode,
+                    modifier = Modifier.testTag("plugins_screen_mode_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AspectRatio,
+                        contentDescription = "Screen Mode and UI Scaling",
+                        tint = ElectricBlueBright
+                    )
+                }
                 OutlinedButton(
                     onClick = onInspectBundleClick,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
@@ -151,7 +181,7 @@ fun PluginsScreen(
                 ) {
                     Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Import")
+                    Text("Import", maxLines = 1)
                 }
             }
         }
@@ -160,181 +190,206 @@ fun PluginsScreen(
             LinearProgressIndicator(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = screenConfig.contentPadding),
                 color = ElectricBlueBright,
                 trackColor = StudioBorderSubtle
             )
             Spacer(Modifier.height(6.dp))
         }
 
-        // Security & honesty notice banner
-        Row(
+        // Scrollable controls + catalog list so landscape phones NEVER starve the plugin cards
+        LazyColumn(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(StudioNavyContainer)
-                .border(1.dp, StudioBorderSubtle, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(
+                start = screenConfig.contentPadding,
+                end = screenConfig.contentPadding,
+                bottom = 20.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
         ) {
-            Icon(
-                imageVector = Icons.Filled.Security,
-                contentDescription = null,
-                tint = ElectricBlueBright,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = "Read-only SAF scanner. Imported .dll, .vst3, and .so files are inspected statically and never loaded or executed automatically.",
-                style = MaterialTheme.typography.bodySmall,
-                color = StudioTextSecondary
-            )
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // Summary counters matching exact status labels
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            ScannerStatPill("SUPPORTED", supportedCount, StatusSupported, Modifier.weight(1f))
-            ScannerStatPill("RECOGNIZED", recognizedCount, StatusUnverified, Modifier.weight(1f))
-            ScannerStatPill("UNSUPPORTED", unsupportedCount, StatusUnsupported, Modifier.weight(1f))
-            ScannerStatPill("NOT TESTED", notTestedCount, VividVioletBright, Modifier.weight(1f))
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // Search input + Sort selector
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = onSearchChange,
-                placeholder = { Text("Search name, extension, status...") },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
-                singleLine = true,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("plugins_search_input"),
-                shape = RoundedCornerShape(12.dp)
-            )
-
-            Box {
-                OutlinedButton(
-                    onClick = { sortMenuExpanded = true },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, StudioBorderSubtle),
-                    modifier = Modifier.testTag("plugins_sort_button")
+            // Security & honesty notice banner
+            item(key = "security_banner") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(StudioNavyContainer)
+                        .border(1.dp, StudioBorderSubtle, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Sort,
-                        contentDescription = "Sort plugins",
+                        imageVector = Icons.Filled.Security,
+                        contentDescription = null,
                         tint = ElectricBlueBright,
                         modifier = Modifier.size(18.dp)
                     )
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = activeSort.label.substringBefore(" "),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = ElectricBlueBright
-                    )
-                }
-                DropdownMenu(
-                    expanded = sortMenuExpanded,
-                    onDismissRequest = { sortMenuExpanded = false },
-                    containerColor = StudioNavyContainer
-                ) {
-                    PluginSortOption.entries.forEach { option ->
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = option.label,
-                                    color = if (option == activeSort) ElectricBlueBright else MaterialTheme.colorScheme.onSurface
-                                )
-                            },
-                            onClick = {
-                                onSortChange(option)
-                                sortMenuExpanded = false
-                            },
-                            modifier = Modifier.testTag("plugin_sort_${option.name.lowercase()}")
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
-
-        // Filter chips
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(PluginFilter.entries) { filter ->
-                FilterChip(
-                    selected = activeFilter == filter,
-                    onClick = { onFilterChange(filter) },
-                    label = { Text(filter.label) },
-                    modifier = Modifier.testTag("plugin_filter_${filter.name.lowercase()}"),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = ElectricBlueContainer,
-                        selectedLabelColor = ElectricBlueBright
-                    )
-                )
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
-
-        // Plugin list
-        if (filteredPlugins.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                StudioPanel(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "No matching files in library",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Tap Import to scan .wav, .sf2, .sfz, .dll, .vst3, or .so files via Android Storage Access Framework, or tap the folder icon to inspect a .vst3 bundle.",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "Read-only SAF scanner. Imported .dll, .vst3, and .so files are inspected statically and never loaded or executed automatically.",
+                        style = MaterialTheme.typography.bodySmall,
                         color = StudioTextSecondary
                     )
                 }
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (wavPlaybackState.status != WavPlaybackStatus.IDLE && wavPlaybackState.trackName != null) {
-                    item(key = "wav_player_deck") {
-                        WavPlayerDeck(
-                            state = wavPlaybackState,
-                            onTogglePlayPause = onToggleWavPlayPause,
-                            onStop = onStopWavPlayback,
-                            onSeekTo = onSeekWavTo,
-                            onVolumeChange = onWavVolumeChange
+
+            // Summary counters matching exact status labels
+            item(key = "scanner_stats") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ScannerStatPill("SUPPORTED", supportedCount, StatusSupported, Modifier.weight(1f))
+                    ScannerStatPill("RECOGNIZED", recognizedCount, StatusUnverified, Modifier.weight(1f))
+                    ScannerStatPill("UNSUPPORTED", unsupportedCount, StatusUnsupported, Modifier.weight(1f))
+                    ScannerStatPill("NOT TESTED", notTestedCount, VividVioletBright, Modifier.weight(1f))
+                }
+            }
+
+            // Search input + Sort selector
+            item(key = "search_sort_row") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchChange,
+                        placeholder = { Text("Search name, extension, status...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("plugins_search_input"),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    Box {
+                        OutlinedButton(
+                            onClick = { sortMenuExpanded = true },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, StudioBorderSubtle),
+                            modifier = Modifier.testTag("plugins_sort_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Sort,
+                                contentDescription = "Sort plugins",
+                                tint = ElectricBlueBright,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = activeSort.label.substringBefore(" "),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ElectricBlueBright
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = sortMenuExpanded,
+                            onDismissRequest = { sortMenuExpanded = false },
+                            containerColor = StudioNavyContainer
+                        ) {
+                            PluginSortOption.entries.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = option.label,
+                                            color = if (option == activeSort) ElectricBlueBright else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    },
+                                    onClick = {
+                                        onSortChange(option)
+                                        sortMenuExpanded = false
+                                    },
+                                    modifier = Modifier.testTag("plugin_sort_${option.name.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Filter chips
+            item(key = "filter_chips_row") {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(PluginFilter.entries) { filter ->
+                        FilterChip(
+                            selected = activeFilter == filter,
+                            onClick = { onFilterChange(filter) },
+                            label = { Text(filter.label) },
+                            modifier = Modifier.testTag("plugin_filter_${filter.name.lowercase()}"),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ElectricBlueContainer,
+                                selectedLabelColor = ElectricBlueBright
+                            )
                         )
                     }
                 }
+            }
+
+            if (wavPlaybackState.status != WavPlaybackStatus.IDLE && wavPlaybackState.trackName != null) {
+                item(key = "wav_player_deck") {
+                    WavPlayerDeck(
+                        state = wavPlaybackState,
+                        onTogglePlayPause = onToggleWavPlayPause,
+                        onStop = onStopWavPlayback,
+                        onSeekTo = onSeekWavTo,
+                        onVolumeChange = onWavVolumeChange
+                    )
+                }
+            }
+
+            if (filteredPlugins.isEmpty()) {
+                item(key = "empty_plugins") {
+                    StudioPanel(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "No matching files in library",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Tap Import to scan .wav, .sf2, .sfz, .dll, .vst3, or .so files via Android Storage Access Framework, or tap the folder icon to inspect a .vst3 bundle.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = StudioTextSecondary
+                        )
+                    }
+                }
+            } else if (screenConfig.useTwoColumnCards) {
+                val rows = filteredPlugins.chunked(2)
+                items(rows, key = { row -> row.joinToString("_") { it.id.toString() } }) { rowPlugins ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
+                    ) {
+                        rowPlugins.forEach { plugin ->
+                            val isCurrent = wavPlaybackState.uriString == plugin.uriString
+                            val isPlayingThis = isCurrent && wavPlaybackState.status == WavPlaybackStatus.PLAYING
+                            val isPausedThis = isCurrent && wavPlaybackState.status == WavPlaybackStatus.PAUSED
+                            Box(modifier = Modifier.weight(1f)) {
+                                PluginCatalogCard(
+                                    plugin = plugin,
+                                    isPlayingThis = isPlayingThis,
+                                    isPausedThis = isPausedThis,
+                                    onToggleFavorite = { onToggleFavorite(plugin) },
+                                    onPreviewWav = { onPreviewWav(plugin) },
+                                    onLoadInSampler = { onLoadInSampler(plugin) },
+                                    onInspect = { inspectedPlugin = plugin },
+                                    onDelete = { onDeletePlugin(plugin) }
+                                )
+                            }
+                        }
+                        if (rowPlugins.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            } else {
                 items(filteredPlugins, key = { it.id }) { plugin ->
                     val isCurrent = wavPlaybackState.uriString == plugin.uriString
                     val isPlayingThis = isCurrent && wavPlaybackState.status == WavPlaybackStatus.PLAYING

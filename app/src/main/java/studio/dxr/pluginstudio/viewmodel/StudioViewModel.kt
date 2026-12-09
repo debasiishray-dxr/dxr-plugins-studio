@@ -74,6 +74,8 @@ import studio.dxr.pluginstudio.model.ArrangementViewport
 import studio.dxr.pluginstudio.model.ClipWaveformState
 import studio.dxr.pluginstudio.model.MidiQuantization
 import studio.dxr.pluginstudio.model.StudioSettings
+import studio.dxr.pluginstudio.ui.responsive.ScreenModePreset
+import studio.dxr.pluginstudio.ui.responsive.UiScaleOptions
 import studio.dxr.pluginstudio.model.VelocityMode
 
 enum class PluginFilter(val label: String) {
@@ -1681,6 +1683,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun updatePauseInBackground(pause: Boolean) {
         playbackHost.updateBackgroundPolicy(pause)
         viewModelScope.launch { preferences.updatePauseInBackground(pause) }
+    }
+
+    // ---- Screen Mode & Custom UI Scaling (DataStore-persisted, zero audio engine disruption) ----
+
+    fun updateScreenModePreset(preset: ScreenModePreset) {
+        viewModelScope.launch { preferences.updateScreenModePreset(preset) }
+    }
+
+    fun updateUiScalePercent(percent: Int) {
+        viewModelScope.launch { preferences.updateUiScalePercent(UiScaleOptions.snapToSupported(percent)) }
+    }
+
+    fun resetScreenModeToAuto() {
+        viewModelScope.launch { preferences.updateScreenModePreset(ScreenModePreset.AUTO) }
+    }
+
+    fun resetUiScaleToDefault() {
+        viewModelScope.launch { preferences.updateUiScalePercent(UiScaleOptions.DEFAULT_PERCENT) }
     }
 
     override fun onCleared() {

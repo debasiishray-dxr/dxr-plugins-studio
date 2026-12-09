@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
@@ -55,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import studio.dxr.pluginstudio.data.ProjectEntity
 import studio.dxr.pluginstudio.data.ProjectSummaryRow
 import studio.dxr.pluginstudio.playback.GlobalTransportMath
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -97,8 +99,10 @@ fun ProjectBrowserScreen(
     onRenameProject: (projectId: String, newName: String) -> Unit,
     onDuplicateProject: (projectId: String) -> Unit,
     onDeleteProject: (projectId: String) -> Unit,
+    onOpenScreenMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var projectToRename by remember { mutableStateOf<ProjectEntity?>(null) }
     var projectToDelete by remember { mutableStateOf<ProjectEntity?>(null) }
@@ -156,26 +160,41 @@ fun ProjectBrowserScreen(
                 }
             }
 
-            Button(
-                onClick = { showCreateDialog = true },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ElectricBlue,
-                    contentColor = StudioObsidian
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                modifier = Modifier.testTag("project_browser_new_button")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "New Project",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                IconButton(
+                    onClick = onOpenScreenMode,
+                    modifier = Modifier.testTag("projects_screen_mode_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AspectRatio,
+                        contentDescription = "Screen Mode and UI Scaling",
+                        tint = ElectricBlueBright
+                    )
+                }
+                Button(
+                    onClick = { showCreateDialog = true },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ElectricBlue,
+                        contentColor = StudioObsidian
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("project_browser_new_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "New Project",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
@@ -234,20 +253,48 @@ fun ProjectBrowserScreen(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                contentPadding = PaddingValues(screenConfig.contentPadding),
+                verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
             ) {
-                items(items = projects, key = { it.project.id }) { summary ->
-                    val project = summary.project
-                    val isActive = project.id == activeProjectId
-                    ProjectSummaryCard(
-                        summary = summary,
-                        isActive = isActive,
-                        onOpen = { onOpenProject(project.id) },
-                        onRename = { projectToRename = project },
-                        onDuplicate = { onDuplicateProject(project.id) },
-                        onDelete = { projectToDelete = project }
-                    )
+                if (screenConfig.useTwoColumnCards) {
+                    val rows = projects.chunked(2)
+                    items(items = rows, key = { row -> row.joinToString("_") { it.project.id } }) { rowProjects ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
+                        ) {
+                            rowProjects.forEach { summary ->
+                                val project = summary.project
+                                val isActive = project.id == activeProjectId
+                                Box(modifier = Modifier.weight(1f)) {
+                                    ProjectSummaryCard(
+                                        summary = summary,
+                                        isActive = isActive,
+                                        onOpen = { onOpenProject(project.id) },
+                                        onRename = { projectToRename = project },
+                                        onDuplicate = { onDuplicateProject(project.id) },
+                                        onDelete = { projectToDelete = project }
+                                    )
+                                }
+                            }
+                            if (rowProjects.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                } else {
+                    items(items = projects, key = { it.project.id }) { summary ->
+                        val project = summary.project
+                        val isActive = project.id == activeProjectId
+                        ProjectSummaryCard(
+                            summary = summary,
+                            isActive = isActive,
+                            onOpen = { onOpenProject(project.id) },
+                            onRename = { projectToRename = project },
+                            onDuplicate = { onDuplicateProject(project.id) },
+                            onDelete = { projectToDelete = project }
+                        )
+                    }
                 }
             }
         }

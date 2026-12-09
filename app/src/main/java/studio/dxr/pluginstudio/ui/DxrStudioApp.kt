@@ -22,7 +22,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Piano
@@ -34,6 +37,7 @@ import androidx.compose.material.icons.outlined.Piano
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -46,12 +50,14 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +68,9 @@ import studio.dxr.pluginstudio.data.PluginEntity
 import studio.dxr.pluginstudio.model.AppDestination
 import studio.dxr.pluginstudio.playback.PlaybackSource
 import studio.dxr.pluginstudio.ui.components.GlobalTransportBar
+import studio.dxr.pluginstudio.ui.components.ScreenModeQuickDialog
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
+import studio.dxr.pluginstudio.ui.responsive.ScreenModeResolver
 import studio.dxr.pluginstudio.ui.screens.ArrangementScreen
 import studio.dxr.pluginstudio.ui.screens.HomeScreen
 import studio.dxr.pluginstudio.ui.screens.InstrumentsScreen
@@ -70,6 +79,7 @@ import studio.dxr.pluginstudio.ui.screens.MixerScreen
 import studio.dxr.pluginstudio.ui.screens.PluginsScreen
 import studio.dxr.pluginstudio.ui.screens.ProjectBrowserScreen
 import studio.dxr.pluginstudio.ui.screens.SettingsScreen
+import studio.dxr.pluginstudio.ui.theme.DxrStudioTheme
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
 import studio.dxr.pluginstudio.ui.theme.StudioBorderSubtle
@@ -99,6 +109,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     var previousNonMixerDestination by rememberSaveable { mutableStateOf(AppDestination.HOME) }
     var pendingExportSourceWav by remember { mutableStateOf<PluginEntity?>(null) }
     var pendingRelinkClipId by remember { mutableStateOf<String?>(null) }
+    var showScreenModeDialog by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val engineState by viewModel.engineState.collectAsStateWithLifecycle()
@@ -302,7 +313,20 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
             .fillMaxSize()
             .background(StudioObsidian)
     ) {
-        val useNavigationRail = maxWidth >= 720.dp
+        val screenConfig = remember(
+            maxWidth,
+            maxHeight,
+            settings.screenModePreset,
+            settings.uiScalePercent
+        ) {
+            ScreenModeResolver.resolve(
+                availableWidthDp = maxWidth.value,
+                availableHeightDp = maxHeight.value,
+                selectedPreset = settings.screenModePreset,
+                uiScalePercent = settings.uiScalePercent
+            )
+        }
+        val useNavigationRail = screenConfig.useNavigationRail
         val showGlobalTransportBar = currentDestination != AppDestination.ARRANGEMENT && (
             globalTransportState.hasArrangementClips ||
                 globalTransportState.isPlaying ||
@@ -312,12 +336,14 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                 currentDestination == AppDestination.MIXER
             )
 
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            containerColor = StudioObsidian,
-            contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            bottomBar = {
+        CompositionLocalProvider(LocalStudioScreenConfig provides screenConfig) {
+            DxrStudioTheme(fontScale = screenConfig.fontScaleFactor) {
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = StudioObsidian,
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                    bottomBar = {
                 if (!useNavigationRail) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         if (showGlobalTransportBar) {
@@ -375,31 +401,55 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                 if (useNavigationRail) {
                     NavigationRail(
                         containerColor = StudioNavyDeep,
+                        header = {
+                            IconButton(
+                                onClick = { showScreenModeDialog = true },
+                                modifier = Modifier.testTag("workspace_screen_mode_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AspectRatio,
+                                    contentDescription = "Screen Mode and UI Scaling",
+                                    tint = ElectricBlueBright
+                                )
+                            }
+                        },
                         modifier = Modifier
                             .fillMaxHeight()
                             .windowInsetsPadding(WindowInsets(0))
                     ) {
-                        StudioNavTabs.forEach { tab ->
-                            val selected = currentDestination == tab.destination
-                            NavigationRailItem(
-                                selected = selected,
-                                onClick = { navigateToTab(tab.destination) },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label
+                        Column(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            StudioNavTabs.forEach { tab ->
+                                val selected = currentDestination == tab.destination
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { navigateToTab(tab.destination) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = if (!screenConfig.isCompactHeight) {
+                                        { Text(tab.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                                    } else {
+                                        null
+                                    },
+                                    alwaysShowLabel = !screenConfig.isCompactHeight,
+                                    modifier = Modifier.testTag("nav_rail_${tab.destination.route}"),
+                                    colors = NavigationRailItemDefaults.colors(
+                                        selectedIconColor = ElectricBlueBright,
+                                        selectedTextColor = ElectricBlueBright,
+                                        indicatorColor = ElectricBlueContainer,
+                                        unselectedIconColor = StudioTextSecondary,
+                                        unselectedTextColor = StudioTextSecondary
                                     )
-                                },
-                                label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
-                                modifier = Modifier.testTag("nav_rail_${tab.destination.route}"),
-                                colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = ElectricBlueBright,
-                                    selectedTextColor = ElectricBlueBright,
-                                    indicatorColor = ElectricBlueContainer,
-                                    unselectedIconColor = StudioTextSecondary,
-                                    unselectedTextColor = StudioTextSecondary
                                 )
-                            )
+                            }
                         }
                     }
                     Box(
@@ -452,7 +502,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onSeekWavTo = { viewModel.seekWavTo(it) },
                             onWavVolumeChange = { viewModel.setWavPlayerVolume(it) },
                             arrangementProjectCount = arrangementProjects.size,
-                            onOpenProjects = { openProjects() }
+                            onOpenProjects = { openProjects() },
+                            onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
                         AppDestination.PLUGINS -> PluginsScreen(
@@ -478,7 +529,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                                 viewModel.loadWavIntoSampler(plugin, switchToSampler = true)
                                 currentDestination = AppDestination.INSTRUMENTS
                             },
-                            onDeletePlugin = { viewModel.deletePlugin(it) }
+                            onDeletePlugin = { viewModel.deletePlugin(it) },
+                            onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
                         AppDestination.INSTRUMENTS -> InstrumentsScreen(
@@ -517,7 +569,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onSelectOctave = { viewModel.selectKeyboardOctave(it) },
                             onOctaveCountChange = { viewModel.updateInstrumentKeyboardOctaveCount(it) },
                             onVelocityModeChange = { viewModel.updateInstrumentVelocityMode(it) },
-                            onFixedVelocityChange = { viewModel.updateInstrumentFixedVelocity(it) }
+                            onFixedVelocityChange = { viewModel.updateInstrumentFixedVelocity(it) },
+                            onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
                         AppDestination.MIDI_STUDIO -> MidiStudioScreen(
@@ -564,7 +617,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onKeyboardNoteOn = { note, vel -> viewModel.triggerNoteOn(note, vel, allowMidiRecord = true) },
                             onKeyboardNoteOff = { note -> viewModel.triggerNoteOff(note) },
                             onAuditionPitch = { pitch -> viewModel.auditionMidiPitch(pitch) },
-                            onOpenArrangement = { openArrangement() }
+                            onOpenArrangement = { openArrangement() },
+                            onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
                         AppDestination.ARRANGEMENT -> ArrangementScreen(
@@ -616,7 +670,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                                 relinkWavLauncher.launch(
                                     arrayOf("audio/wav", "audio/x-wav", "audio/*", "*/*")
                                 )
-                            }
+                            },
+                            onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
                         AppDestination.PROJECTS -> ProjectBrowserScreen(
@@ -639,7 +694,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             },
                             onDeleteProject = { projectId ->
                                 viewModel.deleteArrangementProject(projectId)
-                            }
+                            },
+                            onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
                         AppDestination.MIXER -> MixerScreen(
@@ -668,7 +724,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                                 pendingExportSourceWav = wav
                                 val base = wav.name.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9_-]"), "_")
                                 wavProcessedExportLauncher.launch("${base}_mixed.wav")
-                            }
+                            },
+                            onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
                         AppDestination.SETTINGS -> SettingsScreen(
@@ -684,7 +741,11 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onShowKeyLabelsChange = { viewModel.updateShowKeyLabels(it) },
                             onPauseInBackgroundChange = { viewModel.updatePauseInBackground(it) },
                             onRestartEngine = { viewModel.restartAudioEngine() },
-                            onRefreshMidi = { viewModel.refreshMidiDevices() }
+                            onRefreshMidi = { viewModel.refreshMidiDevices() },
+                            onSelectScreenModePreset = { viewModel.updateScreenModePreset(it) },
+                            onSelectUiScalePercent = { viewModel.updateUiScalePercent(it) },
+                            onResetScreenModeToAuto = { viewModel.resetScreenModeToAuto() },
+                            onResetUiScaleToDefault = { viewModel.resetUiScaleToDefault() }
                         )
                     }
                     }
@@ -698,6 +759,21 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onOpenArrangement = { openArrangement() }
                         )
                     }
+                }
+            }
+                }
+
+                if (showScreenModeDialog) {
+                    ScreenModeQuickDialog(
+                        selectedPreset = settings.screenModePreset,
+                        uiScalePercent = settings.uiScalePercent,
+                        screenConfig = screenConfig,
+                        onSelectPreset = { viewModel.updateScreenModePreset(it) },
+                        onSelectScalePercent = { viewModel.updateUiScalePercent(it) },
+                        onResetToAuto = { viewModel.resetScreenModeToAuto() },
+                        onResetScaleToDefault = { viewModel.resetUiScaleToDefault() },
+                        onDismiss = { showScreenModeDialog = false }
+                    )
                 }
             }
         }

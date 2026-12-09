@@ -12,6 +12,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import studio.dxr.pluginstudio.model.StudioSettings
+import studio.dxr.pluginstudio.ui.responsive.ScreenModePreset
+import studio.dxr.pluginstudio.ui.responsive.UiScaleOptions
 
 private val Context.studioDataStore: DataStore<Preferences> by preferencesDataStore(name = "dxr_studio_prefs")
 
@@ -28,6 +30,8 @@ class StudioPreferences(private val context: Context) {
         val PAUSE_IN_BACKGROUND = booleanPreferencesKey("pause_in_background")
         val RECENT_INSTRUMENTS = stringPreferencesKey("recent_instruments")
         val LAST_OPENED_PROJECT_ID = stringPreferencesKey("last_opened_project_id")
+        val SCREEN_MODE_PRESET = stringPreferencesKey("screen_mode_preset")
+        val UI_SCALE_PERCENT = intPreferencesKey("ui_scale_percent")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
@@ -39,7 +43,11 @@ class StudioPreferences(private val context: Context) {
             metronomeVolume = prefs[Keys.METRONOME_VOLUME] ?: 0.65f,
             defaultOctave = prefs[Keys.DEFAULT_OCTAVE] ?: 4,
             showKeyLabels = prefs[Keys.SHOW_KEY_LABELS] ?: true,
-            pauseAudioInBackground = prefs[Keys.PAUSE_IN_BACKGROUND] ?: false
+            pauseAudioInBackground = prefs[Keys.PAUSE_IN_BACKGROUND] ?: false,
+            screenModePreset = ScreenModePreset.fromStorageKey(prefs[Keys.SCREEN_MODE_PRESET]),
+            uiScalePercent = UiScaleOptions.snapToSupported(
+                prefs[Keys.UI_SCALE_PERCENT] ?: UiScaleOptions.DEFAULT_PERCENT
+            )
         )
     }
 
@@ -104,6 +112,19 @@ class StudioPreferences(private val context: Context) {
             } else {
                 prefs[Keys.LAST_OPENED_PROJECT_ID] = projectId
             }
+        }
+    }
+
+    suspend fun updateScreenModePreset(preset: ScreenModePreset) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SCREEN_MODE_PRESET] = preset.storageKey
+        }
+    }
+
+    suspend fun updateUiScalePercent(percent: Int) {
+        val snapped = UiScaleOptions.snapToSupported(percent)
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.UI_SCALE_PERCENT] = snapped
         }
     }
 }

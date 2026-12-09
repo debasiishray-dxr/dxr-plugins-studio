@@ -35,6 +35,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -64,6 +65,8 @@ fun PianoRollZoomBar(
     modifier: Modifier = Modifier
 ) {
     val barsCount = (stepCount / 16).coerceAtLeast(1)
+    val screenConfig = LocalStudioScreenConfig.current
+    val vPad = if (screenConfig.isCompactHeight) 2.dp else 4.dp
 
     Row(
         modifier = modifier
@@ -71,10 +74,10 @@ fun PianoRollZoomBar(
             .background(StudioNavyDeep)
             .border(0.5.dp, StudioBorderSubtle)
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .padding(horizontal = screenConfig.scaledDp(8f, minDp = 6f, maxDp = 14f), vertical = vPad)
             .testTag("piano_roll_zoom_bar"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(screenConfig.scaledDp(6f, minDp = 4f, maxDp = 10f))
     ) {
         // Horizontal Zoom Group (Time / Bars)
         ZoomAxisStepper(

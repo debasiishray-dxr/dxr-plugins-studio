@@ -102,3 +102,31 @@ val StudioTypography = Typography(
         letterSpacing = 0.4.sp
     )
 )
+
+/**
+ * Produces a semantically scaled [Typography] for the active Screen Mode & UI scaling percentage.
+ * Scales font sizes and line heights proportionally while clamping legibility minimums.
+ */
+fun scaledStudioTypography(fontScale: Float): Typography {
+    val clamped = fontScale.coerceIn(0.68f, 1.42f)
+    if (clamped in 0.99f..1.01f) return StudioTypography
+    fun TextStyle.scaled(minSp: Float = 8.5f): TextStyle {
+        val nextFontSize = (fontSize.value * clamped).coerceAtLeast(minSp).sp
+        val nextLineHeight = (lineHeight.value * clamped).coerceAtLeast(minSp + 3f).sp
+        return copy(fontSize = nextFontSize, lineHeight = nextLineHeight)
+    }
+    return StudioTypography.copy(
+        displaySmall = StudioTypography.displaySmall.scaled(18f),
+        headlineMedium = StudioTypography.headlineMedium.scaled(16f),
+        headlineSmall = StudioTypography.headlineSmall.scaled(14f),
+        titleMedium = StudioTypography.titleMedium.scaled(12f),
+        titleSmall = StudioTypography.titleSmall.scaled(11f),
+        bodyLarge = StudioTypography.bodyLarge.scaled(11.5f),
+        bodyMedium = StudioTypography.bodyMedium.scaled(10.5f),
+        bodySmall = StudioTypography.bodySmall.scaled(9.5f),
+        labelLarge = StudioTypography.labelLarge.scaled(10.5f),
+        labelMedium = StudioTypography.labelMedium.scaled(9.5f),
+        labelSmall = StudioTypography.labelSmall.scaled(8.5f)
+    )
+}
+

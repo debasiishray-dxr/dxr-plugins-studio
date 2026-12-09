@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Piano
@@ -47,7 +48,10 @@ import studio.dxr.pluginstudio.model.MidiDeviceUiInfo
 import studio.dxr.pluginstudio.model.StudioSettings
 import studio.dxr.pluginstudio.ui.components.CompatibilityBadge
 import studio.dxr.pluginstudio.ui.components.EngineStatusPill
+import studio.dxr.pluginstudio.ui.components.ScreenModeControlPanel
 import studio.dxr.pluginstudio.ui.components.StudioPanel
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
+import studio.dxr.pluginstudio.ui.responsive.ScreenModePreset
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -74,20 +78,63 @@ fun SettingsScreen(
     onPauseInBackgroundChange: (Boolean) -> Unit,
     onRestartEngine: () -> Unit,
     onRefreshMidi: () -> Unit,
+    onSelectScreenModePreset: (ScreenModePreset) -> Unit = {},
+    onSelectUiScalePercent: (Int) -> Unit = {},
+    onResetScreenModeToAuto: () -> Unit = {},
+    onResetUiScaleToDefault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
+
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        contentPadding = PaddingValues(screenConfig.contentPadding),
+        verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
     ) {
         item {
             Text("Settings", style = MaterialTheme.typography.headlineMedium)
             Text(
-                text = "Audio Engine, MIDI Hardware & Compatibility Policy",
+                text = "Screen Mode, Audio Engine, MIDI Hardware & Compatibility Policy",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioTextSecondary
             )
+        }
+
+        // Dedicated Screen Mode & Custom UI Scaling Section
+        item(key = "settings_screen_mode_panel") {
+            StudioPanel(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.AspectRatio,
+                            contentDescription = null,
+                            tint = ElectricBlueBright,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Screen Mode", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Text(
+                        text = screenConfig.compactBadgeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricBlueBright
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                ScreenModeControlPanel(
+                    selectedPreset = settings.screenModePreset,
+                    uiScalePercent = settings.uiScalePercent,
+                    screenConfig = screenConfig,
+                    onSelectPreset = onSelectScreenModePreset,
+                    onSelectScalePercent = onSelectUiScalePercent,
+                    onResetToAuto = onResetScreenModeToAuto,
+                    onResetScaleToDefault = onResetUiScaleToDefault
+                )
+            }
         }
 
         // Audio Engine Configuration

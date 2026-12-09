@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import studio.dxr.pluginstudio.model.MidiNoteEvent
 import studio.dxr.pluginstudio.model.MidiNoteUtils
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -104,12 +105,13 @@ fun PianoRollView(
     onAuditionPitch: ((Int) -> Unit)? = null
 ) {
     val density = LocalDensity.current
+    val screenConfig = LocalStudioScreenConfig.current
     val baseStepWidthPx = with(density) { PianoRollViewportMath.BASE_STEP_WIDTH_DP.dp.toPx() }
     val baseRowHeightPx = with(density) { PianoRollViewportMath.BASE_ROW_HEIGHT_DP.dp.toPx() }
     val resizeHandleMinPx = with(density) { 14.dp.toPx() }
     val minAxisSpanPx = with(density) { 26.dp.toPx() }
-    val pianoKeyColumnWidth = 52.dp
-    val timelineHeight = 24.dp
+    val pianoKeyColumnWidth = screenConfig.pianoRollKeyColumnWidth
+    val timelineHeight = screenConfig.pianoRollRulerHeight
 
     val viewportSaver = remember {
         listSaver<PianoRollViewport, Float>(
@@ -199,14 +201,15 @@ fun PianoRollView(
     val currentOnAuditionPitch by rememberUpdatedState(onAuditionPitch)
 
     val textMeasurer = rememberTextMeasurer()
-    val rulerLabelStyle = remember {
-        TextStyle(fontSize = 10.sp, fontWeight = FontWeight.Medium)
+    val scaledLabelSp = (10f * screenConfig.fontScaleFactor).coerceIn(8.5f, 13.5f).sp
+    val rulerLabelStyle = remember(scaledLabelSp) {
+        TextStyle(fontSize = scaledLabelSp, fontWeight = FontWeight.Medium)
     }
-    val keyLabelStyle = remember {
-        TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+    val keyLabelStyle = remember(scaledLabelSp) {
+        TextStyle(fontSize = scaledLabelSp, fontWeight = FontWeight.SemiBold)
     }
-    val noteLabelStyle = remember {
-        TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+    val noteLabelStyle = remember(scaledLabelSp) {
+        TextStyle(fontSize = scaledLabelSp, fontWeight = FontWeight.SemiBold, color = Color.White)
     }
 
     fun applyCenteredZoom(scaleX: Float, scaleY: Float) {

@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -96,6 +97,7 @@ import studio.dxr.pluginstudio.ui.components.ArrangementTimelineRuler
 import studio.dxr.pluginstudio.ui.components.ArrangementToolbar
 import studio.dxr.pluginstudio.ui.components.ArrangementTrackHeader
 import studio.dxr.pluginstudio.ui.components.toAccentColor
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -171,9 +173,12 @@ fun ArrangementScreen(
     onOpenProjectsBrowser: () -> Unit = {},
     onSetTimeSignature: (Int, Int) -> Unit = { _, _ -> },
     onRelinkClip: (String) -> Unit = {},
+    onOpenScreenMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
+    val screenConfig = LocalStudioScreenConfig.current
+    val trackHeaderWidthDp = screenConfig.arrangementTrackHeaderWidth
     val baseBeatWidthPx = remember(density) {
         with(density) { ArrangementTimelineMath.BASE_BEAT_WIDTH_DP.dp.toPx() }
     }
@@ -318,6 +323,26 @@ fun ArrangementScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                // Quick Screen Mode & UI Scaling Trigger
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenScreenMode)
+                        .testTag("arrangement_screen_mode_button"),
+                    color = StudioNavyContainer,
+                    border = BorderStroke(1.dp, StudioBorderStrong),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                        Icon(
+                            imageVector = Icons.Filled.AspectRatio,
+                            contentDescription = "Screen Mode & UI Scaling",
+                            tint = VividVioletBright,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+
                 // Projects Browser Trigger
                 Surface(
                     modifier = Modifier
@@ -418,10 +443,11 @@ fun ArrangementScreen(
             }
         }
 
-        // Phase 3.4 & 3.5 Shared Multi-Clip Global Transport Strip (Play/Pause, Stop, Restart, Live Scrub & Time)
+        // Phase 3.4 & 3.5 Shared Multi-Clip Global Transport Strip (compact single row in short landscape)
         ArrangementTransportBar(
             playbackState = playbackState,
             playheadBeat = state.playheadBeat,
+            compactSingleRow = screenConfig.isCompactHeight,
             onTogglePlayPause = onTogglePlayPause,
             onStopPlayback = onStopPlayback,
             onRestartPlayback = {
@@ -595,7 +621,7 @@ fun ArrangementScreen(
         ) {
             Box(
                 modifier = Modifier
-                    .width(ArrangementTimelineMath.TRACK_HEADER_WIDTH_DP.dp)
+                    .width(trackHeaderWidthDp)
                     .fillMaxHeight()
                     .background(StudioNavyDeep)
                     .border(0.5.dp, StudioBorderSubtle)
@@ -661,7 +687,7 @@ fun ArrangementScreen(
                 // Left Track Header Column
                 Column(
                     modifier = Modifier
-                        .width(ArrangementTimelineMath.TRACK_HEADER_WIDTH_DP.dp)
+                        .width(trackHeaderWidthDp)
                         .padding(horizontal = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(ArrangementTimelineMath.TRACK_SPACING_DP.dp)
                 ) {
@@ -1124,7 +1150,7 @@ fun ArrangementScreen(
                     onPickLibraryClick = { showLibraryPickerDialog = true },
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .padding(start = ArrangementTimelineMath.TRACK_HEADER_WIDTH_DP.dp + 12.dp, end = 16.dp)
+                        .padding(start = trackHeaderWidthDp + 12.dp, end = 16.dp)
                 )
             }
         }
@@ -1174,6 +1200,7 @@ fun ArrangementScreen(
 private fun ArrangementTransportBar(
     playbackState: ArrangementPlaybackState,
     playheadBeat: Double,
+    compactSingleRow: Boolean = false,
     onTogglePlayPause: () -> Unit,
     onStopPlayback: () -> Unit,
     onRestartPlayback: () -> Unit,
@@ -1194,6 +1221,105 @@ private fun ArrangementTransportBar(
         (scrubFraction * durationMs).roundToLong().coerceIn(0L, durationMs)
     } else {
         playbackState.positionMs
+    }
+
+    if (compactSingleRow) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(StudioNavyDeep)
+                .border(0.5.dp, StudioBorderSubtle)
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onTogglePlayPause)
+                    .testTag("arrangement_play_pause_button"),
+                color = if (isPlaying) StatusSupported else ElectricBlue,
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause arrangement playback" else "Play arrangement",
+                        tint = StudioObsidian,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (isPlaying) "Pause" else "Play",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioObsidian,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onStopPlayback)
+                    .testTag("arrangement_stop_button"),
+                color = StudioNavyContainer,
+                border = BorderStroke(1.dp, StudioBorderStrong),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+                    Icon(Icons.Filled.Stop, contentDescription = "Stop arrangement playback", tint = StudioTextPrimary, modifier = Modifier.size(16.dp))
+                }
+            }
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onRestartPlayback)
+                    .testTag("arrangement_restart_button"),
+                color = StudioNavyContainer,
+                border = BorderStroke(1.dp, StudioBorderStrong),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+                    Icon(Icons.Filled.Replay, contentDescription = "Restart arrangement from beginning", tint = ElectricBlueBright, modifier = Modifier.size(16.dp))
+                }
+            }
+            if (durationMs > 0L) {
+                Slider(
+                    value = displayFraction.coerceIn(0f, 1f),
+                    onValueChange = { frac ->
+                        isScrubbing = true
+                        scrubFraction = frac.coerceIn(0f, 1f)
+                    },
+                    onValueChangeFinished = {
+                        val targetMs = (scrubFraction * durationMs).roundToLong().coerceIn(0L, durationMs)
+                        isScrubbing = false
+                        onSeekToMs(targetMs)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(22.dp)
+                        .testTag("arrangement_seek_slider"),
+                    colors = SliderDefaults.colors(
+                        thumbColor = if (isPlaying) StatusSupported else ElectricBlueBright,
+                        activeTrackColor = if (isPlaying) StatusSupported else ElectricBlue,
+                        inactiveTrackColor = StudioBorderStrong
+                    )
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            Text(
+                text = "${formatArrangementTime(displayPosMs)} / ${formatArrangementTime(durationMs)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isPlaying) StatusSupported else StudioTextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+        return
     }
 
     Column(

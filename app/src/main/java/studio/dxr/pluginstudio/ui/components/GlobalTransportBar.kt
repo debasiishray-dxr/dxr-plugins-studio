@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import studio.dxr.pluginstudio.playback.GlobalTransportMath
 import studio.dxr.pluginstudio.playback.GlobalTransportState
 import studio.dxr.pluginstudio.playback.PlaybackSource
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -76,6 +77,7 @@ fun GlobalTransportBar(
     onOpenArrangement: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
@@ -110,11 +112,140 @@ fun GlobalTransportBar(
         color = StudioNavySurface,
         border = BorderStroke(1.dp, StudioBorderStrong)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-        ) {
+        if (screenConfig.isCompactHeight) {
+            // Compact single-row bar in short-height landscape (saves ~34dp vertical height)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onOpenArrangement)
+                        .testTag("global_transport_open_arrangement"),
+                    color = sourceBadgeBg,
+                    border = BorderStroke(1.dp, sourceBadgeTint.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "$sourceBadgeText · ${state.positionBarBeat}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = sourceBadgeTint,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+
+                if (state.isSeekable && state.durationMs > 0L) {
+                    Text(
+                        text = GlobalTransportMath.formatTimeShort(displayPosMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.isPlaying) StatusSupported else StudioTextSecondary
+                    )
+                    Slider(
+                        value = displayFraction.coerceIn(0f, 1f),
+                        onValueChange = { frac ->
+                            isScrubbing = true
+                            scrubFraction = frac.coerceIn(0f, 1f)
+                        },
+                        onValueChangeFinished = {
+                            val targetMs = (scrubFraction * state.durationMs).roundToLong()
+                                .coerceIn(0L, state.durationMs)
+                            isScrubbing = false
+                            onSeekToMs(targetMs)
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(22.dp)
+                            .testTag("global_transport_seek_slider"),
+                        colors = SliderDefaults.colors(
+                            thumbColor = if (state.isPlaying) StatusSupported else ElectricBlueBright,
+                            activeTrackColor = if (state.isPlaying) StatusSupported else ElectricBlue,
+                            inactiveTrackColor = StudioBorderStrong
+                        )
+                    )
+                    Text(
+                        text = state.durationTimeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextSecondary
+                    )
+                } else {
+                    Text(
+                        text = state.errorMessage ?: state.title,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.errorMessage != null) StatusUnsupported else StudioTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable(onClick = onTogglePlayPause)
+                        .testTag("global_transport_play_pause"),
+                    color = if (state.isPlaying) StatusSupported else ElectricBlue,
+                    shape = RoundedCornerShape(7.dp)
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)) {
+                        Icon(
+                            imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (state.isPlaying) "Pause playback" else "Play arrangement",
+                            tint = StudioObsidian,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable(onClick = onStop)
+                        .testTag("global_transport_stop"),
+                    color = StudioNavyContainer,
+                    border = BorderStroke(1.dp, StudioBorderSubtle),
+                    shape = RoundedCornerShape(7.dp)
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+                        Icon(Icons.Filled.Stop, contentDescription = "Stop playback", tint = StudioTextPrimary, modifier = Modifier.size(16.dp))
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable(onClick = onRestart)
+                        .testTag("global_transport_restart"),
+                    color = StudioNavyContainer,
+                    border = BorderStroke(1.dp, StudioBorderSubtle),
+                    shape = RoundedCornerShape(7.dp)
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+                        Icon(Icons.Filled.Replay, contentDescription = "Restart playback from beginning", tint = ElectricBlueBright, modifier = Modifier.size(16.dp))
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable(onClick = onOpenArrangement)
+                        .testTag("global_transport_timeline_button"),
+                    color = StudioNavyDeep,
+                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(7.dp)
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+                        Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -300,6 +431,7 @@ fun GlobalTransportBar(
                     )
                 }
             }
+        }
         }
     }
 }

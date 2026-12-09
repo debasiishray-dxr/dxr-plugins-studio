@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
@@ -67,6 +68,7 @@ import studio.dxr.pluginstudio.ui.components.EngineStatusPill
 import studio.dxr.pluginstudio.ui.components.StereoLevelMeter
 import studio.dxr.pluginstudio.ui.components.StudioPanel
 import studio.dxr.pluginstudio.ui.components.WavPlayerDeck
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -104,21 +106,23 @@ fun HomeScreen(
     onWavVolumeChange: (Float) -> Unit,
     arrangementProjectCount: Int = 0,
     onOpenProjects: () -> Unit = {},
+    onOpenScreenMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     val recentInstruments = recentInstrumentIds.map { BuiltInInstruments.byId(it) }.distinctBy { it.id }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        contentPadding = PaddingValues(screenConfig.contentPadding),
+        verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
     ) {
         // Brand Hero Banner
         item {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(176.dp)
+                    .height(if (screenConfig.isCompactHeight) 142.dp else 176.dp)
                     .clip(MaterialTheme.shapes.large)
                     .border(1.dp, StudioBorderStrong, MaterialTheme.shapes.large)
             ) {
@@ -148,29 +152,66 @@ fun HomeScreen(
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_dxr_launcher_artwork_1796708060108),
-                            contentDescription = "DXR Plugin Studio emblem",
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .border(1.dp, ElectricBlueBright.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
-                            contentScale = ContentScale.Crop
-                        )
-                        Column {
-                            Text(
-                                text = "DXR PLUGIN STUDIO",
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = Color.White
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_dxr_launcher_artwork_1796708060108),
+                                contentDescription = "DXR Plugin Studio emblem",
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .border(1.dp, ElectricBlueBright.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
+                                contentScale = ContentScale.Crop
                             )
-                            Text(
-                                text = "DXR Studios  ·  v0.1.0 Alpha",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = ElectricBlueBright
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "DXR PLUGIN STUDIO",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "DXR Studios  ·  v0.1.0 Alpha",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ElectricBlueBright,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = onOpenScreenMode,
+                            color = StudioObsidian.copy(alpha = 0.78f),
+                            border = BorderStroke(1.dp, ElectricBlueBright.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.testTag("home_screen_mode_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AspectRatio,
+                                    contentDescription = "Screen Mode and UI Scaling",
+                                    tint = ElectricBlueBright,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = screenConfig.compactBadgeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ElectricBlueBright,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
 
@@ -335,49 +376,100 @@ fun HomeScreen(
                 }
 
                 Spacer(Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = onOpenMixer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("home_open_mixer_button"),
-                    border = BorderStroke(1.dp, VividViolet.copy(alpha = 0.7f))
-                ) {
-                    Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp), tint = VividVioletBright)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Open Audio Mixer · EQ & WAV Export", color = VividVioletBright)
-                }
+                if (screenConfig.useMultiPanelLayout) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenMixer,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("home_open_mixer_button"),
+                            border = BorderStroke(1.dp, VividViolet.copy(alpha = 0.7f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp), tint = VividVioletBright)
+                            Spacer(Modifier.width(5.dp))
+                            Text("Mixer · EQ", color = VividVioletBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenArrangement,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("home_open_arrangement_button"),
+                            border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.7f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Filled.ViewTimeline, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
+                            Spacer(Modifier.width(5.dp))
+                            Text("Arrangement", color = ElectricBlueBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenProjects,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("home_open_projects_button"),
+                            border = BorderStroke(1.dp, StudioBorderStrong),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (arrangementProjectCount > 0) "Projects ($arrangementProjectCount)" else "Projects",
+                                color = ElectricBlueBright,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onOpenMixer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_open_mixer_button"),
+                        border = BorderStroke(1.dp, VividViolet.copy(alpha = 0.7f))
+                    ) {
+                        Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp), tint = VividVioletBright)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Open Audio Mixer · EQ & WAV Export", color = VividVioletBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
 
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onOpenArrangement,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("home_open_arrangement_button"),
-                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.7f))
-                ) {
-                    Icon(Icons.Filled.ViewTimeline, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Audio Arrangement · Playlist Timeline", color = ElectricBlueBright)
-                }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onOpenArrangement,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_open_arrangement_button"),
+                        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.7f))
+                    ) {
+                        Icon(Icons.Filled.ViewTimeline, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Audio Arrangement · Playlist Timeline", color = ElectricBlueBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
 
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onOpenProjects,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("home_open_projects_button"),
-                    border = BorderStroke(1.dp, StudioBorderStrong)
-                ) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (arrangementProjectCount > 0) {
-                            "Arrangement Projects ($arrangementProjectCount) · Save & Browse"
-                        } else {
-                            "Arrangement Projects · Create & Manage"
-                        },
-                        color = ElectricBlueBright
-                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onOpenProjects,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_open_projects_button"),
+                        border = BorderStroke(1.dp, StudioBorderStrong)
+                    ) {
+                        Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (arrangementProjectCount > 0) {
+                                "Arrangement Projects ($arrangementProjectCount) · Save & Browse"
+                            } else {
+                                "Arrangement Projects · Create & Manage"
+                            },
+                            color = ElectricBlueBright,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

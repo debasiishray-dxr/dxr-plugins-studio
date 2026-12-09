@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
@@ -89,7 +91,8 @@ fun VirtualPianoKeyboard(
     velocityMode: VelocityMode = VelocityMode.TOUCH_POSITION,
     fixedVelocity: Int = 104,
     onVelocityModeChange: ((VelocityMode) -> Unit)? = null,
-    onFixedVelocityChange: ((Int) -> Unit)? = null
+    onFixedVelocityChange: ((Int) -> Unit)? = null,
+    compactHeader: Boolean = false
 ) {
     val clampedOctaves = octaveCount.coerceIn(2, 5)
     val startMidi = ((baseOctave + 1) * 12).coerceIn(24, 96)
@@ -135,21 +138,25 @@ fun VirtualPianoKeyboard(
 
     val endOctave = baseOctave + clampedOctaves - 1
 
+    val outerPad = if (compactHeader) 4.dp else 8.dp
+    val cornerRadius = if (compactHeader) 10.dp else 14.dp
+
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(cornerRadius))
             .background(StudioNavyContainer)
-            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(14.dp))
-            .padding(8.dp)
+            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(cornerRadius))
+            .padding(outerPad)
     ) {
         // Keyboard Toolbar: Range, Octave Count (2-5), Velocity Mode, Octave Shift
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 4.dp),
+                .horizontalScroll(rememberScrollState())
+                .padding(bottom = if (compactHeader) 2.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

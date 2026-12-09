@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FiberManualRecord
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Loop
+import androidx.compose.material.icons.filled.Piano
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
@@ -60,6 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +82,7 @@ import studio.dxr.pluginstudio.model.MidiQuantization
 import studio.dxr.pluginstudio.model.VelocityMode
 import studio.dxr.pluginstudio.ui.components.PianoRollView
 import studio.dxr.pluginstudio.ui.components.VirtualPianoKeyboard
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -138,103 +143,144 @@ fun MidiStudioScreen(
     onKeyboardNoteOff: (Int) -> Unit,
     onAuditionPitch: (Int) -> Unit = {},
     onOpenArrangement: () -> Unit = {},
+    onOpenScreenMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     var showProjectDialog by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var showDevicesDialog by remember { mutableStateOf(false) }
     var showTempoDialog by remember { mutableStateOf(false) }
     var quantizeMenuExpanded by remember { mutableStateOf(false) }
     var stepCountMenuExpanded by remember { mutableStateOf(false) }
+    var showPerformanceKeyboard by rememberSaveable { mutableStateOf(true) }
 
     val selectedNote = midiState.notes.firstOrNull { it.id == midiState.selectedNoteId }
     val connectedDeviceCount = midiDevices.count { it.isConnected }
     val audioEngineActive = engineState.status == AudioEngineStatus.RUNNING
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Project + MIDI File (.mid) I/O Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(StudioNavySurface)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+        // In portrait / tall screens show full Project Header; in short-height landscape collapse
+        // project + transport + routing into ONE sleek horizontally scrollable strip so Piano Roll
+        // always receives abundant vertical space.
+        if (!screenConfig.isCompactHeight) {
+            // Project + MIDI File (.mid) I/O Header
             Row(
-                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { showProjectDialog = true }
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .fillMaxWidth()
+                    .background(StudioNavySurface)
+                    .padding(horizontal = screenConfig.scaledDp(10f, minDp = 6f, maxDp = 16f), vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(Icons.Filled.FolderOpen, contentDescription = "Switch project", tint = ElectricBlueBright, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Column {
-                    Text(
-                        text = midiState.projectName,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = midiState.lastEventSummary,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = StudioTextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = onOpenArrangement,
-                    modifier = Modifier.testTag("midi_open_arrangement_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { showProjectDialog = true }
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
                 ) {
-                    Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright)
+                    Icon(Icons.Filled.FolderOpen, contentDescription = "Switch project", tint = ElectricBlueBright, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Column {
+                        Text(
+                            text = midiState.projectName,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = midiState.lastEventSummary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
-                IconButton(
-                    onClick = onSaveProject,
-                    modifier = Modifier.testTag("midi_save_project_button")
-                ) {
-                    Icon(Icons.Filled.Save, contentDescription = "Save MIDI project", tint = ElectricBlueBright)
-                }
-                IconButton(
-                    onClick = onImportMidiClick,
-                    modifier = Modifier.testTag("midi_import_button")
-                ) {
-                    Icon(Icons.Filled.FileUpload, contentDescription = "Import .mid file", tint = VividVioletBright)
-                }
-                IconButton(
-                    onClick = onExportMidiClick,
-                    modifier = Modifier.testTag("midi_export_button")
-                ) {
-                    Icon(Icons.Filled.FileDownload, contentDescription = "Export .mid file", tint = StatusSupported)
-                }
-                IconButton(
-                    onClick = onClearAll,
-                    modifier = Modifier.testTag("midi_clear_button")
-                ) {
-                    Icon(Icons.Filled.ClearAll, contentDescription = "Clear all MIDI notes", tint = StudioTextSecondary)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onOpenScreenMode,
+                        modifier = Modifier.testTag("midi_screen_mode_button")
+                    ) {
+                        Icon(Icons.Filled.AspectRatio, contentDescription = "Screen Mode & UI Scaling", tint = VividVioletBright)
+                    }
+                    IconButton(
+                        onClick = onOpenArrangement,
+                        modifier = Modifier.testTag("midi_open_arrangement_button")
+                    ) {
+                        Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright)
+                    }
+                    IconButton(
+                        onClick = onSaveProject,
+                        modifier = Modifier.testTag("midi_save_project_button")
+                    ) {
+                        Icon(Icons.Filled.Save, contentDescription = "Save MIDI project", tint = ElectricBlueBright)
+                    }
+                    IconButton(
+                        onClick = onImportMidiClick,
+                        modifier = Modifier.testTag("midi_import_button")
+                    ) {
+                        Icon(Icons.Filled.FileUpload, contentDescription = "Import .mid file", tint = VividVioletBright)
+                    }
+                    IconButton(
+                        onClick = onExportMidiClick,
+                        modifier = Modifier.testTag("midi_export_button")
+                    ) {
+                        Icon(Icons.Filled.FileDownload, contentDescription = "Export .mid file", tint = StatusSupported)
+                    }
+                    IconButton(
+                        onClick = onClearAll,
+                        modifier = Modifier.testTag("midi_clear_button")
+                    ) {
+                        Icon(Icons.Filled.ClearAll, contentDescription = "Clear all MIDI notes", tint = StudioTextSecondary)
+                    }
                 }
             }
         }
 
-        // Transport, Tempo, Quantization & Step Controls
+        // Transport, Tempo, Quantization & Step Controls (unified single bar in compact landscape)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(StudioNavyDeep)
                 .border(1.dp, StudioBorderSubtle)
-                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .padding(horizontal = 8.dp, vertical = if (screenConfig.isCompactHeight) 3.dp else 6.dp)
                 .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            if (screenConfig.isCompactHeight) {
+                // Compact Project Switcher Pill inline in landscape
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { showProjectDialog = true }
+                        .testTag("midi_compact_project_button"),
+                    color = StudioNavyContainer,
+                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.FolderOpen, contentDescription = "Switch project", tint = ElectricBlueBright, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = midiState.projectName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
             Button(
                 onClick = onTogglePlay,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = if (screenConfig.isCompactHeight) 4.dp else 6.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (midiState.isPlaying) StatusUnsupported else ElectricBlue
                 ),
@@ -404,82 +450,176 @@ fun MidiStudioScreen(
                     }
                 }
             }
-        }
 
-        // Honest Audio Routing + Real External USB/BT MIDI Device Status Strip
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(StudioObsidian)
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Real External MIDI Hardware Status Chip
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { showDevicesDialog = true }
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                    .testTag("midi_devices_status_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Usb,
-                    contentDescription = "MIDI input devices",
-                    tint = if (connectedDeviceCount > 0) StatusSupported else StudioTextSecondary,
-                    modifier = Modifier.size(14.dp)
-                )
-                Spacer(Modifier.width(5.dp))
-                val deviceText = when {
-                    !midiSupported -> "Android MIDI API unavailable"
-                    connectedDeviceCount > 0 -> "MIDI In: ${midiDevices.first { it.isConnected }.name} ($connectedDeviceCount)"
-                    midiDevices.isNotEmpty() -> "${midiDevices.size} MIDI device(s) detected"
-                    else -> "External USB/BT MIDI: None connected"
-                }
-                Text(
-                    text = deviceText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (connectedDeviceCount > 0) StatusSupported else StudioTextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            // Toggle Playable Bottom Keyboard Dock (always accessible, defaults visible)
+            TransportToggleChip(
+                active = showPerformanceKeyboard,
+                activeColor = ElectricBlueBright,
+                icon = Icons.Filled.Piano,
+                label = if (showPerformanceKeyboard) "KEYS" else "KEYS OFF",
+                onClick = { showPerformanceKeyboard = !showPerformanceKeyboard },
+                testTag = "midi_toggle_keyboard_button"
+            )
 
-            // Honest Sound Engine Routing Indicator (never claims sound when engine is off)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(onClick = onToggleAudioEngine)
-                    .background(if (audioEngineActive) StudioNavyContainer else StatusUnsupported.copy(alpha = 0.16f))
-                    .border(
+            if (screenConfig.isCompactHeight) {
+                // Inline Audio Routing, MIDI Devices, File I/O & Screen Mode in landscape
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onToggleAudioEngine)
+                        .testTag("midi_audio_routing_pill"),
+                    color = if (audioEngineActive) StudioNavyContainer else StatusUnsupported.copy(alpha = 0.16f),
+                    border = BorderStroke(
                         1.dp,
-                        if (audioEngineActive) StatusSupported.copy(alpha = 0.45f) else StatusUnsupported.copy(alpha = 0.5f),
-                        RoundedCornerShape(6.dp)
+                        if (audioEngineActive) StatusSupported.copy(alpha = 0.45f) else StatusUnsupported.copy(alpha = 0.5f)
+                    ),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.GraphicEq,
+                            contentDescription = "Audio instrument output status",
+                            tint = if (audioEngineActive) StatusSupported else StatusUnsupported,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (audioEngineActive) activeInstrumentName else "No Audio",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (audioEngineActive) StatusSupported else StatusUnsupported,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = { showDevicesDialog = true },
+                    modifier = Modifier.testTag("midi_devices_status_button")
+                ) {
+                    Icon(
+                        Icons.Filled.Usb,
+                        contentDescription = "MIDI input devices",
+                        tint = if (connectedDeviceCount > 0) StatusSupported else StudioTextSecondary
                     )
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
-                    .testTag("midi_audio_routing_pill")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.GraphicEq,
-                    contentDescription = "Audio instrument output status",
-                    tint = if (audioEngineActive) StatusSupported else StatusUnsupported,
-                    modifier = Modifier.size(13.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = if (audioEngineActive) activeInstrumentName else "No Audio (${engineState.status.displayName})",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (audioEngineActive) StatusSupported else StatusUnsupported,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                }
+                IconButton(
+                    onClick = onOpenArrangement,
+                    modifier = Modifier.testTag("midi_open_arrangement_button")
+                ) {
+                    Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright)
+                }
+                IconButton(
+                    onClick = onSaveProject,
+                    modifier = Modifier.testTag("midi_save_project_button")
+                ) {
+                    Icon(Icons.Filled.Save, contentDescription = "Save MIDI project", tint = ElectricBlueBright)
+                }
+                IconButton(
+                    onClick = onImportMidiClick,
+                    modifier = Modifier.testTag("midi_import_button")
+                ) {
+                    Icon(Icons.Filled.FileUpload, contentDescription = "Import .mid file", tint = VividVioletBright)
+                }
+                IconButton(
+                    onClick = onExportMidiClick,
+                    modifier = Modifier.testTag("midi_export_button")
+                ) {
+                    Icon(Icons.Filled.FileDownload, contentDescription = "Export .mid file", tint = StatusSupported)
+                }
+                IconButton(
+                    onClick = onClearAll,
+                    modifier = Modifier.testTag("midi_clear_button")
+                ) {
+                    Icon(Icons.Filled.ClearAll, contentDescription = "Clear all MIDI notes", tint = StudioTextSecondary)
+                }
+                IconButton(
+                    onClick = onOpenScreenMode,
+                    modifier = Modifier.testTag("midi_screen_mode_button")
+                ) {
+                    Icon(Icons.Filled.AspectRatio, contentDescription = "Screen Mode & UI Scaling", tint = VividVioletBright)
+                }
             }
         }
 
-        // FL Studio-Style Zoomable, Pannable & Resizable Piano Roll
+        // Honest Audio Routing + Real External USB/BT MIDI Device Status Strip (portrait / tall viewports)
+        if (!screenConfig.isCompactHeight) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(StudioObsidian)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                // Real External MIDI Hardware Status Chip
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { showDevicesDialog = true }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .testTag("midi_devices_status_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Usb,
+                        contentDescription = "MIDI input devices",
+                        tint = if (connectedDeviceCount > 0) StatusSupported else StudioTextSecondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    val deviceText = when {
+                        !midiSupported -> "Android MIDI API unavailable"
+                        connectedDeviceCount > 0 -> "MIDI In: ${midiDevices.first { it.isConnected }.name} ($connectedDeviceCount)"
+                        midiDevices.isNotEmpty() -> "${midiDevices.size} MIDI device(s) detected"
+                        else -> "External USB/BT MIDI: None connected"
+                    }
+                    Text(
+                        text = deviceText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (connectedDeviceCount > 0) StatusSupported else StudioTextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Honest Sound Engine Routing Indicator (never claims sound when engine is off)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onToggleAudioEngine)
+                        .background(if (audioEngineActive) StudioNavyContainer else StatusUnsupported.copy(alpha = 0.16f))
+                        .border(
+                            1.dp,
+                            if (audioEngineActive) StatusSupported.copy(alpha = 0.45f) else StatusUnsupported.copy(alpha = 0.5f),
+                            RoundedCornerShape(6.dp)
+                        )
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                        .testTag("midi_audio_routing_pill")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.GraphicEq,
+                        contentDescription = "Audio instrument output status",
+                        tint = if (audioEngineActive) StatusSupported else StatusUnsupported,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (audioEngineActive) activeInstrumentName else "No Audio (${engineState.status.displayName})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (audioEngineActive) StatusSupported else StatusUnsupported,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // FL Studio-Style Zoomable, Pannable & Resizable Piano Roll (always guaranteed space)
         PianoRollView(
             notes = midiState.notes,
             selectedNoteId = midiState.selectedNoteId,
@@ -494,130 +634,140 @@ fun MidiStudioScreen(
             onResizeNote = onResizeNote,
             activeNotes = activeNotes,
             onAuditionPitch = onAuditionPitch,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 124.dp)
         )
 
-        // Selected Note Precision Inspector (Velocity, Move, Resize, Delete)
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = StudioNavySurface,
-            border = BorderStroke(1.dp, StudioBorderSubtle)
-        ) {
-            if (selectedNote != null) {
-                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "${MidiNoteUtils.noteName(selectedNote.midiNote)} @${selectedNote.startStep + 1}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VividVioletBright
-                        )
-                        Text("VEL", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                        Slider(
-                            value = selectedNote.velocity.toFloat(),
-                            onValueChange = { onVelocityChange(it.toInt()) },
-                            valueRange = 1f..127f,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(26.dp)
-                                .testTag("midi_velocity_slider"),
-                            colors = SliderDefaults.colors(
-                                thumbColor = VividVioletBright,
-                                activeTrackColor = VividViolet,
-                                inactiveTrackColor = StudioBorderSubtle
-                            )
-                        )
-                        Text(
-                            text = "${selectedNote.velocity}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ElectricBlueBright,
-                            modifier = Modifier.width(26.dp)
-                        )
-                        // Precision duration resize stepper
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    val maxDuration = (midiState.stepCount - selectedNote.startStep).coerceIn(1, 16)
-                                    val next = if (selectedNote.durationSteps >= maxDuration) 1 else selectedNote.durationSteps + 1
-                                    onDurationChange(next)
-                                }
-                                .testTag("midi_duration_button"),
-                            color = StudioNavyContainer,
-                            border = BorderStroke(1.dp, StudioBorderStrong)
+        // Selected Note Precision Inspector (always shown when a note is selected; hint hidden in short landscape to maximize grid space)
+        if (selectedNote != null || !screenConfig.isCompactHeight) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = StudioNavySurface,
+                border = BorderStroke(1.dp, StudioBorderSubtle)
+            ) {
+                if (selectedNote != null) {
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = if (screenConfig.isCompactHeight) 2.dp else 5.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "LEN ${selectedNote.durationSteps}",
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                text = "${MidiNoteUtils.noteName(selectedNote.midiNote)} @${selectedNote.startStep + 1}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VividVioletBright
                             )
-                        }
-                        IconButton(
-                            onClick = { onNudgeSelectedNote(0, 1) },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move note up 1 semitone", modifier = Modifier.size(16.dp))
-                        }
-                        IconButton(
-                            onClick = { onNudgeSelectedNote(0, -1) },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Move note down 1 semitone", modifier = Modifier.size(16.dp))
-                        }
-                        IconButton(
-                            onClick = onDeleteSelectedNote,
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete selected note", tint = StatusUnsupported, modifier = Modifier.size(18.dp))
+                            Text("VEL", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                            Slider(
+                                value = selectedNote.velocity.toFloat(),
+                                onValueChange = { onVelocityChange(it.toInt()) },
+                                valueRange = 1f..127f,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(26.dp)
+                                    .testTag("midi_velocity_slider"),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = VividVioletBright,
+                                    activeTrackColor = VividViolet,
+                                    inactiveTrackColor = StudioBorderSubtle
+                                )
+                            )
+                            Text(
+                                text = "${selectedNote.velocity}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ElectricBlueBright,
+                                modifier = Modifier.width(26.dp)
+                            )
+                            // Precision duration resize stepper
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        val maxDuration = (midiState.stepCount - selectedNote.startStep).coerceIn(1, 16)
+                                        val next = if (selectedNote.durationSteps >= maxDuration) 1 else selectedNote.durationSteps + 1
+                                        onDurationChange(next)
+                                    }
+                                    .testTag("midi_duration_button"),
+                                color = StudioNavyContainer,
+                                border = BorderStroke(1.dp, StudioBorderStrong)
+                            ) {
+                                Text(
+                                    text = "LEN ${selectedNote.durationSteps}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onNudgeSelectedNote(0, 1) },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move note up 1 semitone", modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(
+                                onClick = { onNudgeSelectedNote(0, -1) },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Move note down 1 semitone", modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(
+                                onClick = onDeleteSelectedNote,
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete selected note", tint = StatusUnsupported, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Tap to add · Pinch H/V to zoom · 2-finger pan · Drag note/edge to edit",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StudioTextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "${midiState.notes.size} notes",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ElectricBlueBright
-                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Tap to add · Pinch H/V to zoom · 2-finger pan · Drag note/edge to edit",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StudioTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "${midiState.notes.size} notes",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ElectricBlueBright
+                        )
+                    }
                 }
             }
         }
 
-        // Responsive 2-to-5 Octave Velocity-Sensitive Piano Keyboard
-        VirtualPianoKeyboard(
-            baseOctave = midiState.rollBaseOctave,
-            activeNotes = activeNotes,
-            showLabels = showKeyLabels,
-            onNoteOn = onKeyboardNoteOn,
-            onNoteOff = onKeyboardNoteOff,
-            onOctaveShift = onRollOctaveShift,
-            keyHeight = 108.dp,
-            octaveCount = midiState.keyboardOctaveCount,
-            onOctaveCountChange = onKeyboardOctaveCountChange,
-            velocityMode = midiState.velocityMode,
-            fixedVelocity = midiState.fixedVelocity,
-            onVelocityModeChange = onVelocityModeChange,
-            onFixedVelocityChange = onFixedVelocityChange,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-        )
+        // Responsive 2-to-5 Octave Velocity-Sensitive Piano Keyboard (adaptive height in landscape, never crushes Piano Roll)
+        if (showPerformanceKeyboard) {
+            VirtualPianoKeyboard(
+                baseOctave = midiState.rollBaseOctave,
+                activeNotes = activeNotes,
+                showLabels = showKeyLabels,
+                onNoteOn = onKeyboardNoteOn,
+                onNoteOff = onKeyboardNoteOff,
+                onOctaveShift = onRollOctaveShift,
+                keyHeight = screenConfig.midiKeyboardHeight,
+                octaveCount = midiState.keyboardOctaveCount,
+                onOctaveCountChange = onKeyboardOctaveCountChange,
+                velocityMode = midiState.velocityMode,
+                fixedVelocity = midiState.fixedVelocity,
+                onVelocityModeChange = onVelocityModeChange,
+                onFixedVelocityChange = onFixedVelocityChange,
+                compactHeader = screenConfig.isCompactHeight,
+                modifier = Modifier.padding(
+                    horizontal = if (screenConfig.isCompactHeight) 4.dp else 8.dp,
+                    vertical = if (screenConfig.isCompactHeight) 2.dp else 6.dp
+                )
+            )
+        }
     }
 
     // External Hardware MIDI Devices Inspector Dialog (Actual Android MidiManager status only)

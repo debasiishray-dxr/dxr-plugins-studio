@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Tune
@@ -80,6 +81,7 @@ import studio.dxr.pluginstudio.ui.components.StudioPanel
 import studio.dxr.pluginstudio.ui.components.StudioRotaryKnob
 import studio.dxr.pluginstudio.ui.components.VirtualPianoKeyboard
 import studio.dxr.pluginstudio.ui.components.WavPlayerDeck
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -132,8 +134,10 @@ fun InstrumentsScreen(
     onOctaveCountChange: (Int) -> Unit,
     onVelocityModeChange: (VelocityMode) -> Unit,
     onFixedVelocityChange: (Int) -> Unit,
+    onOpenScreenMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
 
@@ -168,160 +172,190 @@ fun InstrumentsScreen(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 820.dp
-        val isCompactPhone = maxWidth < 400.dp
+        val isWide = screenConfig.useMultiPanelLayout || maxWidth >= 820.dp
+        val useSideBySideLandscape = screenConfig.isCompactHeight && maxWidth >= 520.dp
 
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Desktop-Inspired Virtual Instrument Top Rack Bar
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(StudioNavyDeep.copy(alpha = 0.72f))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                PresetLcdRackBar(
-                    instrumentName = instrumentState.selectedInstrument.name,
-                    instrumentCategory = instrumentState.selectedInstrument.category,
-                    presetName = instrumentState.activePresetName,
-                    isModified = instrumentState.isPresetModified,
-                    onPrevPreset = { onStepPreset(-1) },
-                    onNextPreset = { onStepPreset(1) },
-                    onOpenBrowser = { selectedTab = 1 },
-                    onSavePreset = { showSavePresetDialog = true },
-                    onResetPreset = onResetPreset
-                )
-
-                // Live Instrument Loading Status + MIDI Activity Indicator + Mixer Quick Access
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+        @Composable
+        fun HeaderAndTabsSection(sectionModifier: Modifier) {
+            Column(modifier = sectionModifier) {
+                // Desktop-Inspired Virtual Instrument Top Rack Bar
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(StudioNavyDeep.copy(alpha = 0.72f))
+                        .padding(
+                            horizontal = screenConfig.scaledDp(10f, minDp = 6f, maxDp = 16f),
+                            vertical = if (screenConfig.isCompactHeight) 4.dp else 8.dp
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(if (screenConfig.isCompactHeight) 4.dp else 6.dp)
                 ) {
-                    InstrumentLoadStatusPill(
-                        status = effectiveLoadStatus,
-                        detail = effectiveStatusDetail,
-                        onStartEngineClick = if (!isEngineRunning) onToggleAudioEngine else null,
-                        modifier = Modifier.weight(0.42f, fill = false)
+                    PresetLcdRackBar(
+                        instrumentName = instrumentState.selectedInstrument.name,
+                        instrumentCategory = instrumentState.selectedInstrument.category,
+                        presetName = instrumentState.activePresetName,
+                        isModified = instrumentState.isPresetModified,
+                        onPrevPreset = { onStepPreset(-1) },
+                        onNextPreset = { onStepPreset(1) },
+                        onOpenBrowser = { selectedTab = 1 },
+                        onSavePreset = { showSavePresetDialog = true },
+                        onResetPreset = onResetPreset
                     )
-                    MidiActivityIndicator(
-                        signal = instrumentState.midiActivity,
-                        activeVoices = engineState.activeVoices,
-                        connectedExternalCount = connectedExternalMidi,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onOpenMixer)
-                            .testTag("instruments_open_mixer_button"),
-                        shape = RoundedCornerShape(8.dp),
-                        color = VividVioletContainer,
-                        border = BorderStroke(1.dp, VividViolet.copy(alpha = 0.65f))
+
+                    // Live Instrument Loading Status + MIDI Activity Indicator + Mixer + Screen Mode
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "MIXER",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VividVioletBright,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        InstrumentLoadStatusPill(
+                            status = effectiveLoadStatus,
+                            detail = effectiveStatusDetail,
+                            onStartEngineClick = if (!isEngineRunning) onToggleAudioEngine else null,
+                            modifier = Modifier.weight(0.42f, fill = false)
                         )
+                        MidiActivityIndicator(
+                            signal = instrumentState.midiActivity,
+                            activeVoices = engineState.activeVoices,
+                            connectedExternalCount = connectedExternalMidi,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onOpenMixer)
+                                .testTag("instruments_open_mixer_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            color = VividVioletContainer,
+                            border = BorderStroke(1.dp, VividViolet.copy(alpha = 0.65f))
+                        ) {
+                            Text(
+                                text = "MIXER",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VividVioletBright,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onOpenScreenMode)
+                                .testTag("instruments_screen_mode_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            color = StudioNavyContainer,
+                            border = BorderStroke(1.dp, StudioBorderSubtle)
+                        ) {
+                            Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+                                Icon(
+                                    imageVector = Icons.Filled.AspectRatio,
+                                    contentDescription = "Screen Mode & UI Scaling",
+                                    tint = ElectricBlueBright,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 }
-            }
 
-            // Section Tabs (Synth Rack / Instrument & Preset Browser / Sample Library)
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                TabRow(
-                    selectedTabIndex = selectedTab,
-                    containerColor = StudioNavySurface,
-                    contentColor = ElectricBlueBright,
-                    indicator = { tabPositions ->
-                        TabRowDefaults.SecondaryIndicator(
-                            modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                            color = ElectricBlueBright
-                        )
-                    }
+                // Section Tabs (Synth Rack / Instrument & Preset Browser / Sample Library)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
                 ) {
-                    Tab(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        text = { Text("Synth Rack") },
-                        modifier = Modifier.testTag("instruments_tab_controls")
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        text = { Text("Browser (${presets.size})") },
-                        modifier = Modifier.testTag("instruments_tab_presets")
-                    )
-                    Tab(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        text = { Text("Samples (${wavSamples.size})") },
-                        modifier = Modifier.testTag("instruments_tab_samples")
-                    )
-                }
+                    TabRow(
+                        selectedTabIndex = selectedTab,
+                        containerColor = StudioNavySurface,
+                        contentColor = ElectricBlueBright,
+                        indicator = { tabPositions ->
+                            TabRowDefaults.SecondaryIndicator(
+                                modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
+                                color = ElectricBlueBright
+                            )
+                        }
+                    ) {
+                        Tab(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            text = { Text("Synth Rack", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.testTag("instruments_tab_controls")
+                        )
+                        Tab(
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            text = { Text("Browser (${presets.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.testTag("instruments_tab_presets")
+                        )
+                        Tab(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            text = { Text("Samples (${wavSamples.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.testTag("instruments_tab_samples")
+                        )
+                    }
 
-                when (selectedTab) {
-                    0 -> InstrumentSynthRackTab(
-                        state = instrumentState,
-                        engineState = engineState,
-                        isWide = isWide,
-                        onMasterVolumeChange = onMasterVolumeChange,
-                        onVolumeChange = onVolumeChange,
-                        onPanChange = onPanChange,
-                        onAdsrChange = onAdsrChange,
-                        onToggleAudioEngine = onToggleAudioEngine,
-                        modifier = Modifier.weight(1f)
-                    )
-                    1 -> InstrumentPresetBrowser(
-                        selectedInstrument = instrumentState.selectedInstrument,
-                        activePresetName = instrumentState.activePresetName,
-                        presets = presets,
-                        isEngineRunning = isEngineRunning,
-                        onSelectInstrument = { spec ->
-                            onSelectInstrument(spec)
-                            selectedTab = 0
-                        },
-                        onApplyPreset = { preset ->
-                            onApplyPreset(preset)
-                            selectedTab = 0
-                        },
-                        onSavePresetClick = { showSavePresetDialog = true },
-                        onDeletePreset = onDeletePreset,
-                        modifier = Modifier.weight(1f)
-                    )
-                    2 -> SampleLibraryTab(
-                        wavSamples = wavSamples,
-                        wavPlaybackState = wavPlaybackState,
-                        loadedSampleUri = instrumentState.loadedSampleUri,
-                        onPreview = onPreviewWav,
-                        onToggleWavPlayPause = onToggleWavPlayPause,
-                        onStopWavPlayback = onStopWavPlayback,
-                        onSeekWavTo = onSeekWavTo,
-                        onWavVolumeChange = onWavVolumeChange,
-                        onLoad = onLoadWavSampler,
-                        onImportWav = onImportWavClick,
-                        modifier = Modifier.weight(1f)
-                    )
+                    when (selectedTab) {
+                        0 -> InstrumentSynthRackTab(
+                            state = instrumentState,
+                            engineState = engineState,
+                            isWide = isWide && !useSideBySideLandscape,
+                            onMasterVolumeChange = onMasterVolumeChange,
+                            onVolumeChange = onVolumeChange,
+                            onPanChange = onPanChange,
+                            onAdsrChange = onAdsrChange,
+                            onToggleAudioEngine = onToggleAudioEngine,
+                            modifier = Modifier.weight(1f)
+                        )
+                        1 -> InstrumentPresetBrowser(
+                            selectedInstrument = instrumentState.selectedInstrument,
+                            activePresetName = instrumentState.activePresetName,
+                            presets = presets,
+                            isEngineRunning = isEngineRunning,
+                            onSelectInstrument = { spec ->
+                                onSelectInstrument(spec)
+                                selectedTab = 0
+                            },
+                            onApplyPreset = { preset ->
+                                onApplyPreset(preset)
+                                selectedTab = 0
+                            },
+                            onSavePresetClick = { showSavePresetDialog = true },
+                            onDeletePreset = onDeletePreset,
+                            modifier = Modifier.weight(1f)
+                        )
+                        2 -> SampleLibraryTab(
+                            wavSamples = wavSamples,
+                            wavPlaybackState = wavPlaybackState,
+                            loadedSampleUri = instrumentState.loadedSampleUri,
+                            onPreview = onPreviewWav,
+                            onToggleWavPlayPause = onToggleWavPlayPause,
+                            onStopWavPlayback = onStopWavPlayback,
+                            onSeekWavTo = onSeekWavTo,
+                            onWavVolumeChange = onWavVolumeChange,
+                            onLoad = onLoadWavSampler,
+                            onImportWav = onImportWavClick,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
+        }
 
-            // Bottom Performance Dock: Octave Selector + Pitch/Mod Wheels + Large Playable Piano Keyboard
+        @Composable
+        fun PerformanceDockSection(dockModifier: Modifier) {
             Surface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = dockModifier,
                 color = StudioNavyDeep,
                 border = BorderStroke(1.dp, StudioBorderSubtle)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            horizontal = if (screenConfig.isCompactHeight) 6.dp else 10.dp,
+                            vertical = if (screenConfig.isCompactHeight) 4.dp else 6.dp
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(if (screenConfig.isCompactHeight) 4.dp else 6.dp)
                 ) {
                     // Direct Octave Selector Strip (C1..C6)
                     OctaveQuickSelectorBar(
@@ -341,7 +375,7 @@ fun InstrumentsScreen(
                             enabled = isEngineRunning,
                             onPitchBendChange = onPitchBendChange,
                             onModWheelChange = onModWheelChange,
-                            wheelHeight = if (isWide) 152.dp else if (isCompactPhone) 114.dp else 132.dp
+                            wheelHeight = screenConfig.instrumentWheelHeight
                         )
 
                         VirtualPianoKeyboard(
@@ -351,17 +385,46 @@ fun InstrumentsScreen(
                             onNoteOn = onNoteOn,
                             onNoteOff = onNoteOff,
                             onOctaveShift = onOctaveShift,
-                            keyHeight = if (isWide) 186.dp else if (isCompactPhone) 150.dp else 166.dp,
+                            keyHeight = screenConfig.instrumentKeyboardHeight,
                             octaveCount = instrumentState.keyboardOctaveCount,
                             onOctaveCountChange = onOctaveCountChange,
                             velocityMode = instrumentState.velocityMode,
                             fixedVelocity = instrumentState.fixedVelocity,
                             onVelocityModeChange = onVelocityModeChange,
                             onFixedVelocityChange = onFixedVelocityChange,
+                            compactHeader = screenConfig.isCompactHeight,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
+            }
+        }
+
+        if (useSideBySideLandscape) {
+            // Landscape Phone: Side-by-side split so BOTH Synth Rack/Browser/Samples AND Keyboard Dock remain fully visible!
+            Row(modifier = Modifier.fillMaxSize()) {
+                HeaderAndTabsSection(
+                    sectionModifier = Modifier
+                        .weight(0.50f)
+                        .fillMaxSize()
+                )
+                PerformanceDockSection(
+                    dockModifier = Modifier
+                        .weight(0.50f)
+                        .fillMaxSize()
+                )
+            }
+        } else {
+            // Portrait Phone / Tablet / Tablet XL: Full-width upper Synth Rack + adaptive bottom Performance Dock
+            Column(modifier = Modifier.fillMaxSize()) {
+                HeaderAndTabsSection(
+                    sectionModifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+                PerformanceDockSection(
+                    dockModifier = Modifier.fillMaxWidth()
+                )
             }
         }
     }

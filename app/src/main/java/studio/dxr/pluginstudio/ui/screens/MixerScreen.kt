@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Pause
@@ -73,6 +74,7 @@ import studio.dxr.pluginstudio.ui.components.ParametricEqResponseCanvas
 import studio.dxr.pluginstudio.ui.components.StudioPanel
 import studio.dxr.pluginstudio.ui.components.StudioRotaryKnob
 import studio.dxr.pluginstudio.ui.components.formatDb
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -112,8 +114,10 @@ fun MixerScreen(
     onResetClipIndicators: () -> Unit,
     onExportSequenceWavClick: () -> Unit,
     onExportProcessedWavClick: (PluginEntity) -> Unit,
+    onOpenScreenMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     val isEngineRunning = engineState.status == AudioEngineStatus.RUNNING
     val anySoloActive = mixerConfig.instrumentChannel.soloed || mixerConfig.metronomeChannel.soloed
 
@@ -138,7 +142,7 @@ fun MixerScreen(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 820.dp
+        val isWide = screenConfig.useMultiPanelLayout || maxWidth >= 820.dp
 
         Column(modifier = Modifier.fillMaxSize()) {
             // Standalone Header when navigated to AppDestination.MIXER
@@ -209,6 +213,16 @@ fun MixerScreen(
                                     color = ElectricBlueBright
                                 )
                             }
+                            IconButton(
+                                onClick = onOpenScreenMode,
+                                modifier = Modifier.testTag("mixer_screen_mode_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AspectRatio,
+                                    contentDescription = "Screen Mode & UI Scaling",
+                                    tint = VividVioletBright
+                                )
+                            }
                             EngineStatusPill(
                                 status = engineState.status,
                                 modifier = Modifier.clickable(onClick = onToggleAudioEngine)
@@ -222,8 +236,8 @@ fun MixerScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                contentPadding = PaddingValues(screenConfig.contentPadding),
+                verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
             ) {
                 // 1. Input / Output Meters + Peak Clip Indicator + Master Bus Strip
                 item(key = "mixer_master_and_meters") {
