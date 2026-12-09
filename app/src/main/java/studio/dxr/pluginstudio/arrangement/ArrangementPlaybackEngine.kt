@@ -128,7 +128,7 @@ class ArrangementPlaybackEngine(
 
     /**
      * Atomically publishes the latest Arrangement timeline state (tracks, clips, mute/solo, BPM)
-     * to the audio engine without blocking the real-time audio loop.
+     * to the audio engine without blocking or regressing the real-time audio clock.
      */
     fun updateSnapshot(arrangementState: ArrangementState) {
         val nextVer = snapshotVersion.incrementAndGet()
@@ -139,18 +139,42 @@ class ArrangementPlaybackEngine(
         )
         snapshotRef.set(snapshot)
 
-        val currentFrame = transportFrame.get().coerceIn(0L, snapshot.totalDurationFrames)
-        transportFrame.set(currentFrame)
-        val posMs = ArrangementTimelineScheduler.outputFramesToMs(currentFrame, outputSampleRate)
-        val posBeat = ArrangementTimelineScheduler.outputFramesToBeats(currentFrame, snapshot.bpm, outputSampleRate)
+        // Lock-free CAS clamp ONLY if the authoritative transportFrame exceeds the new bounds.
+        // Never blindly overwrite transportFrame while the audio render loop is advancing it.
+        var frame = transportFrame.get()
+        while (frame < 0L || frame > snapshot.totalDurationFrames) {
+            val clamped = frame.coerceIn(0L, snapshot.totalDurationFrames)
+            if (transportFrame.compareAndSet(frame, clamped)) {
+                frame = clamped
+                break
+            }
+            frame = transportFrame.get()
+        }
+
+        val posMs = ArrangementTimelineScheduler.outputFramesToMs(frame, outputSampleRate)
+        val posBeat = ArrangementTimelineScheduler.outputFramesToBeats(frame, snapshot.bpm, outputSampleRate)
+        val currentlyPlaying = isRunning.get() && _playbackState.value.status == ArrangementPlaybackStatus.PLAYING
 
         _playbackState.update { st ->
-            st.copy(
-                positionMs = posMs,
-                durationMs = snapshot.totalDurationMs,
-                positionBeat = posBeat,
-                totalScheduledClips = snapshot.clips.size
-            )
+            if (currentlyPlaying) {
+                // Keep authoritative audio-thread position clock uninterrupted; update duration & clip count
+                st.copy(
+                    durationMs = snapshot.totalDurationMs,
+                    positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(
+                        transportFrame.get().coerceIn(0L, snapshot.totalDurationFrames),
+                        snapshot.bpm,
+                        outputSampleRate
+                    ),
+                    totalScheduledClips = snapshot.clips.size
+                )
+            } else {
+                st.copy(
+                    positionMs = posMs,
+                    durationMs = snapshot.totalDurationMs,
+                    positionBeat = posBeat,
+                    totalScheduledClips = snapshot.clips.size
+                )
+            }
         }
         wakeFeeder()
     }

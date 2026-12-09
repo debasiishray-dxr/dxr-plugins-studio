@@ -600,6 +600,119 @@ class ArrangementStateController(
         _state.update { st -> st.copy(viewport = transform(st.viewport)) }
     }
 
+    /**
+     * Atomically replaces the active arrangement workspace with a persisted project restored
+     * from Room. Always resets the playhead to 0.0 (safe stopped transport).
+     */
+    fun loadProjectState(restoredState: ArrangementState) {
+        _state.value = restoredState.copy(
+            playheadBeat = 0.0,
+            isImportingWavs = false,
+            importFeedback = null
+        )
+    }
+
+    fun setProjectIdentity(
+        projectId: String,
+        projectName: String,
+        createdAtMs: Long,
+        lastModifiedAtMs: Long
+    ) {
+        val cleanName = projectName.trim().ifEmpty { "Untitled Arrangement" }
+        _state.update { st ->
+            st.copy(
+                projectId = projectId,
+                projectName = cleanName,
+                createdAtMs = if (createdAtMs > 0L) createdAtMs else st.createdAtMs,
+                lastModifiedAtMs = lastModifiedAtMs
+            )
+        }
+    }
+
+    fun setTimeSignature(beatsPerBar: Int, beatUnit: Int) {
+        val safeBpb = beatsPerBar.coerceIn(2, 12)
+        val safeUnit = beatUnit.takeIf { it in setOf(2, 4, 8, 16) } ?: 4
+        _state.update { st ->
+            if (st.beatsPerBar == safeBpb && st.beatUnit == safeUnit) return@update st
+            val maxEndBeat = st.clips.maxOfOrNull { it.endBeat } ?: 0.0
+            val updatedBars = requiredBarsForEndBeat(
+                endBeat = maxEndBeat,
+                currentBars = st.totalBars,
+                beatsPerBar = safeBpb,
+                tailBars = 4
+            )
+            st.copy(
+                beatsPerBar = safeBpb,
+                beatUnit = safeUnit,
+                totalBars = updatedBars
+            )
+        }
+    }
+
+    /**
+     * Relinks a missing or inaccessible audio clip (and any duplicate clip instances sharing
+     * the exact same missing [ArrangementClip.sourceUri]) to a newly selected validated SAF WAV.
+     * Preserves timeline start positions, track assignments, and clip IDs.
+     */
+    fun relinkClipSource(
+        clipId: String,
+        spec: ArrangementClipImportSpec
+    ): Int {
+        var relinkedCount = 0
+        _state.update { st ->
+            val target = st.clips.firstOrNull { it.id == clipId } ?: return@update st
+            val oldUri = target.sourceUri
+            val newDurBeats = ArrangementTimelineMath.durationMsToBeats(spec.durationMs, st.bpm)
+                .coerceAtLeast(ArrangementTimelineMath.MIN_CLIP_DURATION_BEATS)
+
+            val updatedClips = st.clips.map { clip ->
+                val matchesTarget = clip.id == clipId ||
+                    (oldUri != null && clip.sourceUri == oldUri && !clip.isSourceAccessible)
+                if (matchesTarget) {
+                    relinkedCount++
+                    clip.copy(
+                        name = spec.name.trim().ifEmpty { clip.name },
+                        sourceUri = spec.sourceUri,
+                        durationBeats = newDurBeats,
+                        durationMs = spec.durationMs,
+                        sampleRate = spec.sampleRate,
+                        channels = spec.channels,
+                        bitDepth = spec.bitDepth,
+                        hasPersistablePermission = spec.hasPersistablePermission,
+                        isSourceAccessible = true,
+                        sourceStatusNote = null,
+                        hasWaveformData = false
+                    )
+                } else {
+                    clip
+                }
+            }
+
+            if (relinkedCount == 0) return@update st
+
+            val maxEndBeat = updatedClips.maxOfOrNull { it.endBeat } ?: 0.0
+            val expandedBars = requiredBarsForEndBeat(
+                endBeat = maxEndBeat,
+                currentBars = st.totalBars,
+                beatsPerBar = st.safeBeatsPerBar,
+                tailBars = 4
+            )
+            val cleanedWaveforms = st.waveformsByUri.toMutableMap().apply {
+                if (oldUri != null && updatedClips.none { it.sourceUri == oldUri }) {
+                    remove(oldUri)
+                }
+                remove(spec.sourceUri)
+            }
+
+            st.copy(
+                totalBars = expandedBars,
+                clips = updatedClips,
+                waveformsByUri = cleanedWaveforms
+            )
+        }
+        return relinkedCount
+    }
+
     companion object {
         private fun createInitialState(initialBpm: Int, seedStarterLayout: Boolean): ArrangementState {
             val tracks = listOf(

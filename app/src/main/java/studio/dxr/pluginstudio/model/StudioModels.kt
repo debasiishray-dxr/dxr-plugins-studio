@@ -2,6 +2,7 @@ package studio.dxr.pluginstudio.model
 
 enum class AppDestination(val route: String, val label: String) {
     HOME("home", "Home"),
+    PROJECTS("projects", "Projects"),
     PLUGINS("plugins", "Plugins"),
     INSTRUMENTS("instruments", "Instruments"),
     MIDI_STUDIO("midi_studio", "MIDI Studio"),

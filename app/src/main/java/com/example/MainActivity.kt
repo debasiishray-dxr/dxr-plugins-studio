@@ -25,6 +25,7 @@ class MainActivity : ComponentActivity() {
     private val playbackServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             isServiceBound = true
+            (service as? DxrPlaybackService.LocalBinder)?.getService()?.syncTransportStateNow()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {

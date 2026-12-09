@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
@@ -101,6 +102,8 @@ fun HomeScreen(
     onStopWavPlayback: () -> Unit,
     onSeekWavTo: (Long) -> Unit,
     onWavVolumeChange: (Float) -> Unit,
+    arrangementProjectCount: Int = 0,
+    onOpenProjects: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val recentInstruments = recentInstrumentIds.map { BuiltInInstruments.byId(it) }.distinctBy { it.id }
@@ -355,6 +358,26 @@ fun HomeScreen(
                     Icon(Icons.Filled.ViewTimeline, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
                     Spacer(Modifier.width(6.dp))
                     Text("Audio Arrangement · Playlist Timeline", color = ElectricBlueBright)
+                }
+
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenProjects,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("home_open_projects_button"),
+                    border = BorderStroke(1.dp, StudioBorderStrong)
+                ) {
+                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricBlueBright)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (arrangementProjectCount > 0) {
+                            "Arrangement Projects ($arrangementProjectCount) · Save & Browse"
+                        } else {
+                            "Arrangement Projects · Create & Manage"
+                        },
+                        color = ElectricBlueBright
+                    )
                 }
             }
         }

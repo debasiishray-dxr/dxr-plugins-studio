@@ -29,10 +29,13 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.ViewTimeline
@@ -45,6 +48,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -76,12 +81,15 @@ import androidx.compose.ui.zIndex
 import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackState
 import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackStatus
 import studio.dxr.pluginstudio.data.PluginEntity
+import studio.dxr.pluginstudio.data.ProjectSaveStatus
+import studio.dxr.pluginstudio.data.ProjectSaveUiState
 import studio.dxr.pluginstudio.model.ArrangementImportFeedback
 import studio.dxr.pluginstudio.model.ArrangementSnapMode
 import studio.dxr.pluginstudio.model.ArrangementState
 import studio.dxr.pluginstudio.model.ArrangementTimelineMath
 import studio.dxr.pluginstudio.model.ArrangementViewport
 import studio.dxr.pluginstudio.model.ClipWaveformState
+import studio.dxr.pluginstudio.playback.GlobalTransportMath
 import studio.dxr.pluginstudio.ui.components.ArrangementClipBlock
 import studio.dxr.pluginstudio.ui.components.ArrangementSelectedClipBar
 import studio.dxr.pluginstudio.ui.components.ArrangementTimelineRuler
@@ -112,6 +120,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 private data class ActiveClipDragPreview(
     val clipId: String,
@@ -138,6 +147,7 @@ fun ArrangementScreen(
     onTogglePlayPause: () -> Unit = {},
     onStopPlayback: () -> Unit = {},
     onRestartPlayback: () -> Unit = {},
+    onSeekToMs: (Long) -> Unit = {},
     onImportWavsClick: () -> Unit,
     onAddTrack: () -> Unit,
     onRemoveEmptyTrack: (String) -> Unit,
@@ -156,6 +166,11 @@ fun ArrangementScreen(
     onSetSnapMode: (ArrangementSnapMode) -> Unit,
     onSetTotalBars: (Int) -> Unit,
     onUpdateViewport: ((ArrangementViewport) -> ArrangementViewport) -> Unit,
+    saveState: ProjectSaveUiState = ProjectSaveUiState(),
+    onSaveProjectNow: () -> Unit = {},
+    onOpenProjectsBrowser: () -> Unit = {},
+    onSetTimeSignature: (Int, Int) -> Unit = { _, _ -> },
+    onRelinkClip: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -172,6 +187,8 @@ fun ArrangementScreen(
 
     var timelineWidthPx by remember { mutableFloatStateOf(0f) }
     var showLibraryPickerDialog by remember { mutableStateOf(false) }
+    var autoFollowPlayhead by remember { mutableStateOf(true) }
+    var isUserTimelineGestureActive by remember { mutableStateOf(false) }
 
     val verticalScrollState = rememberScrollState()
 
@@ -202,11 +219,46 @@ fun ArrangementScreen(
     }
 
     val latestState by rememberUpdatedState(state)
+    val latestPlaybackState by rememberUpdatedState(playbackState)
     val latestOnUpdateViewport by rememberUpdatedState(onUpdateViewport)
     val latestOnSetPlayhead by rememberUpdatedState(onSetPlayheadBeat)
     val latestOnSelectClip by rememberUpdatedState(onSelectClip)
     val latestOnMoveClip by rememberUpdatedState(onMoveClip)
     var activeDragPreview by remember { mutableStateOf<ActiveClipDragPreview?>(null) }
+
+    // Phase 3.5: Smooth Playhead Auto-Follow derived directly from authoritative engine position.
+    // Never mutates zoom or playhead position, and never fights manual user panning or clip drags.
+    LaunchedEffect(
+        playbackState.positionBeat,
+        playbackState.isPlaying,
+        autoFollowPlayhead,
+        timelineWidthPx,
+        isUserTimelineGestureActive,
+        activeDragPreview
+    ) {
+        if (playbackState.isPlaying &&
+            autoFollowPlayhead &&
+            !isUserTimelineGestureActive &&
+            activeDragPreview == null &&
+            timelineWidthPx > 0f
+        ) {
+            onUpdateViewport { vp ->
+                val nextScrollX = GlobalTransportMath.computeAutoFollowScrollX(
+                    playheadBeat = playbackState.positionBeat,
+                    viewport = vp,
+                    totalBars = latestState.totalBars,
+                    baseBeatWidthPx = baseBeatWidthPx,
+                    viewportWidthPx = timelineWidthPx,
+                    beatsPerBar = latestState.safeBeatsPerBar
+                )
+                if (abs(nextScrollX - vp.scrollX) > 1f) {
+                    vp.copy(scrollX = nextScrollX)
+                } else {
+                    vp
+                }
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -245,63 +297,141 @@ fun ArrangementScreen(
                 Spacer(Modifier.width(8.dp))
                 Column {
                     Text(
-                        text = "Audio Arrangement",
+                        text = state.projectName,
                         style = MaterialTheme.typography.titleMedium,
                         color = StudioTextPrimary,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("arrangement_project_title")
                     )
                     Text(
-                        text = "${state.bpm} BPM · ${ArrangementTimelineMath.formatBarBeat(state.playheadBeat)} · ${state.clips.size} clips",
+                        text = "${state.bpm} BPM · ${state.timeSignatureLabel} · ${ArrangementTimelineMath.formatBarBeat(state.playheadBeat, state.safeBeatsPerBar)} · ${state.clips.size} clips",
                         style = MaterialTheme.typography.labelSmall,
                         color = StudioTextSecondary,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            val statusPillBg = when (playbackState.status) {
-                ArrangementPlaybackStatus.PLAYING -> StatusSupportedBg
-                ArrangementPlaybackStatus.ERROR -> StatusUnsupportedBg
-                else -> VividVioletContainer
-            }
-            val statusPillColor = when (playbackState.status) {
-                ArrangementPlaybackStatus.PLAYING -> StatusSupported
-                ArrangementPlaybackStatus.ERROR -> StatusUnsupported
-                else -> VividVioletBright
-            }
-            val statusPillText = when (playbackState.status) {
-                ArrangementPlaybackStatus.PLAYING -> "LIVE · ${playbackState.activeClipCount} active"
-                ArrangementPlaybackStatus.PAUSED -> "PAUSED"
-                ArrangementPlaybackStatus.ERROR -> "ERROR"
-                else -> "MIX READY"
-            }
-
-            Surface(
-                color = statusPillBg,
-                border = BorderStroke(1.dp, statusPillColor.copy(alpha = 0.45f)),
-                shape = RoundedCornerShape(8.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                Text(
-                    text = statusPillText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = statusPillColor,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                )
+                // Projects Browser Trigger
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenProjectsBrowser)
+                        .testTag("arrangement_projects_button"),
+                    color = StudioNavyContainer,
+                    border = BorderStroke(1.dp, StudioBorderStrong),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.FolderOpen,
+                            contentDescription = "Open Projects Browser",
+                            tint = ElectricBlueBright,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Projects",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                // Manual Save & Live Autosave Feedback Pill
+                val (saveLabel, saveColor, saveBg) = when (saveState.status) {
+                    ProjectSaveStatus.SAVING -> Triple("Saving…", ElectricBlueBright, ElectricBlueContainer)
+                    ProjectSaveStatus.SAVED -> Triple("Saved", StatusSupported, StatusSupportedBg)
+                    ProjectSaveStatus.UNSAVED_CHANGES -> Triple("Save*", StatusUnverified, StatusUnverifiedBg)
+                    ProjectSaveStatus.ERROR -> Triple("Retry", StatusUnsupported, StatusUnsupportedBg)
+                    ProjectSaveStatus.IDLE -> Triple("Save", StudioTextSecondary, StudioNavyContainer)
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = saveState.status != ProjectSaveStatus.SAVING, onClick = onSaveProjectNow)
+                        .testTag("arrangement_save_button"),
+                    color = saveBg,
+                    border = BorderStroke(1.dp, saveColor.copy(alpha = 0.5f)),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Save,
+                            contentDescription = "Save arrangement project",
+                            tint = saveColor,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = saveLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = saveColor,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                val statusPillBg = when (playbackState.status) {
+                    ArrangementPlaybackStatus.PLAYING -> StatusSupportedBg
+                    ArrangementPlaybackStatus.ERROR -> StatusUnsupportedBg
+                    else -> VividVioletContainer
+                }
+                val statusPillColor = when (playbackState.status) {
+                    ArrangementPlaybackStatus.PLAYING -> StatusSupported
+                    ArrangementPlaybackStatus.ERROR -> StatusUnsupported
+                    else -> VividVioletBright
+                }
+                val statusPillText = when (playbackState.status) {
+                    ArrangementPlaybackStatus.PLAYING -> "LIVE · ${playbackState.activeClipCount}"
+                    ArrangementPlaybackStatus.PAUSED -> "PAUSED"
+                    ArrangementPlaybackStatus.ERROR -> "ERR"
+                    else -> "READY"
+                }
+
+                Surface(
+                    color = statusPillBg,
+                    border = BorderStroke(1.dp, statusPillColor.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = statusPillText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusPillColor,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
             }
         }
 
-        // Phase 3.4 Shared Multi-Clip Transport Strip (Play/Pause, Stop, Restart, Live Time & Status)
+        // Phase 3.4 & 3.5 Shared Multi-Clip Global Transport Strip (Play/Pause, Stop, Restart, Live Scrub & Time)
         ArrangementTransportBar(
             playbackState = playbackState,
             playheadBeat = state.playheadBeat,
             onTogglePlayPause = onTogglePlayPause,
             onStopPlayback = onStopPlayback,
-            onRestartPlayback = onRestartPlayback
+            onRestartPlayback = {
+                autoFollowPlayhead = true
+                onRestartPlayback()
+            },
+            onSeekToMs = onSeekToMs
         )
 
-        // Toolbar (Import WAVs, Horizontal Zoom, Fit, Reset, Snap, Bars, + Track, Library)
+        // Toolbar (Import WAVs, Horizontal Zoom, Fit, Reset, Follow, Snap, Bars, + Track, Library)
         ArrangementToolbar(
             viewport = state.viewport,
             snapMode = state.snapMode,
@@ -358,7 +488,11 @@ fun ArrangementScreen(
             onSnapModeChange = onSetSnapMode,
             onTotalBarsChange = onSetTotalBars,
             onAddTrack = onAddTrack,
-            onOpenLibraryPicker = { showLibraryPickerDialog = true }
+            onOpenLibraryPicker = { showLibraryPickerDialog = true },
+            autoFollowPlayhead = autoFollowPlayhead,
+            onToggleAutoFollow = { autoFollowPlayhead = !autoFollowPlayhead },
+            timeSignatureLabel = state.timeSignatureLabel,
+            onTimeSignatureChange = onSetTimeSignature
         )
 
         if (state.isImportingWavs) {
@@ -375,6 +509,81 @@ fun ArrangementScreen(
                 feedback = feedback,
                 onDismiss = onDismissImportFeedback
             )
+        }
+
+        // Phase 3.6 Missing / Revoked SAF Audio File Warning & Relink Banner
+        val firstMissingClip = remember(state.clips) {
+            state.clips.firstOrNull { !it.isSourceAccessible }
+        }
+        if (state.missingSourceClipCount > 0 && firstMissingClip != null) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("arrangement_missing_files_banner"),
+                color = StatusUnverifiedBg,
+                border = BorderStroke(1.dp, StatusUnverified.copy(alpha = 0.55f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = "Missing audio files warning",
+                            tint = StatusUnverified,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (state.missingSourceClipCount == 1) {
+                                "1 audio clip source is missing or revoked (${firstMissingClip.name})."
+                            } else {
+                                "${state.missingSourceClipCount} audio clips have missing or revoked source files."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .clickable { onRelinkClip(firstMissingClip.id) }
+                            .testTag("arrangement_banner_relink_button"),
+                        color = StatusUnverified.copy(alpha = 0.22f),
+                        border = BorderStroke(1.dp, StatusUnverified),
+                        shape = RoundedCornerShape(7.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Link,
+                                contentDescription = null,
+                                tint = StatusUnverified,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Relink WAV",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusUnverified,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // Ruler Row: Corner Track Column Header + Synchronized Bar/Beat Ruler
@@ -618,6 +827,11 @@ fun ArrangementScreen(
                                         //    (vertical drags left unconsumed for smooth track list scroll)
                                         if (abs(dxStep) > 2f && abs(dxStep) >= abs(dyStep) * 0.85f) {
                                             hasPannedTimeline = true
+                                            isUserTimelineGestureActive = true
+                                            if (latestPlaybackState.isPlaying) {
+                                                // Pause auto-follow when user manually pans away during playback
+                                                autoFollowPlayhead = false
+                                            }
                                             latestOnUpdateViewport { vp ->
                                                 ArrangementTimelineMath.panHorizontal(
                                                     viewport = vp,
@@ -632,6 +846,7 @@ fun ArrangementScreen(
                                         }
                                     }
                                 }
+                                isUserTimelineGestureActive = false
 
                                 // Gesture release: commit clip move OR perform clean tap action
                                 val pendingPreview = activeDragPreview
@@ -933,7 +1148,8 @@ fun ArrangementScreen(
             onNudgeLeft = { onNudgeSelectedClip(-nudgeDelta) },
             onNudgeRight = { onNudgeSelectedClip(nudgeDelta) },
             onDuplicateSelectedClip = onDuplicateSelectedClip,
-            onDeleteSelectedClip = onDeleteSelectedClip
+            onDeleteSelectedClip = onDeleteSelectedClip,
+            onRelinkSelectedClip = onRelinkClip
         )
     }
 
@@ -960,115 +1176,161 @@ private fun ArrangementTransportBar(
     playheadBeat: Double,
     onTogglePlayPause: () -> Unit,
     onStopPlayback: () -> Unit,
-    onRestartPlayback: () -> Unit
+    onRestartPlayback: () -> Unit,
+    onSeekToMs: (Long) -> Unit
 ) {
     val isPlaying = playbackState.isPlaying
-    Row(
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(0f) }
+
+    val durationMs = playbackState.durationMs.coerceAtLeast(0L)
+    val liveFraction = if (durationMs > 0L) {
+        (playbackState.positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val displayFraction = if (isScrubbing) scrubFraction else liveFraction
+    val displayPosMs = if (isScrubbing && durationMs > 0L) {
+        (scrubFraction * durationMs).roundToLong().coerceIn(0L, durationMs)
+    } else {
+        playbackState.positionMs
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(StudioNavyDeep)
             .border(0.5.dp, StudioBorderSubtle)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Play / Pause Primary Transport Button
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onTogglePlayPause)
-                    .testTag("arrangement_play_pause_button"),
-                color = if (isPlaying) StatusSupported else ElectricBlue,
-                shape = RoundedCornerShape(10.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                // Play / Pause Primary Transport Button
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onTogglePlayPause)
+                        .testTag("arrangement_play_pause_button"),
+                    color = if (isPlaying) StatusSupported else ElectricBlue,
+                    shape = RoundedCornerShape(10.dp)
                 ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause arrangement playback" else "Play arrangement",
-                        tint = StudioObsidian,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = if (isPlaying) "Pause" else "Play",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = StudioObsidian,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (isPlaying) "Pause arrangement playback" else "Play arrangement",
+                            tint = StudioObsidian,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (isPlaying) "Pause" else "Play",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = StudioObsidian,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                // Stop Button
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onStopPlayback)
+                        .testTag("arrangement_stop_button"),
+                    color = StudioNavyContainer,
+                    border = BorderStroke(1.dp, StudioBorderStrong),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = "Stop arrangement playback",
+                            tint = StudioTextPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                // Restart Button
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onRestartPlayback)
+                        .testTag("arrangement_restart_button"),
+                    color = StudioNavyContainer,
+                    border = BorderStroke(1.dp, StudioBorderStrong),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Replay,
+                            contentDescription = "Restart arrangement from beginning",
+                            tint = ElectricBlueBright,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
 
-            // Stop Button
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onStopPlayback)
-                    .testTag("arrangement_stop_button"),
-                color = StudioNavyContainer,
-                border = BorderStroke(1.dp, StudioBorderStrong),
-                shape = RoundedCornerShape(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Stop,
-                        contentDescription = "Stop arrangement playback",
-                        tint = StudioTextPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-
-            // Restart Button
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onRestartPlayback)
-                    .testTag("arrangement_restart_button"),
-                color = StudioNavyContainer,
-                border = BorderStroke(1.dp, StudioBorderStrong),
-                shape = RoundedCornerShape(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Replay,
-                        contentDescription = "Restart arrangement from beginning",
-                        tint = ElectricBlueBright,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = "${formatArrangementTime(displayPosMs)} / ${formatArrangementTime(durationMs)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isPlaying) StatusSupported else StudioTextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                Text(
+                    text = playbackState.errorMessage
+                        ?: "${ArrangementTimelineMath.formatBarBeat(playheadBeat)} · ${
+                            String.format(Locale.US, "%.1f kHz", playbackState.outputSampleRate / 1000.0)
+                        }",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (playbackState.errorMessage != null) StatusUnsupported else StudioTextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
-        Column(horizontalAlignment = Alignment.End) {
-            Text(
-                text = "${formatArrangementTime(playbackState.positionMs)} / ${formatArrangementTime(playbackState.durationMs)}",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (isPlaying) StatusSupported else StudioTextPrimary,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
-            )
-            Text(
-                text = playbackState.errorMessage
-                    ?: "${ArrangementTimelineMath.formatBarBeat(playheadBeat)} · ${
-                        String.format(Locale.US, "%.1f kHz", playbackState.outputSampleRate / 1000.0)
-                    }",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (playbackState.errorMessage != null) StatusUnsupported else StudioTextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+        if (durationMs > 0L) {
+            Slider(
+                value = displayFraction.coerceIn(0f, 1f),
+                onValueChange = { frac ->
+                    isScrubbing = true
+                    scrubFraction = frac.coerceIn(0f, 1f)
+                },
+                onValueChangeFinished = {
+                    val targetMs = (scrubFraction * durationMs).roundToLong().coerceIn(0L, durationMs)
+                    isScrubbing = false
+                    onSeekToMs(targetMs)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(24.dp)
+                    .padding(top = 2.dp)
+                    .testTag("arrangement_seek_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = if (isPlaying) StatusSupported else ElectricBlueBright,
+                    activeTrackColor = if (isPlaying) StatusSupported else ElectricBlue,
+                    inactiveTrackColor = StudioBorderStrong
+                )
             )
         }
     }

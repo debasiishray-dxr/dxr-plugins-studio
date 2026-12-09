@@ -31,6 +31,8 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Warning
@@ -128,10 +130,15 @@ fun ArrangementToolbar(
     onTotalBarsChange: (Int) -> Unit,
     onAddTrack: () -> Unit,
     onOpenLibraryPicker: () -> Unit,
+    autoFollowPlayhead: Boolean = true,
+    onToggleAutoFollow: () -> Unit = {},
+    timeSignatureLabel: String = "4/4",
+    onTimeSignatureChange: (Int, Int) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     var snapMenuExpanded by remember { mutableStateOf(false) }
     var barsMenuExpanded by remember { mutableStateOf(false) }
+    var timeSigMenuExpanded by remember { mutableStateOf(false) }
 
     Row(
         modifier = modifier
@@ -210,6 +217,16 @@ fun ArrangementToolbar(
             testTag = "arrangement_reset_zoom"
         )
 
+        // Playhead Auto-Follow Toggle
+        ToolbarChipButton(
+            label = if (autoFollowPlayhead) "Follow ON" else "Follow",
+            icon = Icons.Filled.MyLocation,
+            accentColor = if (autoFollowPlayhead) StatusSupported else StudioTextSecondary,
+            containerColor = if (autoFollowPlayhead) StatusSupported.copy(alpha = 0.16f) else StudioNavyContainer,
+            onClick = onToggleAutoFollow,
+            testTag = "arrangement_follow_toggle"
+        )
+
         // Snap-to-grid selector
         Box {
             ToolbarChipButton(
@@ -264,6 +281,37 @@ fun ArrangementToolbar(
                         onClick = {
                             barsMenuExpanded = false
                             onTotalBarsChange(bars)
+                        }
+                    )
+                }
+            }
+        }
+
+        // Time signature selector
+        Box {
+            ToolbarChipButton(
+                label = timeSignatureLabel,
+                icon = null,
+                accentColor = VividVioletBright,
+                onClick = { timeSigMenuExpanded = true },
+                testTag = "arrangement_time_sig_selector"
+            )
+            DropdownMenu(
+                expanded = timeSigMenuExpanded,
+                onDismissRequest = { timeSigMenuExpanded = false }
+            ) {
+                listOf(4 to 4, 3 to 4, 6 to 8).forEach { (num, den) ->
+                    val label = "$num/$den"
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "$label${if (label == timeSignatureLabel) " ✓" else ""}",
+                                color = if (label == timeSignatureLabel) ElectricBlueBright else StudioTextPrimary
+                            )
+                        },
+                        onClick = {
+                            timeSigMenuExpanded = false
+                            onTimeSignatureChange(num, den)
                         }
                     )
                 }
@@ -1017,6 +1065,7 @@ fun ArrangementSelectedClipBar(
     onNudgeRight: () -> Unit,
     onDuplicateSelectedClip: () -> Unit,
     onDeleteSelectedClip: () -> Unit,
+    onRelinkSelectedClip: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -1089,6 +1138,36 @@ fun ArrangementSelectedClipBar(
                             tint = ElectricBlueBright,
                             modifier = Modifier.size(20.dp)
                         )
+                    }
+                    if (!selectedClip.isSourceAccessible) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onRelinkSelectedClip(selectedClip.id) }
+                                .testTag("arrangement_relink_clip_button"),
+                            color = StatusUnverified.copy(alpha = 0.2f),
+                            border = BorderStroke(1.dp, StatusUnverified.copy(alpha = 0.75f)),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Link,
+                                    contentDescription = "Relink missing audio file",
+                                    tint = StatusUnverified,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Relink",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StatusUnverified,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
                     Surface(
                         modifier = Modifier

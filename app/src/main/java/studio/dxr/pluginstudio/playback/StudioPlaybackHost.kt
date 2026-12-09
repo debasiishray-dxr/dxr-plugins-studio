@@ -76,6 +76,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
 
     // One-time initialization flags stored at process scope so Activity recreation restores live state
     @Volatile var hasInitializedProjects: Boolean = false
+    @Volatile var hasInitializedArrangementProject: Boolean = false
     @Volatile var hasInitializedDefaultWav: Boolean = false
     @Volatile var hasAppliedPersistedOctave: Boolean = false
 
@@ -217,6 +218,26 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         initialValue = BackgroundPlaybackState()
     )
 
+    val globalTransportState: StateFlow<GlobalTransportState> = combine(
+        arrangementPlaybackEngine.playbackState,
+        arrangementController.state,
+        wavPlayer.playbackState,
+        midiWorkspaceEngine.state,
+        playbackSessionState
+    ) { arrPlayback, arrState, wav, midi, session ->
+        GlobalTransportMath.projectGlobalTransportState(
+            arrangementPlayback = arrPlayback,
+            arrangementState = arrState,
+            wavState = wav,
+            midiState = midi,
+            sessionState = session
+        )
+    }.stateIn(
+        scope = hostScope,
+        started = SharingStarted.Eagerly,
+        initialValue = GlobalTransportState()
+    )
+
     init {
         midiController.start()
         syncInstrumentToEngine()
@@ -238,12 +259,18 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         }
 
         // Sync authoritative audio playback clock back to the Arrangement timeline playhead
+        // across all engine transitions (playing, paused, stopped, completed, external seek)
         hostScope.launch {
             arrangementPlaybackEngine.playbackState.collect { st ->
-                if (st.status == ArrangementPlaybackStatus.PLAYING ||
-                    st.status == ArrangementPlaybackStatus.COMPLETED
-                ) {
-                    arrangementController.setPlayheadBeat(st.positionBeat, applySnap = false)
+                when (st.status) {
+                    ArrangementPlaybackStatus.PLAYING,
+                    ArrangementPlaybackStatus.PAUSED,
+                    ArrangementPlaybackStatus.STOPPED,
+                    ArrangementPlaybackStatus.COMPLETED -> {
+                        arrangementController.setPlayheadBeat(st.positionBeat, applySnap = false)
+                    }
+                    ArrangementPlaybackStatus.IDLE,
+                    ArrangementPlaybackStatus.ERROR -> Unit
                 }
             }
         }
@@ -575,28 +602,115 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     }
 
     /**
-     * Centralized seek entrypoint shared by the app UI and Android MediaSession.
-     * Routes cleanly to either the active [ArrangementPlaybackEngine] or [WavAudioPlayerController]
+     * Synchronizes project tempo across both the MIDI workspace and the Audio Arrangement
+     * timeline so both views share identical musical timing.
+     */
+    fun syncProjectBpm(bpm: Int) {
+        val clamped = bpm.coerceIn(40, 240)
+        midiWorkspaceEngine.setBpm(clamped)
+        arrangementController.setBpm(clamped)
+    }
+
+    // --- Phase 3.5 Unified Global Transport Actions (Shared Across All Screens & Service) ---
+
+    fun toggleGlobalTransportPlayPause() {
+        val current = globalTransportState.value
+        when {
+            current.activeSource == PlaybackSource.WAV && (current.isPlaying || current.isPaused) -> {
+                if (current.isPlaying) {
+                    wavPlayer.pause(reason = "Paused from transport")
+                } else {
+                    resumeWavFromUi()
+                }
+            }
+            current.activeSource == PlaybackSource.MIDI_SEQUENCER && current.isPlaying -> {
+                toggleMidiPlaybackFromUi()
+            }
+            else -> {
+                toggleArrangementPlayPauseFromUi()
+            }
+        }
+    }
+
+    fun playGlobalTransport() {
+        val current = globalTransportState.value
+        when {
+            current.activeSource == PlaybackSource.WAV && current.isPaused -> resumeWavFromUi()
+            current.activeSource == PlaybackSource.WAV && current.isPlaying -> Unit
+            current.activeSource == PlaybackSource.MIDI_SEQUENCER && current.isPlaying -> Unit
+            else -> playArrangementFromUi()
+        }
+    }
+
+    fun pauseGlobalTransport() {
+        val current = globalTransportState.value
+        when (current.activeSource) {
+            PlaybackSource.ARRANGEMENT -> pauseArrangementFromUi()
+            PlaybackSource.WAV -> wavPlayer.pause(reason = "Paused from transport")
+            PlaybackSource.MIDI_SEQUENCER -> midiWorkspaceEngine.pausePlayback()
+            else -> pauseArrangementFromUi()
+        }
+    }
+
+    fun stopGlobalTransport() {
+        val current = globalTransportState.value
+        when (current.activeSource) {
+            PlaybackSource.WAV -> stopWavFromUi()
+            PlaybackSource.MIDI_SEQUENCER -> {
+                midiWorkspaceEngine.stopPlayback()
+                if (!arrangementPlaybackEngine.playbackState.value.isPlaying &&
+                    wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING &&
+                    !instrumentSessionRequested
+                ) {
+                    _controlFlags.update { it.copy(lastActiveSource = PlaybackSource.NONE) }
+                    DxrPlaybackService.stopIfIdle(appContext)
+                }
+            }
+            else -> stopArrangementFromUi()
+        }
+    }
+
+    fun restartGlobalTransport() {
+        val current = globalTransportState.value
+        when {
+            current.activeSource == PlaybackSource.WAV && wavPlayer.playbackState.value.uriString != null -> {
+                wavPlayer.seekTo(0L)
+                if (wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING) {
+                    resumeWavFromUi()
+                }
+            }
+            else -> restartArrangementFromUi()
+        }
+    }
+
+    /**
+     * Centralized seek entrypoint shared by all studio screens and Android MediaSession.
+     * Routes cleanly to either [ArrangementPlaybackEngine] or [WavAudioPlayerController]
      * without creating duplicate engines or restarting the foreground service.
      */
     fun seekTo(positionMs: Long) {
         val activeSource = playbackSessionState.value.activeSource
         val arr = arrangementPlaybackEngine.playbackState.value
-        if (activeSource == PlaybackSource.ARRANGEMENT ||
-            (arr.isActiveOrPaused && wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING)
-        ) {
+        val wav = wavPlayer.playbackState.value
+        val wavIsActiveOrPaused = wav.status == WavPlaybackStatus.PLAYING ||
+            (wav.status == WavPlaybackStatus.PAUSED && wav.uriString != null)
+
+        val routeToArrangement = activeSource == PlaybackSource.ARRANGEMENT ||
+            arr.isActiveOrPaused ||
+            (!wavIsActiveOrPaused && arr.durationMs > 0L)
+
+        if (routeToArrangement) {
             if (arr.durationMs <= 0L) return
-            val clamped = WavAudioPlayerController.clampSeekPositionMs(positionMs, arr.durationMs)
+            val clamped = GlobalTransportMath.clampSeekPositionMs(positionMs, arr.durationMs)
             arrangementPlaybackEngine.seekToMs(clamped)
             val newBeat = arrangementPlaybackEngine.playbackState.value.positionBeat
             arrangementController.setPlayheadBeat(newBeat, applySnap = false)
             return
         }
 
-        val wav = wavPlayer.playbackState.value
         if (wav.uriString == null || wav.durationMs <= 0L) return
         if (wav.status == WavPlaybackStatus.LOADING || wav.status == WavPlaybackStatus.ERROR) return
-        val clamped = WavAudioPlayerController.clampSeekPositionMs(positionMs, wav.durationMs)
+        val clamped = GlobalTransportMath.clampSeekPositionMs(positionMs, wav.durationMs)
         wavPlayer.seekTo(clamped)
     }
 

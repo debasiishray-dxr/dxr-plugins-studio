@@ -106,6 +106,24 @@ class DxrPlaybackService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    /**
+     * Reconciles foreground status, MediaSession playback state, and notification visuals
+     * immediately upon Activity reconnection so no stale transport state is ever shown.
+     */
+    fun syncTransportStateNow() {
+        val current = playbackHost.playbackSessionState.value
+        playbackHost.setForegroundServiceRunning(isInForeground)
+        updateMediaSession(current, force = true)
+        if (current.isPlaying && !isInForeground) {
+            promoteToForeground(current)
+        } else if (current.isPaused && current.isSessionActive) {
+            try {
+                notificationManager.notify(NOTIFICATION_ID, buildMediaNotification(current))
+            } catch (_: SecurityException) {
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START_FOREGROUND
         val startedViaForegroundApi = intent?.getBooleanExtra(EXTRA_STARTED_AS_FOREGROUND, false) == true ||
@@ -205,10 +223,11 @@ class DxrPlaybackService : Service() {
                 override fun onSeekTo(pos: Long) {
                     val current = playbackHost.playbackSessionState.value
                     if (!current.isSeekable) return
-                    val clamped = WavAudioPlayerController.clampSeekPositionMs(pos, current.durationMs)
+                    val clamped = GlobalTransportMath.clampSeekPositionMs(pos, current.durationMs)
                     playbackHost.seekTo(clamped)
+                    val refreshed = playbackHost.playbackSessionState.value
                     // Immediately reflect sought position to Android SystemUI scrubber without restarting service
-                    updateMediaSession(current.copy(positionMs = clamped), force = true)
+                    updateMediaSession(refreshed.copy(positionMs = clamped), force = true)
                 }
             })
             isActive = true

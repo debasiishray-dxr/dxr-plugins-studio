@@ -27,6 +27,7 @@ class StudioPreferences(private val context: Context) {
         val SHOW_KEY_LABELS = booleanPreferencesKey("show_key_labels")
         val PAUSE_IN_BACKGROUND = booleanPreferencesKey("pause_in_background")
         val RECENT_INSTRUMENTS = stringPreferencesKey("recent_instruments")
+        val LAST_OPENED_PROJECT_ID = stringPreferencesKey("last_opened_project_id")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
@@ -49,6 +50,10 @@ class StudioPreferences(private val context: Context) {
         } else {
             raw.split(",").filter { it.isNotBlank() }
         }
+    }
+
+    val lastOpenedProjectIdFlow: Flow<String?> = context.studioDataStore.data.map { prefs ->
+        prefs[Keys.LAST_OPENED_PROJECT_ID]?.takeIf { it.isNotBlank() }
     }
 
     suspend fun updateMasterVolume(volume: Float) {
@@ -89,6 +94,16 @@ class StudioPreferences(private val context: Context) {
                 ?: listOf("dxr_grand_ep", "nova_poly_pad", "pulse_pluck", "dxr_wav_sampler")
             val updated = (listOf(instrumentId) + current.filter { it != instrumentId }).take(5)
             prefs[Keys.RECENT_INSTRUMENTS] = updated.joinToString(",")
+        }
+    }
+
+    suspend fun updateLastOpenedProjectId(projectId: String?) {
+        context.studioDataStore.edit { prefs ->
+            if (projectId.isNullOrBlank()) {
+                prefs.remove(Keys.LAST_OPENED_PROJECT_ID)
+            } else {
+                prefs[Keys.LAST_OPENED_PROJECT_ID] = projectId
+            }
         }
     }
 }

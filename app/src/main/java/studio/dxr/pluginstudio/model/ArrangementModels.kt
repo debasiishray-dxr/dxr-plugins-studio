@@ -177,9 +177,13 @@ data class ArrangementViewport(
 }
 
 data class ArrangementState(
+    val projectId: String? = null,
     val projectName: String = "DXR Arrangement",
+    val createdAtMs: Long = 0L,
+    val lastModifiedAtMs: Long = 0L,
     val bpm: Int = 120,
     val beatsPerBar: Int = 4,
+    val beatUnit: Int = 4,
     val totalBars: Int = 16,
     val tracks: List<ArrangementTrack> = emptyList(),
     val clips: List<ArrangementClip> = emptyList(),
@@ -195,6 +199,9 @@ data class ArrangementState(
     val safeBeatsPerBar: Int
         get() = beatsPerBar.coerceIn(2, 12)
 
+    val timeSignatureLabel: String
+        get() = "$safeBeatsPerBar/$beatUnit"
+
     val totalBeats: Double
         get() = totalBars.coerceAtLeast(4) * safeBeatsPerBar.toDouble()
 
@@ -206,6 +213,9 @@ data class ArrangementState(
 
     val hasAnySoloedTrack: Boolean
         get() = tracks.any { it.isSoloed }
+
+    val missingSourceClipCount: Int
+        get() = clips.count { it.sourceUri != null && !it.isSourceAccessible }
 
     fun isTrackAudible(track: ArrangementTrack): Boolean {
         if (track.isMuted) return false

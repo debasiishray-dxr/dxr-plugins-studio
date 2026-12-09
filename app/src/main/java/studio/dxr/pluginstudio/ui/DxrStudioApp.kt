@@ -12,10 +12,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
@@ -58,12 +60,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import studio.dxr.pluginstudio.data.PluginEntity
 import studio.dxr.pluginstudio.model.AppDestination
+import studio.dxr.pluginstudio.playback.PlaybackSource
+import studio.dxr.pluginstudio.ui.components.GlobalTransportBar
 import studio.dxr.pluginstudio.ui.screens.ArrangementScreen
 import studio.dxr.pluginstudio.ui.screens.HomeScreen
 import studio.dxr.pluginstudio.ui.screens.InstrumentsScreen
 import studio.dxr.pluginstudio.ui.screens.MidiStudioScreen
 import studio.dxr.pluginstudio.ui.screens.MixerScreen
 import studio.dxr.pluginstudio.ui.screens.PluginsScreen
+import studio.dxr.pluginstudio.ui.screens.ProjectBrowserScreen
 import studio.dxr.pluginstudio.ui.screens.SettingsScreen
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -93,6 +98,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     var currentDestination by rememberSaveable { mutableStateOf(AppDestination.HOME) }
     var previousNonMixerDestination by rememberSaveable { mutableStateOf(AppDestination.HOME) }
     var pendingExportSourceWav by remember { mutableStateOf<PluginEntity?>(null) }
+    var pendingRelinkClipId by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val engineState by viewModel.engineState.collectAsStateWithLifecycle()
@@ -116,12 +122,15 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     val midiState by viewModel.midiState.collectAsStateWithLifecycle()
     val arrangementState by viewModel.arrangementState.collectAsStateWithLifecycle()
     val arrangementPlaybackState by viewModel.arrangementPlaybackState.collectAsStateWithLifecycle()
+    val arrangementProjects by viewModel.arrangementProjects.collectAsStateWithLifecycle()
+    val projectSaveState by viewModel.projectSaveState.collectAsStateWithLifecycle()
     val activeNotes by viewModel.activePressedNotes.collectAsStateWithLifecycle()
     val midiSupported by viewModel.midiSupported.collectAsStateWithLifecycle()
     val midiDevices by viewModel.midiDevices.collectAsStateWithLifecycle()
     val lastMidiActivity by viewModel.lastMidiActivity.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val playbackSessionState by viewModel.playbackSessionState.collectAsStateWithLifecycle()
+    val globalTransportState by viewModel.globalTransportState.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
 
@@ -157,11 +166,15 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
         }
     }
 
-    // Back press on Mixer/Arrangement returns to previous primary tab; on other tabs returns to Home
+    // Back press on Mixer/Arrangement/Projects returns to previous primary tab; on other tabs returns to Home
     BackHandler(enabled = currentDestination != AppDestination.HOME) {
+        if (currentDestination == AppDestination.ARRANGEMENT) {
+            viewModel.flushPendingArrangementSave()
+        }
         currentDestination = if (
             currentDestination == AppDestination.MIXER ||
-            currentDestination == AppDestination.ARRANGEMENT
+            currentDestination == AppDestination.ARRANGEMENT ||
+            currentDestination == AppDestination.PROJECTS
         ) {
             previousNonMixerDestination
         } else {
@@ -169,18 +182,47 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
         }
     }
 
+    fun navigateToTab(destination: AppDestination) {
+        if (currentDestination == AppDestination.ARRANGEMENT && destination != AppDestination.ARRANGEMENT) {
+            viewModel.flushPendingArrangementSave()
+        }
+        currentDestination = destination
+    }
+
     fun openMixer() {
-        if (currentDestination != AppDestination.MIXER && currentDestination != AppDestination.ARRANGEMENT) {
+        if (currentDestination == AppDestination.ARRANGEMENT) {
+            viewModel.flushPendingArrangementSave()
+        }
+        if (currentDestination != AppDestination.MIXER &&
+            currentDestination != AppDestination.ARRANGEMENT &&
+            currentDestination != AppDestination.PROJECTS
+        ) {
             previousNonMixerDestination = currentDestination
         }
         currentDestination = AppDestination.MIXER
     }
 
     fun openArrangement() {
-        if (currentDestination != AppDestination.ARRANGEMENT && currentDestination != AppDestination.MIXER) {
+        if (currentDestination != AppDestination.ARRANGEMENT &&
+            currentDestination != AppDestination.MIXER &&
+            currentDestination != AppDestination.PROJECTS
+        ) {
             previousNonMixerDestination = currentDestination
         }
         currentDestination = AppDestination.ARRANGEMENT
+    }
+
+    fun openProjects() {
+        if (currentDestination == AppDestination.ARRANGEMENT) {
+            viewModel.flushPendingArrangementSave()
+        }
+        if (currentDestination != AppDestination.ARRANGEMENT &&
+            currentDestination != AppDestination.MIXER &&
+            currentDestination != AppDestination.PROJECTS
+        ) {
+            previousNonMixerDestination = currentDestination
+        }
+        currentDestination = AppDestination.PROJECTS
     }
 
     // SAF launcher for importing one or multiple WAV files directly into the Audio Arrangement
@@ -189,6 +231,17 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.importArrangementWavUris(uris)
+        }
+    }
+
+    // SAF launcher for relinking a missing or revoked WAV clip source file
+    val relinkWavLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val clipId = pendingRelinkClipId
+        pendingRelinkClipId = null
+        if (uri != null && clipId != null) {
+            viewModel.relinkArrangementClip(clipId, uri)
         }
     }
 
@@ -250,6 +303,14 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
             .background(StudioObsidian)
     ) {
         val useNavigationRail = maxWidth >= 720.dp
+        val showGlobalTransportBar = currentDestination != AppDestination.ARRANGEMENT && (
+            globalTransportState.hasArrangementClips ||
+                globalTransportState.isPlaying ||
+                globalTransportState.isPaused ||
+                globalTransportState.activeSource != PlaybackSource.NONE ||
+                currentDestination == AppDestination.MIDI_STUDIO ||
+                currentDestination == AppDestination.MIXER
+            )
 
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -258,37 +319,49 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
                 if (!useNavigationRail) {
-                    NavigationBar(
-                        containerColor = StudioNavyDeep,
-                        tonalElevation = 0.dp
-                    ) {
-                        StudioNavTabs.forEach { tab ->
-                            val selected = currentDestination == tab.destination
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { currentDestination = tab.destination },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = tab.label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1
-                                    )
-                                },
-                                modifier = Modifier.testTag("nav_${tab.destination.route}"),
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = ElectricBlueBright,
-                                    selectedTextColor = ElectricBlueBright,
-                                    indicatorColor = ElectricBlueContainer,
-                                    unselectedIconColor = StudioTextSecondary,
-                                    unselectedTextColor = StudioTextSecondary
-                                )
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (showGlobalTransportBar) {
+                            GlobalTransportBar(
+                                state = globalTransportState,
+                                onTogglePlayPause = { viewModel.toggleGlobalTransportPlayPause() },
+                                onStop = { viewModel.stopGlobalTransport() },
+                                onRestart = { viewModel.restartGlobalTransport() },
+                                onSeekToMs = { viewModel.seekGlobalTransportToMs(it) },
+                                onOpenArrangement = { openArrangement() }
                             )
+                        }
+                        NavigationBar(
+                            containerColor = StudioNavyDeep,
+                            tonalElevation = 0.dp
+                        ) {
+                            StudioNavTabs.forEach { tab ->
+                                val selected = currentDestination == tab.destination
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { navigateToTab(tab.destination) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = tab.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("nav_${tab.destination.route}"),
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = ElectricBlueBright,
+                                        selectedTextColor = ElectricBlueBright,
+                                        indicatorColor = ElectricBlueContainer,
+                                        unselectedIconColor = StudioTextSecondary,
+                                        unselectedTextColor = StudioTextSecondary
+                                    )
+                                )
+                            }
                         }
                     }
                 }
@@ -310,7 +383,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             val selected = currentDestination == tab.destination
                             NavigationRailItem(
                                 selected = selected,
-                                onClick = { currentDestination = tab.destination },
+                                onClick = { navigateToTab(tab.destination) },
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -337,12 +410,19 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                     )
                 }
 
-                Crossfade(
-                    targetState = currentDestination,
-                    animationSpec = tween(durationMillis = 180),
-                    label = "studio_section_crossfade",
-                    modifier = Modifier.weight(1f)
-                ) { destination ->
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                ) {
+                    Crossfade(
+                        targetState = currentDestination,
+                        animationSpec = tween(durationMillis = 180),
+                        label = "studio_section_crossfade",
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) { destination ->
                     when (destination) {
                         AppDestination.HOME -> HomeScreen(
                             engineState = engineState,
@@ -370,7 +450,9 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onToggleWavPlayPause = { viewModel.toggleWavPlayPause() },
                             onStopWavPlayback = { viewModel.stopWavPlayback() },
                             onSeekWavTo = { viewModel.seekWavTo(it) },
-                            onWavVolumeChange = { viewModel.setWavPlayerVolume(it) }
+                            onWavVolumeChange = { viewModel.setWavPlayerVolume(it) },
+                            arrangementProjectCount = arrangementProjects.size,
+                            onOpenProjects = { openProjects() }
                         )
 
                         AppDestination.PLUGINS -> PluginsScreen(
@@ -489,10 +571,14 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             state = arrangementState,
                             playbackState = arrangementPlaybackState,
                             playableWavs = playableWavs,
-                            onBackClick = { currentDestination = previousNonMixerDestination },
+                            onBackClick = {
+                                viewModel.flushPendingArrangementSave()
+                                currentDestination = previousNonMixerDestination
+                            },
                             onTogglePlayPause = { viewModel.toggleArrangementPlayPause() },
                             onStopPlayback = { viewModel.stopArrangementPlayback() },
                             onRestartPlayback = { viewModel.restartArrangementPlayback() },
+                            onSeekToMs = { viewModel.seekGlobalTransportToMs(it) },
                             onImportWavsClick = {
                                 arrangementWavImportLauncher.launch(
                                     arrayOf("audio/wav", "audio/x-wav", "audio/*", "*/*")
@@ -518,7 +604,42 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onSetPlayheadBeat = { viewModel.setArrangementPlayheadBeat(it) },
                             onSetSnapMode = { viewModel.setArrangementSnapMode(it) },
                             onSetTotalBars = { viewModel.setArrangementTotalBars(it) },
-                            onUpdateViewport = { viewModel.updateArrangementViewport(it) }
+                            onUpdateViewport = { viewModel.updateArrangementViewport(it) },
+                            saveState = projectSaveState,
+                            onSaveProjectNow = { viewModel.saveCurrentArrangementProjectNow() },
+                            onOpenProjectsBrowser = { openProjects() },
+                            onSetTimeSignature = { bpb, unit ->
+                                viewModel.updateArrangementTimeSignature(bpb, unit)
+                            },
+                            onRelinkClip = { clipId ->
+                                pendingRelinkClipId = clipId
+                                relinkWavLauncher.launch(
+                                    arrayOf("audio/wav", "audio/x-wav", "audio/*", "*/*")
+                                )
+                            }
+                        )
+
+                        AppDestination.PROJECTS -> ProjectBrowserScreen(
+                            projects = arrangementProjects,
+                            activeProjectId = arrangementState.projectId,
+                            onBackClick = { currentDestination = previousNonMixerDestination },
+                            onCreateProject = { name, bpm, bpb, unit ->
+                                viewModel.createArrangementProject(name, bpm, bpb, unit)
+                                openArrangement()
+                            },
+                            onOpenProject = { projectId ->
+                                viewModel.openArrangementProject(projectId)
+                                openArrangement()
+                            },
+                            onRenameProject = { projectId, newName ->
+                                viewModel.renameArrangementProject(projectId, newName)
+                            },
+                            onDuplicateProject = { projectId ->
+                                viewModel.duplicateArrangementProject(projectId)
+                            },
+                            onDeleteProject = { projectId ->
+                                viewModel.deleteArrangementProject(projectId)
+                            }
                         )
 
                         AppDestination.MIXER -> MixerScreen(
@@ -564,6 +685,17 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onPauseInBackgroundChange = { viewModel.updatePauseInBackground(it) },
                             onRestartEngine = { viewModel.restartAudioEngine() },
                             onRefreshMidi = { viewModel.refreshMidiDevices() }
+                        )
+                    }
+                    }
+                    if (useNavigationRail && showGlobalTransportBar) {
+                        GlobalTransportBar(
+                            state = globalTransportState,
+                            onTogglePlayPause = { viewModel.toggleGlobalTransportPlayPause() },
+                            onStop = { viewModel.stopGlobalTransport() },
+                            onRestart = { viewModel.restartGlobalTransport() },
+                            onSeekToMs = { viewModel.seekGlobalTransportToMs(it) },
+                            onOpenArrangement = { openArrangement() }
                         )
                     }
                 }

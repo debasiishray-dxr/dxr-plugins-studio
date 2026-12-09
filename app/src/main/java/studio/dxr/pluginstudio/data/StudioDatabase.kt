@@ -121,14 +121,24 @@ interface MidiProjectDao {
 }
 
 @Database(
-    entities = [PluginEntity::class, PresetEntity::class, MidiProjectEntity::class],
-    version = 2,
+    entities = [
+        PluginEntity::class,
+        PresetEntity::class,
+        MidiProjectEntity::class,
+        ProjectEntity::class,
+        AudioTrackEntity::class,
+        AudioClipEntity::class
+    ],
+    version = 3,
     exportSchema = false
 )
 abstract class StudioDatabase : RoomDatabase() {
     abstract fun pluginDao(): PluginDao
     abstract fun presetDao(): PresetDao
     abstract fun midiProjectDao(): MidiProjectDao
+    abstract fun projectDao(): ProjectDao
+    abstract fun audioTrackDao(): AudioTrackDao
+    abstract fun audioClipDao(): AudioClipDao
 
     companion object {
         @Volatile private var INSTANCE: StudioDatabase? = null
@@ -142,6 +152,92 @@ abstract class StudioDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `projects` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `lastModifiedAt` INTEGER NOT NULL,
+                        `bpm` INTEGER NOT NULL,
+                        `beatsPerBar` INTEGER NOT NULL,
+                        `beatUnit` INTEGER NOT NULL,
+                        `totalBars` INTEGER NOT NULL,
+                        `sampleRate` INTEGER NOT NULL,
+                        `arrangementDurationMs` INTEGER NOT NULL,
+                        `snapModeName` TEXT NOT NULL,
+                        `viewportZoomX` REAL NOT NULL,
+                        `viewportScrollX` REAL NOT NULL,
+                        `schemaVersion` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_projects_lastModifiedAt` ON `projects` (`lastModifiedAt`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `audio_tracks` (
+                        `id` TEXT NOT NULL,
+                        `projectId` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `trackOrder` INTEGER NOT NULL,
+                        `isMuted` INTEGER NOT NULL,
+                        `isSoloed` INTEGER NOT NULL,
+                        `volume` REAL NOT NULL,
+                        `pan` REAL NOT NULL,
+                        `colorName` TEXT NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_audio_tracks_projectId` ON `audio_tracks` (`projectId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_audio_tracks_projectId_trackOrder` ON `audio_tracks` (`projectId`, `trackOrder`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `audio_clips` (
+                        `id` TEXT NOT NULL,
+                        `projectId` TEXT NOT NULL,
+                        `trackId` TEXT NOT NULL,
+                        `sourceUri` TEXT NOT NULL,
+                        `fileName` TEXT NOT NULL,
+                        `startBeat` REAL NOT NULL,
+                        `durationBeats` REAL NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `sampleRate` INTEGER,
+                        `channelCount` INTEGER,
+                        `bitDepth` INTEGER,
+                        `hasPersistablePermission` INTEGER NOT NULL,
+                        `waveformCacheKey` TEXT,
+                        `clipOrder` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`trackId`) REFERENCES `audio_tracks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_audio_clips_projectId` ON `audio_clips` (`projectId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_audio_clips_trackId` ON `audio_clips` (`trackId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_audio_clips_projectId_trackId_startBeat` ON `audio_clips` (`projectId`, `trackId`, `startBeat`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): StudioDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -149,7 +245,7 @@ abstract class StudioDatabase : RoomDatabase() {
                     StudioDatabase::class.java,
                     "dxr_plugin_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

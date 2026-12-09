@@ -7,15 +7,23 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackState
 import studio.dxr.pluginstudio.arrangement.ArrangementStateController
 import studio.dxr.pluginstudio.arrangement.ArrangementWavImporter
@@ -32,6 +40,11 @@ import studio.dxr.pluginstudio.audio.WavPlaybackStatus
 import studio.dxr.pluginstudio.data.MidiProjectEntity
 import studio.dxr.pluginstudio.data.PluginEntity
 import studio.dxr.pluginstudio.data.PresetEntity
+import studio.dxr.pluginstudio.data.ProjectPersistenceMapper
+import studio.dxr.pluginstudio.data.ProjectRepository
+import studio.dxr.pluginstudio.data.ProjectSaveStatus
+import studio.dxr.pluginstudio.data.ProjectSaveUiState
+import studio.dxr.pluginstudio.data.ProjectSummaryRow
 import studio.dxr.pluginstudio.data.StudioDatabase
 import studio.dxr.pluginstudio.data.StudioPreferences
 import studio.dxr.pluginstudio.data.StudioRepository
@@ -50,6 +63,7 @@ import studio.dxr.pluginstudio.model.MidiActivitySignal
 import studio.dxr.pluginstudio.model.MidiDeviceUiInfo
 import studio.dxr.pluginstudio.model.MidiNoteUtils
 import studio.dxr.pluginstudio.playback.BackgroundPlaybackState
+import studio.dxr.pluginstudio.playback.GlobalTransportState
 import studio.dxr.pluginstudio.playback.StudioPlaybackHost
 import studio.dxr.pluginstudio.model.ArrangementClip
 import studio.dxr.pluginstudio.model.ArrangementImportFeedback
@@ -106,6 +120,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val database = StudioDatabase.getInstance(appContext)
     private val preferences = StudioPreferences(appContext)
     private val repository = StudioRepository(appContext, database, preferences)
+    private val projectRepository = ProjectRepository(database)
 
     private val playbackHost = StudioPlaybackHost.getInstance(appContext)
 
@@ -118,6 +133,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val midiController: MidiDeviceController = playbackHost.midiController
 
     val playbackSessionState: StateFlow<BackgroundPlaybackState> = playbackHost.playbackSessionState
+    val globalTransportState: StateFlow<GlobalTransportState> = playbackHost.globalTransportState
 
     val engineState: StateFlow<AudioEngineState> = audioEngine.engineState
     val mixerConfig: StateFlow<AudioMixerConfig> = audioEngine.mixerConfig
@@ -125,13 +141,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val midiState: StateFlow<MidiWorkspaceState> = midiWorkspaceEngine.state
     val activePressedNotes: StateFlow<Set<Int>> = midiWorkspaceEngine.activeNotes
 
-    // Phase 3.1–3.4 Audio Arrangement state & shared multi-clip playback owned by StudioPlaybackHost
+    // Phase 3.1–3.6 Audio Arrangement state, Room persistence & shared multi-clip playback
     val arrangementController: ArrangementStateController = playbackHost.arrangementController
     val arrangementState: StateFlow<ArrangementState> = arrangementController.state
     val arrangementPlaybackState: StateFlow<ArrangementPlaybackState> =
         playbackHost.arrangementPlaybackEngine.playbackState
     private val waveformRepository = ArrangementWaveformRepository(appContext)
     private val waveformJobs = mutableMapOf<String, Job>()
+
+    val arrangementProjects: StateFlow<List<ProjectSummaryRow>> = projectRepository.projectSummaries.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
+    )
+    private val _projectSaveState = MutableStateFlow(ProjectSaveUiState())
+    val projectSaveState: StateFlow<ProjectSaveUiState> = _projectSaveState.asStateFlow()
+    private val suppressAutosave = AtomicBoolean(false)
+    private val saveMutex = Mutex()
+    private var autosaveJob: Job? = null
 
     val settings: StateFlow<StudioSettings> = preferences.settingsFlow.stateIn(
         viewModelScope, SharingStarted.Eagerly, StudioSettings()
@@ -270,9 +295,37 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             allProjects.collect { projects ->
                 if (!playbackHost.hasInitializedProjects && projects.isNotEmpty()) {
                     playbackHost.hasInitializedProjects = true
-                    loadProject(projects.first())
+                    loadProject(projects.first(), syncArrangementBpm = arrangementState.value.projectId == null)
                 }
             }
+        }
+
+        // Phase 3.6: Restore last opened Arrangement project from Room once per app process
+        viewModelScope.launch {
+            if (!playbackHost.hasInitializedArrangementProject) {
+                playbackHost.hasInitializedArrangementProject = true
+                restoreLastOpenedArrangementProject()
+            } else if (arrangementState.value.projectId != null) {
+                _projectSaveState.value = ProjectSaveUiState(
+                    status = ProjectSaveStatus.SAVED,
+                    lastSavedAtMs = arrangementState.value.lastModifiedAtMs.takeIf { it > 0L }
+                )
+            }
+        }
+
+        // Phase 3.6: Debounced autosave observer for structural arrangement changes
+        // (ignores playhead ticks, waveform decode updates, and transient import banners)
+        viewModelScope.launch {
+            arrangementState
+                .map { it.toPersistenceFingerprint() }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { _ ->
+                    if (suppressAutosave.get()) return@collect
+                    val st = arrangementState.value
+                    if (st.projectId == null && st.clips.isEmpty()) return@collect
+                    scheduleDebouncedAutosave()
+                }
         }
 
         viewModelScope.launch {
@@ -305,6 +358,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onAppPaused() {
+        flushPendingArrangementSave()
         playbackHost.updateBackgroundPolicy(settings.value.pauseAudioInBackground)
         playbackHost.onAppPaused()
     }
@@ -746,8 +800,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateBpm(bpm: Int) {
-        midiWorkspaceEngine.setBpm(bpm)
-        arrangementController.setBpm(bpm)
+        playbackHost.syncProjectBpm(bpm)
     }
     fun updateQuantization(q: MidiQuantization) = midiWorkspaceEngine.setQuantization(q)
 
@@ -780,7 +833,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         postStatus("Cleared MIDI sequence")
     }
 
-    fun loadProject(project: MidiProjectEntity) {
+    fun loadProject(project: MidiProjectEntity, syncArrangementBpm: Boolean = true) {
         val notes = StudioRepository.deserializeNotes(project.notesSerialized)
         midiWorkspaceEngine.loadSequence(
             projectId = project.id,
@@ -789,7 +842,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             stepCount = project.stepCount,
             notes = notes
         )
-        arrangementController.setBpm(project.bpm)
+        if (syncArrangementBpm) {
+            playbackHost.syncProjectBpm(project.bpm)
+        }
         selectInstrumentById(project.instrumentId)
     }
 
@@ -807,6 +862,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
             midiWorkspaceEngine.loadSequence(id, cleanName, 120, 16, emptyList())
+            playbackHost.syncProjectBpm(120)
             postStatus("Created project \"$cleanName\"")
         }
     }
@@ -846,6 +902,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     stepCount = seq.stepCount,
                     notes = seq.notes
                 )
+                playbackHost.syncProjectBpm(seq.bpm)
                 postStatus("Imported ${seq.notes.size} MIDI notes at ${seq.bpm} BPM")
             }.onFailure { err ->
                 postStatus("MIDI import error: ${err.message ?: "Invalid SMF file"}")
@@ -1223,18 +1280,366 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun dismissArrangementImportFeedback() = arrangementController.dismissImportFeedback()
 
-    // --- Phase 3.4 Multi-Clip Arrangement Transport Delegates ---
+    // --- Phase 3.4 & 3.5 Unified Global & Arrangement Transport Delegates ---
 
     fun toggleArrangementPlayPause() = playbackHost.toggleArrangementPlayPauseFromUi()
     fun stopArrangementPlayback() = playbackHost.stopArrangementFromUi()
     fun restartArrangementPlayback() = playbackHost.restartArrangementFromUi()
 
+    fun toggleGlobalTransportPlayPause() = playbackHost.toggleGlobalTransportPlayPause()
+    fun playGlobalTransport() = playbackHost.playGlobalTransport()
+    fun pauseGlobalTransport() = playbackHost.pauseGlobalTransport()
+    fun stopGlobalTransport() = playbackHost.stopGlobalTransport()
+    fun restartGlobalTransport() = playbackHost.restartGlobalTransport()
+    fun seekGlobalTransportToMs(positionMs: Long) = playbackHost.seekTo(positionMs)
+
     fun setArrangementPlayheadBeat(rawBeat: Double) =
         playbackHost.seekArrangementToBeat(rawBeat, applySnap = true)
     fun setArrangementSnapMode(mode: ArrangementSnapMode) = arrangementController.setSnapMode(mode)
     fun setArrangementTotalBars(bars: Int) = arrangementController.setTotalBars(bars)
+    fun updateArrangementTimeSignature(beatsPerBar: Int, beatUnit: Int) =
+        arrangementController.setTimeSignature(beatsPerBar, beatUnit)
     fun updateArrangementViewport(transform: (ArrangementViewport) -> ArrangementViewport) =
         arrangementController.updateViewport(transform)
+
+    // --- Phase 3.6 Room Project Persistence, Autosave, Restoration & SAF Relinking ---
+
+    private data class ArrangementPersistenceFingerprint(
+        val projectId: String?,
+        val projectName: String,
+        val bpm: Int,
+        val beatsPerBar: Int,
+        val beatUnit: Int,
+        val totalBars: Int,
+        val snapMode: ArrangementSnapMode,
+        val tracks: List<studio.dxr.pluginstudio.model.ArrangementTrack>,
+        val clips: List<ArrangementClip>,
+        val zoomX: Float,
+        val scrollX: Float
+    )
+
+    private fun ArrangementState.toPersistenceFingerprint() = ArrangementPersistenceFingerprint(
+        projectId = projectId,
+        projectName = projectName,
+        bpm = bpm,
+        beatsPerBar = beatsPerBar,
+        beatUnit = beatUnit,
+        totalBars = totalBars,
+        snapMode = snapMode,
+        tracks = tracks,
+        clips = clips.map { it.copy(hasWaveformData = false) },
+        zoomX = viewport.zoomX,
+        scrollX = viewport.scrollX
+    )
+
+    private fun scheduleDebouncedAutosave() {
+        _projectSaveState.update {
+            it.copy(status = ProjectSaveStatus.UNSAVED_CHANGES, errorMessage = null)
+        }
+        autosaveJob?.cancel()
+        autosaveJob = viewModelScope.launch {
+            delay(900L)
+            persistCurrentArrangementInternal(showSuccessBanner = false)
+        }
+    }
+
+    fun saveCurrentArrangementProjectNow() {
+        autosaveJob?.cancel()
+        viewModelScope.launch {
+            persistCurrentArrangementInternal(showSuccessBanner = true)
+        }
+    }
+
+    fun flushPendingArrangementSave() {
+        val currentStatus = _projectSaveState.value.status
+        val st = arrangementState.value
+        if (currentStatus == ProjectSaveStatus.UNSAVED_CHANGES &&
+            (st.projectId != null || st.clips.isNotEmpty())
+        ) {
+            autosaveJob?.cancel()
+            // Use process-scoped hostScope so saves complete safely even when Activity pauses
+            playbackHost.hostScope.launch {
+                persistCurrentArrangementInternal(showSuccessBanner = false)
+            }
+        }
+    }
+
+    private suspend fun persistCurrentArrangementInternal(showSuccessBanner: Boolean): Boolean {
+        return saveMutex.withLock {
+            val snapshot = arrangementState.value
+            _projectSaveState.update {
+                it.copy(status = ProjectSaveStatus.SAVING, errorMessage = null)
+            }
+            val result = projectRepository.saveArrangementProject(
+                state = snapshot,
+                sampleRate = settings.value.sampleRate
+            )
+            result.fold(
+                onSuccess = { saved ->
+                    suppressAutosave.set(true)
+                    try {
+                        arrangementController.setProjectIdentity(
+                            projectId = saved.projectId!!,
+                            projectName = saved.projectName,
+                            createdAtMs = saved.createdAtMs,
+                            lastModifiedAtMs = saved.lastModifiedAtMs
+                        )
+                    } finally {
+                        suppressAutosave.set(false)
+                    }
+                    preferences.updateLastOpenedProjectId(saved.projectId)
+                    _projectSaveState.value = ProjectSaveUiState(
+                        status = ProjectSaveStatus.SAVED,
+                        lastSavedAtMs = saved.lastModifiedAtMs,
+                        errorMessage = null
+                    )
+                    if (showSuccessBanner) {
+                        postStatus("Saved \"${saved.projectName}\"")
+                    }
+                    true
+                },
+                onFailure = { err ->
+                    val reason = err.message?.takeIf { it.isNotBlank() } ?: "Database write error"
+                    _projectSaveState.update {
+                        it.copy(status = ProjectSaveStatus.ERROR, errorMessage = reason)
+                    }
+                    postStatus("Save failed: $reason")
+                    false
+                }
+            )
+        }
+    }
+
+    private suspend fun restoreLastOpenedArrangementProject() {
+        val preferredId = runCatching { preferences.lastOpenedProjectIdFlow.first() }.getOrNull()
+        val result = projectRepository.loadLastOrMostRecentProject(preferredId)
+        result.onSuccess { restored ->
+            if (restored != null) {
+                applyRestoredProjectState(restored)
+            }
+        }.onFailure { err ->
+            _projectSaveState.update {
+                it.copy(
+                    status = ProjectSaveStatus.ERROR,
+                    errorMessage = err.message ?: "Failed to restore last project"
+                )
+            }
+        }
+    }
+
+    private suspend fun applyRestoredProjectState(restored: ArrangementState) {
+        // Always stop playback safely when restoring or switching projects (never auto-play on open)
+        playbackHost.stopArrangementFromUi()
+        waveformJobs.values.forEach { it.cancel() }
+        waveformJobs.clear()
+
+        suppressAutosave.set(true)
+        try {
+            arrangementController.loadProjectState(restored)
+            midiWorkspaceEngine.setBpm(restored.bpm)
+            playbackHost.arrangementPlaybackEngine.updateSnapshot(arrangementController.state.value)
+        } finally {
+            suppressAutosave.set(false)
+        }
+
+        preferences.updateLastOpenedProjectId(restored.projectId)
+        _projectSaveState.value = ProjectSaveUiState(
+            status = ProjectSaveStatus.SAVED,
+            lastSavedAtMs = restored.lastModifiedAtMs.takeIf { it > 0L },
+            errorMessage = null
+        )
+
+        // Validate SAF URI permissions & restore waveform display via existing cache off main thread
+        verifyArrangementClipSources()
+    }
+
+    fun createArrangementProject(
+        name: String,
+        bpm: Int = 120,
+        beatsPerBar: Int = 4,
+        beatUnit: Int = 4,
+        onCreated: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            if (_projectSaveState.value.status == ProjectSaveStatus.UNSAVED_CHANGES &&
+                arrangementState.value.projectId != null
+            ) {
+                autosaveJob?.cancel()
+                persistCurrentArrangementInternal(showSuccessBanner = false)
+            }
+            val result = projectRepository.createNewProject(
+                name = name,
+                bpm = bpm,
+                beatsPerBar = beatsPerBar,
+                beatUnit = beatUnit,
+                sampleRate = settings.value.sampleRate
+            )
+            result.onSuccess { created ->
+                applyRestoredProjectState(created)
+                postStatus("Created project \"${created.projectName}\"")
+                onCreated()
+            }.onFailure { err ->
+                postStatus("Failed to create project: ${err.message ?: "Database error"}")
+            }
+        }
+    }
+
+    fun openArrangementProject(projectId: String, onOpened: () -> Unit = {}) {
+        viewModelScope.launch {
+            val activeId = arrangementState.value.projectId
+            if (activeId != null && activeId != projectId &&
+                _projectSaveState.value.status == ProjectSaveStatus.UNSAVED_CHANGES
+            ) {
+                autosaveJob?.cancel()
+                persistCurrentArrangementInternal(showSuccessBanner = false)
+            }
+            val result = projectRepository.loadProject(projectId)
+            result.onSuccess { restored ->
+                applyRestoredProjectState(restored)
+                postStatus("Opened \"${restored.projectName}\"")
+                onOpened()
+            }.onFailure { err ->
+                postStatus("Unable to open project: ${err.message ?: "Database error"}")
+            }
+        }
+    }
+
+    fun renameArrangementProject(projectId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) {
+            postStatus("Project name cannot be empty")
+            return
+        }
+        viewModelScope.launch {
+            val result = projectRepository.renameProject(projectId, clean)
+            result.onSuccess { updatedAt ->
+                if (arrangementState.value.projectId == projectId) {
+                    suppressAutosave.set(true)
+                    try {
+                        arrangementController.setProjectIdentity(
+                            projectId = projectId,
+                            projectName = clean,
+                            createdAtMs = arrangementState.value.createdAtMs,
+                            lastModifiedAtMs = updatedAt
+                        )
+                    } finally {
+                        suppressAutosave.set(false)
+                    }
+                    _projectSaveState.update {
+                        it.copy(status = ProjectSaveStatus.SAVED, lastSavedAtMs = updatedAt, errorMessage = null)
+                    }
+                }
+                postStatus("Renamed project to \"$clean\"")
+            }.onFailure { err ->
+                postStatus("Rename failed: ${err.message ?: "Database error"}")
+            }
+        }
+    }
+
+    fun duplicateArrangementProject(projectId: String) {
+        viewModelScope.launch {
+            if (arrangementState.value.projectId == projectId &&
+                _projectSaveState.value.status == ProjectSaveStatus.UNSAVED_CHANGES
+            ) {
+                autosaveJob?.cancel()
+                persistCurrentArrangementInternal(showSuccessBanner = false)
+            }
+            val result = projectRepository.duplicateProject(projectId)
+            result.onSuccess { copy ->
+                postStatus("Duplicated project as \"${copy.name}\"")
+            }.onFailure { err ->
+                postStatus("Duplicate failed: ${err.message ?: "Database error"}")
+            }
+        }
+    }
+
+    fun deleteArrangementProject(projectId: String) {
+        viewModelScope.launch {
+            val deletingActive = arrangementState.value.projectId == projectId
+            if (deletingActive) {
+                autosaveJob?.cancel()
+                playbackHost.stopArrangementFromUi()
+            }
+            val result = projectRepository.deleteProject(projectId)
+            result.onSuccess {
+                if (deletingActive) {
+                    val next = projectRepository.loadLastOrMostRecentProject(preferredProjectId = null).getOrNull()
+                    if (next != null) {
+                        applyRestoredProjectState(next)
+                    } else {
+                        val blank = ProjectPersistenceMapper.toArrangementState(
+                            ProjectPersistenceMapper.createEmptyProjectBundle(
+                                name = "DXR Arrangement",
+                                bpm = settings.value.let { 120 }
+                            )
+                        ).copy(projectId = null, createdAtMs = 0L, lastModifiedAtMs = 0L)
+                        suppressAutosave.set(true)
+                        try {
+                            arrangementController.loadProjectState(blank)
+                            playbackHost.arrangementPlaybackEngine.updateSnapshot(arrangementController.state.value)
+                        } finally {
+                            suppressAutosave.set(false)
+                        }
+                        preferences.updateLastOpenedProjectId(null)
+                        _projectSaveState.value = ProjectSaveUiState(status = ProjectSaveStatus.IDLE)
+                    }
+                }
+                postStatus("Project deleted (original audio files untouched)")
+            }.onFailure { err ->
+                postStatus("Delete failed: ${err.message ?: "Database error"}")
+            }
+        }
+    }
+
+    /**
+     * Relinks a missing/inaccessible arrangement clip to a newly picked SAF WAV file,
+     * preserving persistable read permission, validating the WAV header, restoring waveform
+     * display, and immediately saving the updated project to Room.
+     */
+    fun relinkArrangementClip(clipId: String, newUri: Uri) {
+        viewModelScope.launch {
+            arrangementController.setImportingWavs(true)
+            val batch = ArrangementWavImporter.importFromUris(appContext, listOf(newUri))
+            arrangementController.setImportingWavs(false)
+
+            val validSpec = batch.imported.firstOrNull()
+            if (validSpec == null) {
+                val reason = batch.failures.firstOrNull()?.reason ?: "Selected file is not a supported WAV file."
+                arrangementController.setImportFeedback(
+                    ArrangementImportFeedback(
+                        title = "Relink failed",
+                        detail = reason,
+                        isError = true
+                    )
+                )
+                postStatus("Relink failed: $reason")
+                return@launch
+            }
+
+            val updatedCount = arrangementController.relinkClipSource(clipId, validSpec)
+            if (updatedCount > 0) {
+                arrangementState.value.clips
+                    .firstOrNull { it.sourceUri == validSpec.sourceUri }
+                    ?.let { relinkedClip ->
+                        waveformRepository.invalidate(validSpec.sourceUri)
+                        ensureWaveformForClip(relinkedClip, validateExistingCache = false)
+                    }
+                arrangementController.setImportFeedback(
+                    ArrangementImportFeedback(
+                        title = "Relinked \"${validSpec.name}\" ($updatedCount clip${if (updatedCount == 1) "" else "s"})",
+                        detail = if (validSpec.hasPersistablePermission) {
+                            "Persistable SAF read permission preserved."
+                        } else {
+                            "Linked for current session (provider did not offer persistable permission)."
+                        }
+                    )
+                )
+                // Save immediately so relinked URI is safely persisted in Room
+                persistCurrentArrangementInternal(showSuccessBanner = false)
+                postStatus("Relinked \"${validSpec.name}\"")
+            }
+        }
+    }
 
     // --- Settings Updates ---
 
