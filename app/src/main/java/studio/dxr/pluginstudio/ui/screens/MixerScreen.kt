@@ -58,8 +58,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.Color
 import studio.dxr.pluginstudio.audio.AudioMixerConfig
+import studio.dxr.pluginstudio.audio.MixerBusConfig
+import studio.dxr.pluginstudio.audio.MixerBusType
 import studio.dxr.pluginstudio.audio.MixerChannelConfig
 import studio.dxr.pluginstudio.audio.MixerMeterSnapshot
+import studio.dxr.pluginstudio.audio.MixerRoutingGraph
+import studio.dxr.pluginstudio.audio.MixerRoutingState
 import studio.dxr.pluginstudio.audio.ParametricEqConfig
 import studio.dxr.pluginstudio.audio.UnifiedMixerMeterSnapshot
 import studio.dxr.pluginstudio.audio.UnifiedMixerSnapshot
@@ -71,12 +75,18 @@ import studio.dxr.pluginstudio.model.ArrangementTrackColor
 import studio.dxr.pluginstudio.model.AudioEngineState
 import studio.dxr.pluginstudio.model.AudioEngineStatus
 import studio.dxr.pluginstudio.model.MidiNoteUtils
+import studio.dxr.pluginstudio.ui.components.BusRoutingOverviewCard
+import studio.dxr.pluginstudio.ui.components.ChannelRoutingAndSendsFooter
 import studio.dxr.pluginstudio.ui.components.ControlEngineLinkState
+import studio.dxr.pluginstudio.ui.components.CreateMixerBusDialog
+import studio.dxr.pluginstudio.ui.components.DeleteMixerBusRerouteDialog
 import studio.dxr.pluginstudio.ui.components.EngineStatusPill
 import studio.dxr.pluginstudio.ui.components.InputOutputMeterRack
+import studio.dxr.pluginstudio.ui.components.MixerBusStripCard
 import studio.dxr.pluginstudio.ui.components.MixerChannelStripCard
 import studio.dxr.pluginstudio.ui.components.ModuleLinkBadge
 import studio.dxr.pluginstudio.ui.components.ParametricEqResponseCanvas
+import studio.dxr.pluginstudio.ui.components.RenameMixerBusDialog
 import studio.dxr.pluginstudio.ui.components.StudioPanel
 import studio.dxr.pluginstudio.ui.components.StudioRotaryKnob
 import studio.dxr.pluginstudio.ui.components.formatDb
@@ -129,21 +139,84 @@ fun MixerScreen(
     onTrackPanChange: (String, Float) -> Unit = { _, _ -> },
     onToggleTrackMute: (String) -> Unit = {},
     onToggleTrackSolo: (String) -> Unit = {},
+    routingState: MixerRoutingState = MixerRoutingState(),
+    onCreateSubBus: (String) -> Unit = {},
+    onCreateAuxBus: (String) -> Unit = {},
+    onRenameBus: (String, String) -> Unit = { _, _ -> },
+    onDeleteBus: (String, String) -> Unit = { _, _ -> },
+    onBusVolumeChange: (String, Float) -> Unit = { _, _ -> },
+    onBusGainDbChange: (String, Float) -> Unit = { _, _ -> },
+    onBusPanChange: (String, Float) -> Unit = { _, _ -> },
+    onToggleBusMute: (String) -> Unit = {},
+    onToggleBusSolo: (String) -> Unit = {},
+    onSelectBusOutput: (String, String) -> Unit = { _, _ -> },
+    onSelectChannelOutput: (String, String) -> Unit = { _, _ -> },
+    onAddAuxSend: (String, String) -> Unit = { _, _ -> },
+    onUpdateAuxSendLevel: (String, Float) -> Unit = { _, _ -> },
+    onToggleAuxSendTapMode: (String) -> Unit = {},
+    onToggleAuxSendEnabled: (String) -> Unit = {},
+    onRemoveAuxSend: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val screenConfig = LocalStudioScreenConfig.current
     val isEngineRunning = engineState.status == AudioEngineStatus.RUNNING
     val anySoloActive = mixerConfig.instrumentChannel.soloed ||
         mixerConfig.metronomeChannel.soloed ||
-        arrangementTracks.any { it.isSoloed }
+        arrangementTracks.any { it.isSoloed } ||
+        routingState.buses.any { it.soloed }
     val activeSoloCount = listOf(
         mixerConfig.instrumentChannel.soloed,
         mixerConfig.metronomeChannel.soloed
-    ).count { it } + arrangementTracks.count { it.isSoloed }
+    ).count { it } +
+        arrangementTracks.count { it.isSoloed } +
+        routingState.buses.count { it.soloed }
 
     val clipCountByTrack = remember(arrangementClips) {
         arrangementClips.groupingBy { it.trackId }.eachCount()
     }
+    val busNameById = remember(routingState.buses) {
+        routingState.buses.associate { it.id to it.name }
+    }
+    val subBuses = remember(routingState.buses) { routingState.subBuses }
+    val auxBuses = remember(routingState.buses) { routingState.auxBuses }
+
+    // Live routing path summaries shown in the overview strip
+    val channelRouteSummaries = remember(mixerConfig, arrangementTracks, routingState) {
+        buildList {
+            fun labelOf(busId: String): String =
+                if (busId == MixerRoutingGraph.MASTER_BUS_ID) "Master" else (busNameById[busId] ?: "Master")
+
+            if (mixerConfig.instrumentChannel.outputBusId != MixerRoutingGraph.MASTER_BUS_ID) {
+                add("MIDI → ${labelOf(mixerConfig.instrumentChannel.outputBusId)}")
+            }
+            if (mixerConfig.metronomeChannel.outputBusId != MixerRoutingGraph.MASTER_BUS_ID) {
+                add("Click → ${labelOf(mixerConfig.metronomeChannel.outputBusId)}")
+            }
+            arrangementTracks.forEach { trk ->
+                if (trk.outputBusId != MixerRoutingGraph.MASTER_BUS_ID) {
+                    add("${trk.name} → ${labelOf(trk.outputBusId)}")
+                }
+            }
+            routingState.auxSends.filter { it.enabled }.forEach { send ->
+                val srcName = when (send.sourceChannelId) {
+                    UnifiedMixerSnapshot.CHANNEL_ID_MIDI -> "MIDI"
+                    UnifiedMixerSnapshot.CHANNEL_ID_METRONOME -> "Click"
+                    else -> arrangementTracks.firstOrNull { it.id == send.sourceChannelId }?.name ?: "Ch"
+                }
+                val auxName = busNameById[send.targetAuxBusId] ?: "Aux"
+                add("$srcName ⇢ $auxName (${send.tapMode.label} ${(send.level * 100).toInt()}%)")
+            }
+            routingState.buses.forEach { b ->
+                if (b.outputBusId != MixerRoutingGraph.MASTER_BUS_ID) {
+                    add("${b.name} → ${labelOf(b.outputBusId)}")
+                }
+            }
+        }
+    }
+
+    var createBusDialogType by remember { mutableStateOf<MixerBusType?>(null) }
+    var renameBusTarget by remember { mutableStateOf<MixerBusConfig?>(null) }
+    var deleteBusTarget by remember { mutableStateOf<MixerBusConfig?>(null) }
 
     var selectedWavId by remember(playableWavs) {
         mutableStateOf(playableWavs.firstOrNull()?.id)
@@ -308,6 +381,16 @@ fun MixerScreen(
                     }
                 }
 
+                // 1B. Bus Routing & Auxiliary Send/Return Overview + Quick Bus Creation Bar
+                item(key = "mixer_bus_routing_overview") {
+                    BusRoutingOverviewCard(
+                        routingState = routingState,
+                        channelRouteSummaries = channelRouteSummaries,
+                        onCreateSubBusClick = { createBusDialogType = MixerBusType.SUB_BUS },
+                        onCreateAuxBusClick = { createBusDialogType = MixerBusType.AUX_BUS }
+                    )
+                }
+
                 // 2. Real 3-Band RBJ Biquad Parametric Equalizer
                 item(key = "mixer_parametric_eq") {
                     ParametricEqCard(
@@ -371,6 +454,24 @@ fun MixerScreen(
                             onToggleSolo = {
                                 onUpdateMixer { it.copy(instrumentChannel = it.instrumentChannel.copy(soloed = !it.instrumentChannel.soloed)) }
                             },
+                            routingFooter = {
+                                ChannelRoutingAndSendsFooter(
+                                    channelId = UnifiedMixerSnapshot.CHANNEL_ID_MIDI,
+                                    currentOutputBusId = mixerConfig.instrumentChannel.outputBusId,
+                                    routingState = routingState,
+                                    onSelectOutputBus = { targetId ->
+                                        onSelectChannelOutput(UnifiedMixerSnapshot.CHANNEL_ID_MIDI, targetId)
+                                    },
+                                    onAddAuxSend = { auxId ->
+                                        onAddAuxSend(UnifiedMixerSnapshot.CHANNEL_ID_MIDI, auxId)
+                                    },
+                                    onUpdateSendLevel = onUpdateAuxSendLevel,
+                                    onToggleSendTapMode = onToggleAuxSendTapMode,
+                                    onToggleSendEnabled = onToggleAuxSendEnabled,
+                                    onRemoveAuxSend = onRemoveAuxSend,
+                                    onRequestCreateAuxBus = { createBusDialogType = MixerBusType.AUX_BUS }
+                                )
+                            },
                             modifier = mod
                         )
                     }
@@ -400,6 +501,24 @@ fun MixerScreen(
                             onToggleSolo = {
                                 onUpdateMixer { it.copy(metronomeChannel = it.metronomeChannel.copy(soloed = !it.metronomeChannel.soloed)) }
                             },
+                            routingFooter = {
+                                ChannelRoutingAndSendsFooter(
+                                    channelId = UnifiedMixerSnapshot.CHANNEL_ID_METRONOME,
+                                    currentOutputBusId = mixerConfig.metronomeChannel.outputBusId,
+                                    routingState = routingState,
+                                    onSelectOutputBus = { targetId ->
+                                        onSelectChannelOutput(UnifiedMixerSnapshot.CHANNEL_ID_METRONOME, targetId)
+                                    },
+                                    onAddAuxSend = { auxId ->
+                                        onAddAuxSend(UnifiedMixerSnapshot.CHANNEL_ID_METRONOME, auxId)
+                                    },
+                                    onUpdateSendLevel = onUpdateAuxSendLevel,
+                                    onToggleSendTapMode = onToggleAuxSendTapMode,
+                                    onToggleSendEnabled = onToggleAuxSendEnabled,
+                                    onRemoveAuxSend = onRemoveAuxSend,
+                                    onRequestCreateAuxBus = { createBusDialogType = MixerBusType.AUX_BUS }
+                                )
+                            },
                             modifier = mod
                         )
                     }
@@ -420,7 +539,7 @@ fun MixerScreen(
                     }
                 }
 
-                // 4. Dynamic Arrangement Audio Track Channels (Live Multi-Track WAV Mixer)
+                // 4. Dynamic Arrangement Audio Track Channels (Live Multi-Track WAV Mixer + Bus Routing)
                 item(key = "mixer_audio_tracks_header") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -433,7 +552,7 @@ fun MixerScreen(
                             color = VividVioletBright
                         )
                         Text(
-                            text = "${arrangementClips.size} WAV clip${if (arrangementClips.size == 1) "" else "s"} routed to Master",
+                            text = "${arrangementClips.size} WAV clip${if (arrangementClips.size == 1) "" else "s"} in live routing graph",
                             style = MaterialTheme.typography.labelSmall,
                             color = StudioTextSecondary
                         )
@@ -462,6 +581,8 @@ fun MixerScreen(
                                     track = track,
                                     clipCount = clipCountByTrack[track.id] ?: 0,
                                     meter = unifiedMeters.channelMeters[track.id],
+                                    routingState = routingState,
+                                    busNameById = busNameById,
                                     anySoloActive = anySoloActive,
                                     isEngineRunning = isEngineRunning,
                                     onVolumeChange = { v -> onTrackVolumeChange(track.id, v) },
@@ -469,6 +590,13 @@ fun MixerScreen(
                                     onPanChange = { p -> onTrackPanChange(track.id, p) },
                                     onToggleMute = { onToggleTrackMute(track.id) },
                                     onToggleSolo = { onToggleTrackSolo(track.id) },
+                                    onSelectOutputBus = { busId -> onSelectChannelOutput(track.id, busId) },
+                                    onAddAuxSend = { auxId -> onAddAuxSend(track.id, auxId) },
+                                    onUpdateSendLevel = onUpdateAuxSendLevel,
+                                    onToggleSendTapMode = onToggleAuxSendTapMode,
+                                    onToggleSendEnabled = onToggleAuxSendEnabled,
+                                    onRemoveAuxSend = onRemoveAuxSend,
+                                    onRequestCreateAuxBus = { createBusDialogType = MixerBusType.AUX_BUS },
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -483,18 +611,217 @@ fun MixerScreen(
                             track = track,
                             clipCount = clipCountByTrack[track.id] ?: 0,
                             meter = unifiedMeters.channelMeters[track.id],
+                            routingState = routingState,
+                            busNameById = busNameById,
                             anySoloActive = anySoloActive,
                             isEngineRunning = isEngineRunning,
                             onVolumeChange = { v -> onTrackVolumeChange(track.id, v) },
                             onGainDbChange = { db -> onTrackGainDbChange(track.id, db) },
                             onPanChange = { p -> onTrackPanChange(track.id, p) },
                             onToggleMute = { onToggleTrackMute(track.id) },
-                            onToggleSolo = { onToggleTrackSolo(track.id) }
+                            onToggleSolo = { onToggleTrackSolo(track.id) },
+                            onSelectOutputBus = { busId -> onSelectChannelOutput(track.id, busId) },
+                            onAddAuxSend = { auxId -> onAddAuxSend(track.id, auxId) },
+                            onUpdateSendLevel = onUpdateAuxSendLevel,
+                            onToggleSendTapMode = onToggleAuxSendTapMode,
+                            onToggleSendEnabled = onToggleAuxSendEnabled,
+                            onRemoveAuxSend = onRemoveAuxSend,
+                            onRequestCreateAuxBus = { createBusDialogType = MixerBusType.AUX_BUS }
                         )
                     }
                 }
 
-                // 4. Real WAV Export Panel (Supported Audio Sources processed through Mixer DSP)
+                // 5. Sub-Bus Group Channels Section
+                item(key = "mixer_sub_buses_header") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "SUB-BUSES / GROUPS (${subBuses.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFF22D3EE)
+                        )
+                        OutlinedButton(
+                            onClick = { createBusDialogType = MixerBusType.SUB_BUS },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = 0.55f))
+                        ) {
+                            Text("+ New Sub-Bus", style = MaterialTheme.typography.labelSmall, color = Color(0xFF22D3EE))
+                        }
+                    }
+                }
+
+                if (subBuses.isEmpty()) {
+                    item(key = "mixer_sub_buses_empty") {
+                        StudioPanel(modifier = Modifier.fillMaxWidth()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "No Sub-Buses yet. Create group buses (e.g., Drums, Vocals, Instruments, Synths) to sum and control multiple channels together.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = StudioTextSecondary
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(MixerRoutingGraph.PRESET_SUB_BUS_NAMES.take(4)) { preset ->
+                                        OutlinedButton(
+                                            onClick = { onCreateSubBus(preset) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = 0.5f))
+                                        ) {
+                                            Text("+ $preset", style = MaterialTheme.typography.labelSmall, color = Color(0xFF22D3EE))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (isWide) {
+                    val busPairs = subBuses.chunked(2)
+                    items(busPairs, key = { pair -> "sub_" + pair.joinToString("_") { it.id } }) { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
+                        ) {
+                            pair.forEach { bus ->
+                                MixerBusStripCard(
+                                    bus = bus,
+                                    allBuses = routingState.buses,
+                                    meter = unifiedMeters.busMeters[bus.id],
+                                    inputCount = unifiedMeters.busInputCounts[bus.id] ?: 0,
+                                    anySoloActive = anySoloActive,
+                                    isEngineRunning = isEngineRunning,
+                                    onVolumeChange = { v -> onBusVolumeChange(bus.id, v) },
+                                    onGainDbChange = { db -> onBusGainDbChange(bus.id, db) },
+                                    onPanChange = { p -> onBusPanChange(bus.id, p) },
+                                    onToggleMute = { onToggleBusMute(bus.id) },
+                                    onToggleSolo = { onToggleBusSolo(bus.id) },
+                                    onSelectOutputBus = { dest -> onSelectBusOutput(bus.id, dest) },
+                                    onRenameClick = { renameBusTarget = bus },
+                                    onDeleteClick = { deleteBusTarget = bus },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                } else {
+                    items(subBuses, key = { "sub_${it.id}" }) { bus ->
+                        MixerBusStripCard(
+                            bus = bus,
+                            allBuses = routingState.buses,
+                            meter = unifiedMeters.busMeters[bus.id],
+                            inputCount = unifiedMeters.busInputCounts[bus.id] ?: 0,
+                            anySoloActive = anySoloActive,
+                            isEngineRunning = isEngineRunning,
+                            onVolumeChange = { v -> onBusVolumeChange(bus.id, v) },
+                            onGainDbChange = { db -> onBusGainDbChange(bus.id, db) },
+                            onPanChange = { p -> onBusPanChange(bus.id, p) },
+                            onToggleMute = { onToggleBusMute(bus.id) },
+                            onToggleSolo = { onToggleBusSolo(bus.id) },
+                            onSelectOutputBus = { dest -> onSelectBusOutput(bus.id, dest) },
+                            onRenameClick = { renameBusTarget = bus },
+                            onDeleteClick = { deleteBusTarget = bus }
+                        )
+                    }
+                }
+
+                // 6. Auxiliary Send/Return Channels Section
+                item(key = "mixer_aux_buses_header") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "AUXILIARY RETURNS (${auxBuses.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFFC084FC)
+                        )
+                        OutlinedButton(
+                            onClick = { createBusDialogType = MixerBusType.AUX_BUS },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            border = BorderStroke(1.dp, Color(0xFFC084FC).copy(alpha = 0.55f))
+                        ) {
+                            Text("+ New Aux Return", style = MaterialTheme.typography.labelSmall, color = Color(0xFFC084FC))
+                        }
+                    }
+                }
+
+                if (auxBuses.isEmpty()) {
+                    item(key = "mixer_aux_buses_empty") {
+                        StudioPanel(modifier = Modifier.fillMaxWidth()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "No Auxiliary Returns yet. Create shared Aux buses to feed clean parallel pre-fader or post-fader sends from multiple channels without removing their dry signal.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = StudioTextSecondary
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(MixerRoutingGraph.PRESET_AUX_BUS_NAMES.take(3)) { preset ->
+                                        OutlinedButton(
+                                            onClick = { onCreateAuxBus(preset) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            border = BorderStroke(1.dp, Color(0xFFC084FC).copy(alpha = 0.5f))
+                                        ) {
+                                            Text("+ $preset", style = MaterialTheme.typography.labelSmall, color = Color(0xFFC084FC))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (isWide) {
+                    val auxPairs = auxBuses.chunked(2)
+                    items(auxPairs, key = { pair -> "aux_" + pair.joinToString("_") { it.id } }) { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
+                        ) {
+                            pair.forEach { bus ->
+                                MixerBusStripCard(
+                                    bus = bus,
+                                    allBuses = routingState.buses,
+                                    meter = unifiedMeters.busMeters[bus.id],
+                                    inputCount = unifiedMeters.busInputCounts[bus.id] ?: 0,
+                                    anySoloActive = anySoloActive,
+                                    isEngineRunning = isEngineRunning,
+                                    onVolumeChange = { v -> onBusVolumeChange(bus.id, v) },
+                                    onGainDbChange = { db -> onBusGainDbChange(bus.id, db) },
+                                    onPanChange = { p -> onBusPanChange(bus.id, p) },
+                                    onToggleMute = { onToggleBusMute(bus.id) },
+                                    onToggleSolo = { onToggleBusSolo(bus.id) },
+                                    onSelectOutputBus = { dest -> onSelectBusOutput(bus.id, dest) },
+                                    onRenameClick = { renameBusTarget = bus },
+                                    onDeleteClick = { deleteBusTarget = bus },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                } else {
+                    items(auxBuses, key = { "aux_${it.id}" }) { bus ->
+                        MixerBusStripCard(
+                            bus = bus,
+                            allBuses = routingState.buses,
+                            meter = unifiedMeters.busMeters[bus.id],
+                            inputCount = unifiedMeters.busInputCounts[bus.id] ?: 0,
+                            anySoloActive = anySoloActive,
+                            isEngineRunning = isEngineRunning,
+                            onVolumeChange = { v -> onBusVolumeChange(bus.id, v) },
+                            onGainDbChange = { db -> onBusGainDbChange(bus.id, db) },
+                            onPanChange = { p -> onBusPanChange(bus.id, p) },
+                            onToggleMute = { onToggleBusMute(bus.id) },
+                            onToggleSolo = { onToggleBusSolo(bus.id) },
+                            onSelectOutputBus = { dest -> onSelectBusOutput(bus.id, dest) },
+                            onRenameClick = { renameBusTarget = bus },
+                            onDeleteClick = { deleteBusTarget = bus }
+                        )
+                    }
+                }
+
+                // 7. Real WAV Export Panel (Supported Audio Sources processed through Mixer DSP)
                 item(key = "mixer_wav_export") {
                     WavExportCard(
                         activeInstrumentName = activeInstrumentName,
@@ -511,12 +838,61 @@ fun MixerScreen(
                     )
                 }
 
-                // 5. Explicit Transparency Card: Features Not Yet Connected to Audio Pipeline
+                // 8. Explicit Transparency Card: Features Reserved for Future Phases
                 item(key = "mixer_unconnected_pipeline") {
                     UnconnectedPipelineCard()
                 }
             }
         }
+    }
+
+    // Create Sub-Bus / Aux Return Dialog
+    createBusDialogType?.let { type ->
+        val count = if (type == MixerBusType.SUB_BUS) subBuses.size else auxBuses.size
+        CreateMixerBusDialog(
+            busType = type,
+            existingCount = count,
+            onDismiss = { createBusDialogType = null },
+            onConfirm = { name ->
+                if (type == MixerBusType.SUB_BUS) onCreateSubBus(name) else onCreateAuxBus(name)
+                createBusDialogType = null
+            }
+        )
+    }
+
+    // Rename Bus Dialog
+    renameBusTarget?.let { bus ->
+        RenameMixerBusDialog(
+            bus = bus,
+            onDismiss = { renameBusTarget = null },
+            onConfirm = { newName ->
+                onRenameBus(bus.id, newName)
+                renameBusTarget = null
+            }
+        )
+    }
+
+    // Safe Delete & Reroute Dialog
+    deleteBusTarget?.let { bus ->
+        val connectedCount = if (bus.type == MixerBusType.AUX_BUS) {
+            routingState.auxSends.count { it.targetAuxBusId == bus.id }
+        } else {
+            val chCount = (if (mixerConfig.instrumentChannel.outputBusId == bus.id) 1 else 0) +
+                (if (mixerConfig.metronomeChannel.outputBusId == bus.id) 1 else 0) +
+                arrangementTracks.count { it.outputBusId == bus.id }
+            val busCount = routingState.buses.count { it.id != bus.id && it.outputBusId == bus.id }
+            chCount + busCount
+        }
+        DeleteMixerBusRerouteDialog(
+            bus = bus,
+            allBuses = routingState.buses,
+            connectedCount = connectedCount,
+            onDismiss = { deleteBusTarget = null },
+            onConfirmDelete = { rerouteDestId ->
+                onDeleteBus(bus.id, rerouteDestId)
+                deleteBusTarget = null
+            }
+        )
     }
 }
 
@@ -1035,8 +1411,8 @@ private fun UnconnectedPipelineCard() {
         Spacer(Modifier.height(8.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             UnconnectedPipelineRow("Hardware Input Recording", "No live microphone / USB audio interface capture connected")
-            UnconnectedPipelineRow("Bus Dynamics & Limiter", "No compressor or look-ahead brickwall limiter DSP active")
-            UnconnectedPipelineRow("Send FX (Reverb / Delay)", "No auxiliary wet/dry convolution or delay return bus")
+            UnconnectedPipelineRow("Per-Bus Insert Effects (Phase 4.3)", "Bus compressors, channel EQ, and brickwall limiters are reserved for Phase 4.3")
+            UnconnectedPipelineRow("Aux Send FX Processors (Phase 4.3)", "Aux send/return routing is live with clean signal; Reverb & Delay DSP belong to Phase 4.3")
             UnconnectedPipelineRow("External Plugin Routing", "SF2, SFZ, VST3, DLL, and SO files are not audio-routed or exportable")
         }
     }
@@ -1066,6 +1442,8 @@ private fun ArrangementTrackMixerStrip(
     track: ArrangementTrack,
     clipCount: Int,
     meter: studio.dxr.pluginstudio.audio.UnifiedChannelMeter?,
+    routingState: MixerRoutingState,
+    busNameById: Map<String, String>,
     anySoloActive: Boolean,
     isEngineRunning: Boolean,
     onVolumeChange: (Float) -> Unit,
@@ -1073,9 +1451,23 @@ private fun ArrangementTrackMixerStrip(
     onPanChange: (Float) -> Unit,
     onToggleMute: () -> Unit,
     onToggleSolo: () -> Unit,
+    onSelectOutputBus: (String) -> Unit,
+    onAddAuxSend: (String) -> Unit,
+    onUpdateSendLevel: (String, Float) -> Unit,
+    onToggleSendTapMode: (String) -> Unit,
+    onToggleSendEnabled: (String) -> Unit,
+    onRemoveAuxSend: (String) -> Unit,
+    onRequestCreateAuxBus: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val accent = remember(track.color) { arrangementTrackAccentColor(track.color) }
+    val routeName = remember(track.outputBusId, busNameById) {
+        if (track.outputBusId == MixerRoutingGraph.MASTER_BUS_ID) {
+            MixerRoutingGraph.MASTER_BUS_LABEL
+        } else {
+            busNameById[track.outputBusId] ?: MixerRoutingGraph.MASTER_BUS_LABEL
+        }
+    }
     val channelConfig = remember(track) {
         MixerChannelConfig(
             id = track.id,
@@ -1085,7 +1477,8 @@ private fun ArrangementTrackMixerStrip(
             balance = track.pan,
             muted = track.isMuted,
             soloed = track.isSoloed,
-            isConnectedToDsp = true
+            isConnectedToDsp = true,
+            outputBusId = track.outputBusId
         )
     }
     MixerChannelStripCard(
@@ -1095,9 +1488,9 @@ private fun ArrangementTrackMixerStrip(
         anySoloActive = anySoloActive,
         isEngineRunning = isEngineRunning,
         subtitle = if (clipCount == 0) {
-            "Audio Track · No clips placed · Master Bus"
+            "Audio Track · No clips · → $routeName"
         } else {
-            "Audio Track · $clipCount WAV clip${if (clipCount == 1) "" else "s"} · Master Bus"
+            "Audio Track · $clipCount WAV clip${if (clipCount == 1) "" else "s"} · → $routeName"
         },
         sourceBadge = "AUDIO",
         accentColor = accent,
@@ -1106,6 +1499,20 @@ private fun ArrangementTrackMixerStrip(
         onBalanceChange = onPanChange,
         onToggleMute = onToggleMute,
         onToggleSolo = onToggleSolo,
+        routingFooter = {
+            ChannelRoutingAndSendsFooter(
+                channelId = track.id,
+                currentOutputBusId = track.outputBusId,
+                routingState = routingState,
+                onSelectOutputBus = onSelectOutputBus,
+                onAddAuxSend = onAddAuxSend,
+                onUpdateSendLevel = onUpdateSendLevel,
+                onToggleSendTapMode = onToggleSendTapMode,
+                onToggleSendEnabled = onToggleSendEnabled,
+                onRemoveAuxSend = onRemoveAuxSend,
+                onRequestCreateAuxBus = onRequestCreateAuxBus
+            )
+        },
         modifier = modifier
     )
 }

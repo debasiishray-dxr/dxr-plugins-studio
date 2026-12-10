@@ -117,6 +117,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     val mixerConfig by viewModel.mixerConfig.collectAsStateWithLifecycle()
     val mixerMeters by viewModel.mixerMeters.collectAsStateWithLifecycle()
     val unifiedMixerMeters by viewModel.unifiedMixerMeters.collectAsStateWithLifecycle()
+    val mixerRoutingState by viewModel.mixerRoutingState.collectAsStateWithLifecycle()
     val isExportingWav by viewModel.isExportingWav.collectAsStateWithLifecycle()
     val lastWavExportReport by viewModel.lastWavExportReport.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -739,7 +740,24 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onTrackGainDbChange = { id, db -> viewModel.updateArrangementTrackGainDb(id, db) },
                             onTrackPanChange = { id, pan -> viewModel.updateArrangementTrackPan(id, pan) },
                             onToggleTrackMute = { id -> viewModel.toggleArrangementTrackMute(id) },
-                            onToggleTrackSolo = { id -> viewModel.toggleArrangementTrackSolo(id) }
+                            onToggleTrackSolo = { id -> viewModel.toggleArrangementTrackSolo(id) },
+                            routingState = mixerRoutingState,
+                            onCreateSubBus = { name -> viewModel.createSubBus(name) },
+                            onCreateAuxBus = { name -> viewModel.createAuxBus(name) },
+                            onRenameBus = { busId, newName -> viewModel.renameMixerBus(busId, newName) },
+                            onDeleteBus = { busId, rerouteToId -> viewModel.deleteMixerBus(busId, rerouteToId) },
+                            onBusVolumeChange = { busId, v -> viewModel.updateMixerBusVolume(busId, v) },
+                            onBusGainDbChange = { busId, db -> viewModel.updateMixerBusGainDb(busId, db) },
+                            onBusPanChange = { busId, pan -> viewModel.updateMixerBusPan(busId, pan) },
+                            onToggleBusMute = { busId -> viewModel.toggleMixerBusMute(busId) },
+                            onToggleBusSolo = { busId -> viewModel.toggleMixerBusSolo(busId) },
+                            onSelectBusOutput = { busId, targetId -> viewModel.setMixerBusOutputDestination(busId, targetId) },
+                            onSelectChannelOutput = { chId, targetId -> viewModel.setChannelOutputDestination(chId, targetId) },
+                            onAddAuxSend = { chId, auxId -> viewModel.addAuxSend(chId, auxId) },
+                            onUpdateAuxSendLevel = { sendId, lvl -> viewModel.updateAuxSendLevel(sendId, lvl) },
+                            onToggleAuxSendTapMode = { sendId -> viewModel.toggleAuxSendTapMode(sendId) },
+                            onToggleAuxSendEnabled = { sendId -> viewModel.toggleAuxSendEnabled(sendId) },
+                            onRemoveAuxSend = { sendId -> viewModel.removeAuxSend(sendId) }
                         )
 
                         AppDestination.SETTINGS -> SettingsScreen(

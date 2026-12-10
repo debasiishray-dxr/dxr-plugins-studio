@@ -12,6 +12,7 @@ import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
+import studio.dxr.pluginstudio.audio.MixerRoutingGraph
 
 /**
  * Persistent Arrangement Project metadata record stored in Room.
@@ -76,7 +77,8 @@ data class AudioTrackEntity(
     val volume: Float = 1.0f,
     val gainDb: Float = 0.0f,
     val pan: Float = 0.0f,
-    val colorName: String = "ELECTRIC_BLUE"
+    val colorName: String = "ELECTRIC_BLUE",
+    val outputBusId: String = MixerRoutingGraph.MASTER_BUS_ID
 )
 
 /**
@@ -125,8 +127,8 @@ data class AudioClipEntity(
 )
 
 /**
- * Project-scoped Unified Mixer settings (MIDI instrument bus, Metronome bus, Master bus, and
- * 3-Band Parametric EQ) stored alongside each [ProjectEntity].
+ * Project-scoped Unified Mixer settings (MIDI instrument bus, Metronome bus, Master bus,
+ * channel output bus assignments, and 3-Band Parametric EQ) stored alongside each [ProjectEntity].
  * Automatically removed via ON DELETE CASCADE when its parent project is deleted.
  */
 @Entity(
@@ -147,11 +149,13 @@ data class ProjectMixerSettingsEntity(
     val midiPan: Float = 0.0f,
     val midiMuted: Boolean = false,
     val midiSoloed: Boolean = false,
+    val midiOutputBusId: String = MixerRoutingGraph.MASTER_BUS_ID,
     val metronomeVolume: Float = 0.72f,
     val metronomeGainDb: Float = 0.0f,
     val metronomePan: Float = 0.0f,
     val metronomeMuted: Boolean = false,
     val metronomeSoloed: Boolean = false,
+    val metronomeOutputBusId: String = MixerRoutingGraph.MASTER_BUS_ID,
     val masterVolume: Float = 0.85f,
     val masterGainDb: Float = 0.0f,
     val masterPan: Float = 0.0f,
@@ -167,6 +171,77 @@ data class ProjectMixerSettingsEntity(
 )
 
 /**
+ * Persistent Sub-Bus (Group) or Auxiliary Return Bus belonging to a [ProjectEntity].
+ * Automatically removed via ON DELETE CASCADE when its parent project is deleted.
+ */
+@Entity(
+    tableName = "mixer_buses",
+    foreignKeys = [
+        ForeignKey(
+            entity = ProjectEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["projectId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["projectId"]),
+        Index(value = ["projectId", "sortOrder"])
+    ]
+)
+data class MixerBusEntity(
+    @PrimaryKey val id: String,
+    val projectId: String,
+    val name: String,
+    val busType: String,
+    val volume: Float = 1.0f,
+    val gainDb: Float = 0.0f,
+    val pan: Float = 0.0f,
+    val isMuted: Boolean = false,
+    val isSoloed: Boolean = false,
+    val outputBusId: String = MixerRoutingGraph.MASTER_BUS_ID,
+    val sortOrder: Int = 0
+)
+
+/**
+ * Persistent Auxiliary Send connection from a mixer source channel (`sourceChannelId`) to a
+ * shared Auxiliary Bus (`targetAuxBusId`) within a [ProjectEntity].
+ * Enforces uniqueness per `(projectId, sourceChannelId, targetAuxBusId)` so duplicate sends
+ * cannot exist in persistence.
+ */
+@Entity(
+    tableName = "mixer_aux_sends",
+    foreignKeys = [
+        ForeignKey(
+            entity = ProjectEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["projectId"],
+            onDelete = ForeignKey.CASCADE
+        ),
+        ForeignKey(
+            entity = MixerBusEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["targetAuxBusId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["projectId"]),
+        Index(value = ["targetAuxBusId"]),
+        Index(value = ["projectId", "sourceChannelId", "targetAuxBusId"], unique = true)
+    ]
+)
+data class MixerAuxSendEntity(
+    @PrimaryKey val id: String,
+    val projectId: String,
+    val sourceChannelId: String,
+    val targetAuxBusId: String,
+    val sendLevel: Float = 0.5f,
+    val tapMode: String = "POST_FADER",
+    val isEnabled: Boolean = true
+)
+
+/**
  * Lightweight projection for the Project Browser list displaying track & clip counts
  * without loading full child tables into memory.
  */
@@ -177,13 +252,16 @@ data class ProjectSummaryRow(
 )
 
 /**
- * Complete relational bundle for loading, saving, or duplicating a single Arrangement project.
+ * Complete relational bundle for loading, saving, or duplicating a single Arrangement project
+ * including tracks, clips, unified mixer settings, Sub-Buses, Auxiliary Return Buses, and Sends.
  */
 data class ProjectWithArrangement(
     val project: ProjectEntity,
     val tracks: List<AudioTrackEntity>,
     val clips: List<AudioClipEntity>,
-    val mixerSettings: ProjectMixerSettingsEntity? = null
+    val mixerSettings: ProjectMixerSettingsEntity? = null,
+    val buses: List<MixerBusEntity> = emptyList(),
+    val auxSends: List<MixerAuxSendEntity> = emptyList()
 )
 
 @Dao
@@ -196,6 +274,36 @@ interface ProjectMixerSettingsDao {
 
     @Query("DELETE FROM project_mixer_settings WHERE projectId = :projectId")
     suspend fun deleteForProject(projectId: String)
+}
+
+@Dao
+interface MixerBusDao {
+    @Query("SELECT * FROM mixer_buses WHERE projectId = :projectId ORDER BY sortOrder ASC")
+    suspend fun getBusesForProject(projectId: String): List<MixerBusEntity>
+
+    @Query("SELECT * FROM mixer_buses WHERE projectId = :projectId ORDER BY sortOrder ASC")
+    fun observeBusesForProject(projectId: String): Flow<List<MixerBusEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertBuses(buses: List<MixerBusEntity>)
+
+    @Query("DELETE FROM mixer_buses WHERE projectId = :projectId")
+    suspend fun deleteBusesForProject(projectId: String)
+}
+
+@Dao
+interface MixerAuxSendDao {
+    @Query("SELECT * FROM mixer_aux_sends WHERE projectId = :projectId ORDER BY id ASC")
+    suspend fun getSendsForProject(projectId: String): List<MixerAuxSendEntity>
+
+    @Query("SELECT * FROM mixer_aux_sends WHERE projectId = :projectId ORDER BY id ASC")
+    fun observeSendsForProject(projectId: String): Flow<List<MixerAuxSendEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertSends(sends: List<MixerAuxSendEntity>)
+
+    @Query("DELETE FROM mixer_aux_sends WHERE projectId = :projectId")
+    suspend fun deleteSendsForProject(projectId: String)
 }
 
 @Dao
@@ -299,27 +407,41 @@ interface ProjectDao {
     @Query("DELETE FROM audio_tracks WHERE projectId = :projectId")
     suspend fun deleteTracksForProject(projectId: String)
 
+    @Query("DELETE FROM mixer_aux_sends WHERE projectId = :projectId")
+    suspend fun deleteAuxSendsForProject(projectId: String)
+
+    @Query("DELETE FROM mixer_buses WHERE projectId = :projectId")
+    suspend fun deleteBusesForProject(projectId: String)
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertTracks(tracks: List<AudioTrackEntity>)
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertClips(clips: List<AudioClipEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertBuses(buses: List<MixerBusEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAuxSends(sends: List<MixerAuxSendEntity>)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMixerSettings(settings: ProjectMixerSettingsEntity)
 
     /**
-     * Atomically saves a project along with all of its tracks, audio clips, and optional
-     * unified mixer settings inside one SQLite transaction. Uses INSERT-or-UPDATE on [projects]
-     * (never INSERT OR REPLACE) so parent rows never fire spurious ON DELETE CASCADE triggers
-     * before child synchronization.
+     * Atomically saves a project along with all of its tracks, audio clips, unified mixer
+     * settings, Sub-Buses, Auxiliary Return Buses, and Auxiliary Sends inside one SQLite transaction.
+     * Uses INSERT-or-UPDATE on [projects] (never INSERT OR REPLACE) so parent rows never fire
+     * spurious ON DELETE CASCADE triggers before child synchronization.
      */
     @Transaction
     suspend fun saveFullProjectTransaction(
         project: ProjectEntity,
         tracks: List<AudioTrackEntity>,
         clips: List<AudioClipEntity>,
-        mixerSettings: ProjectMixerSettingsEntity? = null
+        mixerSettings: ProjectMixerSettingsEntity? = null,
+        buses: List<MixerBusEntity> = emptyList(),
+        auxSends: List<MixerAuxSendEntity> = emptyList()
     ) {
         val insertedRowId = insertProjectIgnore(project)
         if (insertedRowId == -1L) {
@@ -327,11 +449,19 @@ interface ProjectDao {
         }
         deleteClipsForProject(project.id)
         deleteTracksForProject(project.id)
+        deleteAuxSendsForProject(project.id)
+        deleteBusesForProject(project.id)
         if (tracks.isNotEmpty()) {
             insertTracks(tracks)
         }
         if (clips.isNotEmpty()) {
             insertClips(clips)
+        }
+        if (buses.isNotEmpty()) {
+            insertBuses(buses)
+        }
+        if (auxSends.isNotEmpty()) {
+            insertAuxSends(auxSends)
         }
         if (mixerSettings != null) {
             upsertMixerSettings(mixerSettings)

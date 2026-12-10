@@ -128,9 +128,11 @@ interface MidiProjectDao {
         ProjectEntity::class,
         AudioTrackEntity::class,
         AudioClipEntity::class,
-        ProjectMixerSettingsEntity::class
+        ProjectMixerSettingsEntity::class,
+        MixerBusEntity::class,
+        MixerAuxSendEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class StudioDatabase : RoomDatabase() {
@@ -141,6 +143,8 @@ abstract class StudioDatabase : RoomDatabase() {
     abstract fun audioTrackDao(): AudioTrackDao
     abstract fun audioClipDao(): AudioClipDao
     abstract fun projectMixerSettingsDao(): ProjectMixerSettingsDao
+    abstract fun mixerBusDao(): MixerBusDao
+    abstract fun mixerAuxSendDao(): MixerAuxSendDao
 
     companion object {
         @Volatile private var INSTANCE: StudioDatabase? = null
@@ -282,6 +286,73 @@ abstract class StudioDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Explicit non-destructive migration from schema v4 -> v5 (Phase 4.2 Bus Routing & Aux Sends).
+         * Adds `outputBusId` columns to `audio_tracks` and `project_mixer_settings` (defaulting
+         * safely to `'master_bus'`) and creates `mixer_buses` and `mixer_aux_sends` tables with
+         * cascading foreign keys and indexes while preserving all existing projects, tracks, clips,
+         * and Phase 4.1 mixer settings.
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE audio_tracks ADD COLUMN outputBusId TEXT NOT NULL DEFAULT 'master_bus'")
+                db.execSQL("ALTER TABLE project_mixer_settings ADD COLUMN midiOutputBusId TEXT NOT NULL DEFAULT 'master_bus'")
+                db.execSQL("ALTER TABLE project_mixer_settings ADD COLUMN metronomeOutputBusId TEXT NOT NULL DEFAULT 'master_bus'")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `mixer_buses` (
+                        `id` TEXT NOT NULL,
+                        `projectId` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `busType` TEXT NOT NULL,
+                        `volume` REAL NOT NULL,
+                        `gainDb` REAL NOT NULL,
+                        `pan` REAL NOT NULL,
+                        `isMuted` INTEGER NOT NULL,
+                        `isSoloed` INTEGER NOT NULL,
+                        `outputBusId` TEXT NOT NULL,
+                        `sortOrder` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_mixer_buses_projectId` ON `mixer_buses` (`projectId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_mixer_buses_projectId_sortOrder` ON `mixer_buses` (`projectId`, `sortOrder`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `mixer_aux_sends` (
+                        `id` TEXT NOT NULL,
+                        `projectId` TEXT NOT NULL,
+                        `sourceChannelId` TEXT NOT NULL,
+                        `targetAuxBusId` TEXT NOT NULL,
+                        `sendLevel` REAL NOT NULL,
+                        `tapMode` TEXT NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`targetAuxBusId`) REFERENCES `mixer_buses`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_mixer_aux_sends_projectId` ON `mixer_aux_sends` (`projectId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_mixer_aux_sends_targetAuxBusId` ON `mixer_aux_sends` (`targetAuxBusId`)"
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_mixer_aux_sends_projectId_sourceChannelId_targetAuxBusId` ON `mixer_aux_sends` (`projectId`, `sourceChannelId`, `targetAuxBusId`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): StudioDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -289,7 +360,7 @@ abstract class StudioDatabase : RoomDatabase() {
                     StudioDatabase::class.java,
                     "dxr_plugin_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { INSTANCE = it }
             }

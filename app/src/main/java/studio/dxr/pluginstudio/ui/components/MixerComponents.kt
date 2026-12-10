@@ -401,7 +401,8 @@ fun MixerChannelStripCard(
     modifier: Modifier = Modifier,
     peakRightLevel: Float = peakLevel,
     sourceBadge: String? = null,
-    accentColor: Color = ElectricBlueBright
+    accentColor: Color = ElectricBlueBright,
+    routingFooter: (@Composable () -> Unit)? = null
 ) {
     val screenConfig = LocalStudioScreenConfig.current
     val editable = channel.isConnectedToDsp
@@ -633,6 +634,10 @@ fun MixerChannelStripCard(
                         )
                     )
                 }
+            }
+
+            if (routingFooter != null) {
+                routingFooter()
             }
         }
     }

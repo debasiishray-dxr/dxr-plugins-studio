@@ -31,7 +31,13 @@ import studio.dxr.pluginstudio.arrangement.ArrangementWaveformRepository
 import studio.dxr.pluginstudio.audio.AudioMixerConfig
 import studio.dxr.pluginstudio.audio.AudioWavExporter
 import studio.dxr.pluginstudio.audio.DspAudioEngine
+import studio.dxr.pluginstudio.audio.MixerAuxSend
+import studio.dxr.pluginstudio.audio.MixerBusConfig
+import studio.dxr.pluginstudio.audio.MixerBusType
 import studio.dxr.pluginstudio.audio.MixerMeterSnapshot
+import studio.dxr.pluginstudio.audio.MixerRoutingGraph
+import studio.dxr.pluginstudio.audio.MixerRoutingState
+import studio.dxr.pluginstudio.audio.SendTapMode
 import studio.dxr.pluginstudio.audio.UnifiedMixerMeterSnapshot
 import studio.dxr.pluginstudio.audio.UnifiedMixerSnapshot
 import studio.dxr.pluginstudio.audio.WavAudioPlayerController
@@ -141,6 +147,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     val engineState: StateFlow<AudioEngineState> = audioEngine.engineState
     val mixerConfig: StateFlow<AudioMixerConfig> = audioEngine.mixerConfig
+    val mixerRoutingState: StateFlow<MixerRoutingState> = audioEngine.mixerRoutingState
     val mixerMeters: StateFlow<MixerMeterSnapshot> = audioEngine.mixerMeters
     val unifiedMixerSnapshot: StateFlow<UnifiedMixerSnapshot> = audioEngine.unifiedMixerSnapshot
     val unifiedMixerMeters: StateFlow<UnifiedMixerMeterSnapshot> = audioEngine.unifiedMixerMeters
@@ -326,21 +333,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Phase 3.6 & 4.1: Debounced autosave observer for structural arrangement + unified mixer changes
+        // Phase 3.6, 4.1 & 4.2: Debounced autosave observer for structural arrangement + unified mixer + routing changes
         // (ignores playhead ticks, waveform decode updates, meter refreshes, and transient import banners)
         viewModelScope.launch {
             combine(
                 arrangementState.map { it.toPersistenceFingerprint() }.distinctUntilChanged(),
-                mixerConfig
-            ) { arrFp, mixCfg ->
-                arrFp to mixCfg
+                mixerConfig,
+                mixerRoutingState
+            ) { arrFp, mixCfg, routing ->
+                Triple(arrFp, mixCfg, routing)
             }
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { _ ->
                     if (suppressAutosave.get()) return@collect
                     val st = arrangementState.value
-                    if (st.projectId == null && st.clips.isEmpty()) return@collect
+                    val hasRouting = mixerRoutingState.value.buses.isNotEmpty() || mixerRoutingState.value.auxSends.isNotEmpty()
+                    if (st.projectId == null && st.clips.isEmpty() && !hasRouting) return@collect
                     scheduleDebouncedAutosave()
                 }
         }
@@ -973,6 +982,281 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         audioEngine.resetMixerClipIndicators()
     }
 
+    // --- Phase 4.2 Sub-Bus & Auxiliary Send/Return Routing Controls ---
+
+    fun createSubBus(name: String) {
+        val current = mixerRoutingState.value
+        if (current.buses.size >= MixerRoutingGraph.MAX_BUS_COUNT) {
+            postStatus("Maximum bus limit (${MixerRoutingGraph.MAX_BUS_COUNT}) reached.")
+            return
+        }
+        val nextNum = current.subBuses.size + 1
+        val cleanName = name.trim().ifEmpty { "Sub-Bus $nextNum" }
+        val newBus = MixerBusConfig(
+            id = MixerRoutingGraph.newBusId(MixerBusType.SUB_BUS),
+            name = cleanName,
+            type = MixerBusType.SUB_BUS,
+            volume = 1.0f,
+            gainDb = 0f,
+            pan = 0f,
+            muted = false,
+            soloed = false,
+            outputBusId = MixerRoutingGraph.MASTER_BUS_ID,
+            sortOrder = current.buses.size
+        )
+        audioEngine.updateRoutingState { it.copy(buses = it.buses + newBus) }
+        postStatus("Created Sub-Bus \"$cleanName\"")
+    }
+
+    fun createAuxBus(name: String) {
+        val current = mixerRoutingState.value
+        if (current.buses.size >= MixerRoutingGraph.MAX_BUS_COUNT) {
+            postStatus("Maximum bus limit (${MixerRoutingGraph.MAX_BUS_COUNT}) reached.")
+            return
+        }
+        val nextNum = current.auxBuses.size + 1
+        val cleanName = name.trim().ifEmpty { "Aux $nextNum" }
+        val newBus = MixerBusConfig(
+            id = MixerRoutingGraph.newBusId(MixerBusType.AUX_BUS),
+            name = cleanName,
+            type = MixerBusType.AUX_BUS,
+            volume = 1.0f,
+            gainDb = 0f,
+            pan = 0f,
+            muted = false,
+            soloed = false,
+            outputBusId = MixerRoutingGraph.MASTER_BUS_ID,
+            sortOrder = current.buses.size
+        )
+        audioEngine.updateRoutingState { it.copy(buses = it.buses + newBus) }
+        postStatus("Created Aux Return \"$cleanName\"")
+    }
+
+    fun renameMixerBus(busId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) {
+            postStatus("Bus name cannot be empty.")
+            return
+        }
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                buses = state.buses.map { b ->
+                    if (b.id == busId) b.copy(name = clean) else b
+                }
+            )
+        }
+        postStatus("Renamed bus to \"$clean\"")
+    }
+
+    fun updateMixerBusVolume(busId: String, volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                buses = state.buses.map { b ->
+                    if (b.id == busId) b.copy(volume = clamped) else b
+                }
+            )
+        }
+    }
+
+    fun updateMixerBusGainDb(busId: String, gainDb: Float) {
+        val clamped = gainDb.coerceIn(-24f, 12f)
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                buses = state.buses.map { b ->
+                    if (b.id == busId) b.copy(gainDb = clamped) else b
+                }
+            )
+        }
+    }
+
+    fun updateMixerBusPan(busId: String, pan: Float) {
+        val clamped = pan.coerceIn(-1f, 1f)
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                buses = state.buses.map { b ->
+                    if (b.id == busId) b.copy(pan = clamped) else b
+                }
+            )
+        }
+    }
+
+    fun toggleMixerBusMute(busId: String) {
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                buses = state.buses.map { b ->
+                    if (b.id == busId) b.copy(muted = !b.muted) else b
+                }
+            )
+        }
+    }
+
+    fun toggleMixerBusSolo(busId: String) {
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                buses = state.buses.map { b ->
+                    if (b.id == busId) b.copy(soloed = !b.soloed) else b
+                }
+            )
+        }
+    }
+
+    fun setMixerBusOutputDestination(busId: String, targetBusId: String) {
+        val current = mixerRoutingState.value
+        val validation = MixerRoutingGraph.validateBusOutputRoute(current.buses, busId, targetBusId)
+        if (!validation.isValid) {
+            postStatus(validation.reason ?: "Invalid bus routing destination.")
+            return
+        }
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                buses = state.buses.map { b ->
+                    if (b.id == busId) b.copy(outputBusId = targetBusId) else b
+                }
+            )
+        }
+    }
+
+    fun setChannelOutputDestination(channelId: String, targetBusId: String) {
+        val currentBuses = mixerRoutingState.value.buses
+        val validation = MixerRoutingGraph.validateChannelOutputRoute(currentBuses, targetBusId)
+        if (!validation.isValid) {
+            postStatus(validation.reason ?: "Invalid channel routing destination.")
+            return
+        }
+        when (channelId) {
+            UnifiedMixerSnapshot.CHANNEL_ID_MIDI -> {
+                audioEngine.updateMixerConfig {
+                    it.copy(instrumentChannel = it.instrumentChannel.copy(outputBusId = targetBusId))
+                }
+            }
+            UnifiedMixerSnapshot.CHANNEL_ID_METRONOME -> {
+                audioEngine.updateMixerConfig {
+                    it.copy(metronomeChannel = it.metronomeChannel.copy(outputBusId = targetBusId))
+                }
+            }
+            else -> {
+                arrangementController.setTrackOutputBus(channelId, targetBusId)
+            }
+        }
+    }
+
+    fun deleteMixerBus(
+        busId: String,
+        rerouteDestinationBusId: String = MixerRoutingGraph.MASTER_BUS_ID
+    ) {
+        val currentRouting = mixerRoutingState.value
+        val targetBus = currentRouting.buses.firstOrNull { it.id == busId } ?: return
+
+        val assignments = buildMap<String, String> {
+            put(UnifiedMixerSnapshot.CHANNEL_ID_MIDI, mixerConfig.value.instrumentChannel.outputBusId)
+            put(UnifiedMixerSnapshot.CHANNEL_ID_METRONOME, mixerConfig.value.metronomeChannel.outputBusId)
+            arrangementState.value.tracks.forEach { put(it.id, it.outputBusId) }
+        }
+
+        val outcome = MixerRoutingGraph.deleteBusSafely(
+            routing = currentRouting,
+            channelOutputAssignments = assignments,
+            busIdToDelete = busId,
+            requestedRerouteBusId = rerouteDestinationBusId
+        )
+
+        val fallback = outcome.resolvedFallbackBusId
+        if (UnifiedMixerSnapshot.CHANNEL_ID_MIDI in outcome.reroutedChannelIds ||
+            UnifiedMixerSnapshot.CHANNEL_ID_METRONOME in outcome.reroutedChannelIds
+        ) {
+            audioEngine.updateMixerConfig { cfg ->
+                cfg.copy(
+                    instrumentChannel = if (cfg.instrumentChannel.outputBusId == busId) {
+                        cfg.instrumentChannel.copy(outputBusId = fallback)
+                    } else cfg.instrumentChannel,
+                    metronomeChannel = if (cfg.metronomeChannel.outputBusId == busId) {
+                        cfg.metronomeChannel.copy(outputBusId = fallback)
+                    } else cfg.metronomeChannel
+                )
+            }
+        }
+        arrangementController.rerouteTracksFromBus(busId, fallback)
+        audioEngine.setRoutingState(outcome.updatedRouting)
+
+        val fallbackName = if (fallback == MixerRoutingGraph.MASTER_BUS_ID) {
+            MixerRoutingGraph.MASTER_BUS_LABEL
+        } else {
+            outcome.updatedRouting.buses.firstOrNull { it.id == fallback }?.name
+                ?: MixerRoutingGraph.MASTER_BUS_LABEL
+        }
+        val detail = when {
+            outcome.reroutedChannelIds.isNotEmpty() || outcome.reroutedBusCount > 0 ->
+                "Deleted \"${targetBus.name}\" · rerouted connections to $fallbackName"
+            outcome.removedSendCount > 0 ->
+                "Deleted \"${targetBus.name}\" · removed ${outcome.removedSendCount} send(s)"
+            else -> "Deleted \"${targetBus.name}\""
+        }
+        postStatus(detail)
+    }
+
+    fun addAuxSend(sourceChannelId: String, targetAuxBusId: String, initialLevel: Float = 0.5f) {
+        val current = mixerRoutingState.value
+        val validation = MixerRoutingGraph.validateNewAuxSend(current, sourceChannelId, targetAuxBusId)
+        if (!validation.isValid) {
+            postStatus(validation.reason ?: "Unable to add auxiliary send.")
+            return
+        }
+        val send = MixerAuxSend(
+            id = MixerRoutingGraph.newSendId(),
+            sourceChannelId = sourceChannelId,
+            targetAuxBusId = targetAuxBusId,
+            level = initialLevel.coerceIn(0f, 1f),
+            tapMode = SendTapMode.POST_FADER,
+            enabled = true
+        )
+        audioEngine.updateRoutingState { it.copy(auxSends = it.auxSends + send) }
+    }
+
+    fun updateAuxSendLevel(sendId: String, level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                auxSends = state.auxSends.map { s ->
+                    if (s.id == sendId) s.copy(level = clamped) else s
+                }
+            )
+        }
+    }
+
+    fun toggleAuxSendTapMode(sendId: String) {
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                auxSends = state.auxSends.map { s ->
+                    if (s.id == sendId) {
+                        val nextMode = if (s.tapMode == SendTapMode.POST_FADER) {
+                            SendTapMode.PRE_FADER
+                        } else {
+                            SendTapMode.POST_FADER
+                        }
+                        s.copy(tapMode = nextMode)
+                    } else s
+                }
+            )
+        }
+    }
+
+    fun toggleAuxSendEnabled(sendId: String) {
+        audioEngine.updateRoutingState { state ->
+            state.copy(
+                auxSends = state.auxSends.map { s ->
+                    if (s.id == sendId) s.copy(enabled = !s.enabled) else s
+                }
+            )
+        }
+    }
+
+    fun removeAuxSend(sendId: String) {
+        audioEngine.updateRoutingState { state ->
+            state.copy(auxSends = state.auxSends.filterNot { it.id == sendId })
+        }
+    }
+
     fun exportMidiSequenceToWav(destinationUri: Uri) {
         val midi = midiState.value
         val inst = _instrumentState.value
@@ -1050,6 +1334,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val removed = arrangementController.removeEmptyTrack(trackId)
         if (!removed) {
             postStatus("Only empty tracks can be removed (minimum 1 track required).")
+        } else {
+            audioEngine.updateRoutingState { state ->
+                state.copy(auxSends = state.auxSends.filterNot { it.sourceChannelId == trackId })
+            }
         }
     }
 
@@ -1396,7 +1684,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val result = projectRepository.saveArrangementProject(
                 state = snapshot,
                 sampleRate = settings.value.sampleRate,
-                mixerConfig = mixerConfig.value
+                mixerConfig = mixerConfig.value,
+                routingState = mixerRoutingState.value
             )
             result.fold(
                 onSuccess = { saved ->
@@ -1439,7 +1728,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val result = projectRepository.loadLastOrMostRecentProjectWithMixer(preferredId)
         result.onSuccess { restored ->
             if (restored != null) {
-                applyRestoredProjectState(restored.arrangementState, restored.mixerConfig)
+                applyRestoredProjectState(
+                    restored = restored.arrangementState,
+                    restoredMixerConfig = restored.mixerConfig,
+                    restoredRoutingState = restored.routingState
+                )
             }
         }.onFailure { err ->
             _projectSaveState.update {
@@ -1453,7 +1746,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun applyRestoredProjectState(
         restored: ArrangementState,
-        restoredMixerConfig: AudioMixerConfig? = null
+        restoredMixerConfig: AudioMixerConfig? = null,
+        restoredRoutingState: MixerRoutingState = MixerRoutingState()
     ) {
         // Always stop playback safely when restoring or switching projects (never auto-play on open)
         playbackHost.stopArrangementFromUi()
@@ -1464,6 +1758,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         try {
             arrangementController.loadProjectState(restored)
             midiWorkspaceEngine.setBpm(restored.bpm)
+            audioEngine.setRoutingState(restoredRoutingState)
             if (restoredMixerConfig != null) {
                 audioEngine.updateMixerConfig { restoredMixerConfig }
             }
@@ -1505,7 +1800,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 sampleRate = settings.value.sampleRate
             )
             result.onSuccess { created ->
-                applyRestoredProjectState(created, AudioMixerConfig())
+                applyRestoredProjectState(created, AudioMixerConfig(), MixerRoutingState())
                 postStatus("Created project \"${created.projectName}\"")
                 onCreated()
             }.onFailure { err ->
@@ -1525,7 +1820,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             val result = projectRepository.loadProjectWithMixer(projectId)
             result.onSuccess { restored ->
-                applyRestoredProjectState(restored.arrangementState, restored.mixerConfig)
+                applyRestoredProjectState(
+                    restored = restored.arrangementState,
+                    restoredMixerConfig = restored.mixerConfig,
+                    restoredRoutingState = restored.routingState
+                )
                 postStatus("Opened \"${restored.arrangementState.projectName}\"")
                 onOpened()
             }.onFailure { err ->
@@ -1595,7 +1894,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 if (deletingActive) {
                     val next = projectRepository.loadLastOrMostRecentProjectWithMixer(preferredProjectId = null).getOrNull()
                     if (next != null) {
-                        applyRestoredProjectState(next.arrangementState, next.mixerConfig)
+                        applyRestoredProjectState(next.arrangementState, next.mixerConfig, next.routingState)
                     } else {
                         val blank = ProjectPersistenceMapper.toArrangementState(
                             ProjectPersistenceMapper.createEmptyProjectBundle(
@@ -1606,6 +1905,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         suppressAutosave.set(true)
                         try {
                             arrangementController.loadProjectState(blank)
+                            audioEngine.setRoutingState(MixerRoutingState())
                             playbackHost.arrangementPlaybackEngine.updateSnapshot(arrangementController.state.value)
                         } finally {
                             suppressAutosave.set(false)

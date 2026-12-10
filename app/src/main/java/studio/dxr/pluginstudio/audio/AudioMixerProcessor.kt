@@ -18,7 +18,8 @@ data class MixerChannelConfig(
     val balance: Float = 0f,         // -1.0 Left .. 0.0 Center .. +1.0 Right
     val muted: Boolean = false,
     val soloed: Boolean = false,
-    val isConnectedToDsp: Boolean = true
+    val isConnectedToDsp: Boolean = true,
+    val outputBusId: String = MixerRoutingGraph.MASTER_BUS_ID
 )
 
 data class AudioMixerConfig(

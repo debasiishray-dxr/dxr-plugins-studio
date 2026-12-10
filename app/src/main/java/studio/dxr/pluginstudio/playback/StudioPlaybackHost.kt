@@ -400,7 +400,8 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                 muted = track.isMuted,
                 soloed = track.isSoloed,
                 outputBus = MixerOutputBus.MASTER,
-                isConnectedToDsp = true
+                isConnectedToDsp = true,
+                outputBusId = track.outputBusId
             )
         }
         audioEngine.updateArrangementTrackChannels(channels)

@@ -6,8 +6,14 @@ import kotlinx.coroutines.withContext
 import studio.dxr.pluginstudio.audio.AudioMixerConfig
 import studio.dxr.pluginstudio.audio.BiquadFilterType
 import studio.dxr.pluginstudio.audio.EqBandConfig
+import studio.dxr.pluginstudio.audio.MixerAuxSend
+import studio.dxr.pluginstudio.audio.MixerBusConfig
+import studio.dxr.pluginstudio.audio.MixerBusType
 import studio.dxr.pluginstudio.audio.MixerChannelConfig
+import studio.dxr.pluginstudio.audio.MixerRoutingGraph
+import studio.dxr.pluginstudio.audio.MixerRoutingState
 import studio.dxr.pluginstudio.audio.ParametricEqConfig
+import studio.dxr.pluginstudio.audio.SendTapMode
 import studio.dxr.pluginstudio.model.ArrangementClip
 import studio.dxr.pluginstudio.model.ArrangementSnapMode
 import studio.dxr.pluginstudio.model.ArrangementState
@@ -21,7 +27,8 @@ import kotlin.math.ceil
 
 data class LoadedProjectBundle(
     val arrangementState: ArrangementState,
-    val mixerConfig: AudioMixerConfig?
+    val mixerConfig: AudioMixerConfig?,
+    val routingState: MixerRoutingState = MixerRoutingState()
 )
 
 enum class ProjectSaveStatus {
@@ -39,12 +46,14 @@ data class ProjectSaveUiState(
 )
 
 /**
- * Pure, JVM-testable mapper between in-memory [ArrangementState] and Room persistence entities.
+ * Pure, JVM-testable mapper between in-memory [ArrangementState], [AudioMixerConfig],
+ * [MixerRoutingState], and Room persistence entities.
  *
  * Guarantees:
- * - Preserves exact track order, mute/solo/color settings, clip IDs, clip-to-track assignments,
- *   exact beat positions, clip durations, WAV format metadata, and persistable URI flags.
- * - Preserves duplicate clips as separate clip instances with unique IDs.
+ * - Preserves exact track order, mute/solo/color/outputBusId settings, clip IDs, clip-to-track
+ *   assignments, exact beat positions, clip durations, WAV format metadata, and persistable URI flags.
+ * - Preserves Sub-Buses, Auxiliary Return Buses, Auxiliary Sends (levels, Pre/Post mode, enabled),
+ *   and channel-to-bus routing assignments with cycle & orphan safety.
  * - Stores only lightweight waveform cache key hints — NEVER stores PCM audio or peak buffers.
  * - Restores opened projects to a safe stopped state (`playheadBeat = 0.0`).
  */
@@ -57,8 +66,23 @@ object ProjectPersistenceMapper {
 
     fun toMixerSettingsEntity(
         projectId: String,
-        config: AudioMixerConfig
+        config: AudioMixerConfig,
+        validSubBusIds: Set<String>? = null
     ): ProjectMixerSettingsEntity {
+        val midiOut = config.instrumentChannel.outputBusId.let { target ->
+            if (target == MixerRoutingGraph.MASTER_BUS_ID || validSubBusIds == null || target in validSubBusIds) {
+                target
+            } else {
+                MixerRoutingGraph.MASTER_BUS_ID
+            }
+        }
+        val metroOut = config.metronomeChannel.outputBusId.let { target ->
+            if (target == MixerRoutingGraph.MASTER_BUS_ID || validSubBusIds == null || target in validSubBusIds) {
+                target
+            } else {
+                MixerRoutingGraph.MASTER_BUS_ID
+            }
+        }
         return ProjectMixerSettingsEntity(
             projectId = projectId,
             midiVolume = config.instrumentChannel.volume.coerceIn(0f, 1f),
@@ -66,11 +90,13 @@ object ProjectPersistenceMapper {
             midiPan = config.instrumentChannel.balance.coerceIn(-1f, 1f),
             midiMuted = config.instrumentChannel.muted,
             midiSoloed = config.instrumentChannel.soloed,
+            midiOutputBusId = midiOut,
             metronomeVolume = config.metronomeChannel.volume.coerceIn(0f, 1f),
             metronomeGainDb = config.metronomeChannel.gainDb.coerceIn(-24f, 12f),
             metronomePan = config.metronomeChannel.balance.coerceIn(-1f, 1f),
             metronomeMuted = config.metronomeChannel.muted,
             metronomeSoloed = config.metronomeChannel.soloed,
+            metronomeOutputBusId = metroOut,
             masterVolume = config.masterVolume.coerceIn(0f, 1f),
             masterGainDb = config.masterGainDb.coerceIn(-18f, 18f),
             masterPan = config.masterBalance.coerceIn(-1f, 1f),
@@ -86,8 +112,17 @@ object ProjectPersistenceMapper {
         )
     }
 
-    fun toMixerConfig(entity: ProjectMixerSettingsEntity?): AudioMixerConfig {
+    fun toMixerConfig(
+        entity: ProjectMixerSettingsEntity?,
+        validSubBusIds: Set<String>? = null
+    ): AudioMixerConfig {
         if (entity == null) return AudioMixerConfig()
+        val midiOut = entity.midiOutputBusId.takeIf {
+            it == MixerRoutingGraph.MASTER_BUS_ID || validSubBusIds == null || it in validSubBusIds
+        } ?: MixerRoutingGraph.MASTER_BUS_ID
+        val metroOut = entity.metronomeOutputBusId.takeIf {
+            it == MixerRoutingGraph.MASTER_BUS_ID || validSubBusIds == null || it in validSubBusIds
+        } ?: MixerRoutingGraph.MASTER_BUS_ID
         return AudioMixerConfig(
             instrumentChannel = MixerChannelConfig(
                 id = "inst_bus",
@@ -97,7 +132,8 @@ object ProjectPersistenceMapper {
                 balance = entity.midiPan.coerceIn(-1f, 1f),
                 muted = entity.midiMuted,
                 soloed = entity.midiSoloed,
-                isConnectedToDsp = true
+                isConnectedToDsp = true,
+                outputBusId = midiOut
             ),
             metronomeChannel = MixerChannelConfig(
                 id = "metro_bus",
@@ -107,7 +143,8 @@ object ProjectPersistenceMapper {
                 balance = entity.metronomePan.coerceIn(-1f, 1f),
                 muted = entity.metronomeMuted,
                 soloed = entity.metronomeSoloed,
-                isConnectedToDsp = true
+                isConnectedToDsp = true,
+                outputBusId = metroOut
             ),
             masterVolume = entity.masterVolume.coerceIn(0f, 1f),
             masterGainDb = entity.masterGainDb.coerceIn(-18f, 18f),
@@ -137,11 +174,106 @@ object ProjectPersistenceMapper {
         )
     }
 
+    fun toBusEntities(
+        projectId: String,
+        routingState: MixerRoutingState
+    ): List<MixerBusEntity> {
+        val sanitized = MixerRoutingGraph.sanitizeBuses(routingState.buses)
+        return sanitized.mapIndexed { index, bus ->
+            MixerBusEntity(
+                id = bus.id,
+                projectId = projectId,
+                name = bus.name.trim().ifEmpty {
+                    if (bus.type == MixerBusType.SUB_BUS) "Sub-Bus ${index + 1}" else "Aux ${index + 1}"
+                },
+                busType = bus.type.name,
+                volume = bus.volume.coerceIn(0f, 1.5f),
+                gainDb = bus.gainDb.coerceIn(-24f, 12f),
+                pan = bus.pan.coerceIn(-1f, 1f),
+                isMuted = bus.muted,
+                isSoloed = bus.soloed,
+                outputBusId = bus.outputBusId,
+                sortOrder = index
+            )
+        }
+    }
+
+    fun toAuxSendEntities(
+        projectId: String,
+        routingState: MixerRoutingState,
+        validAuxBusIds: Set<String>
+    ): List<MixerAuxSendEntity> {
+        val seenPairs = HashSet<String>(routingState.auxSends.size)
+        return routingState.auxSends.mapNotNull { send ->
+            if (send.targetAuxBusId !in validAuxBusIds) return@mapNotNull null
+            val key = "${send.sourceChannelId}|${send.targetAuxBusId}"
+            if (!seenPairs.add(key)) return@mapNotNull null
+            MixerAuxSendEntity(
+                id = send.id.takeIf { it.isNotBlank() } ?: MixerRoutingGraph.newSendId(),
+                projectId = projectId,
+                sourceChannelId = send.sourceChannelId,
+                targetAuxBusId = send.targetAuxBusId,
+                sendLevel = send.level.coerceIn(0f, 1.5f),
+                tapMode = send.tapMode.name,
+                isEnabled = send.enabled
+            )
+        }
+    }
+
+    fun toRoutingState(
+        busEntities: List<MixerBusEntity>,
+        sendEntities: List<MixerAuxSendEntity>
+    ): MixerRoutingState {
+        val rawBuses = busEntities
+            .sortedBy { it.sortOrder }
+            .mapIndexed { idx, entity ->
+                val busType = MixerBusType.entries.firstOrNull { it.name == entity.busType }
+                    ?: MixerBusType.SUB_BUS
+                MixerBusConfig(
+                    id = entity.id,
+                    name = entity.name,
+                    type = busType,
+                    volume = entity.volume.coerceIn(0f, 1.5f),
+                    gainDb = entity.gainDb.coerceIn(-24f, 12f),
+                    pan = entity.pan.coerceIn(-1f, 1f),
+                    muted = entity.isMuted,
+                    soloed = entity.isSoloed,
+                    outputBusId = entity.outputBusId,
+                    sortOrder = idx
+                )
+            }
+        val safeBuses = MixerRoutingGraph.sanitizeBuses(rawBuses)
+        val validAuxIds = safeBuses.filter { it.type == MixerBusType.AUX_BUS }.map { it.id }.toSet()
+
+        val seenPairs = HashSet<String>(sendEntities.size)
+        val safeSends = sendEntities.mapNotNull { entity ->
+            if (entity.targetAuxBusId !in validAuxIds) return@mapNotNull null
+            val key = "${entity.sourceChannelId}|${entity.targetAuxBusId}"
+            if (!seenPairs.add(key)) return@mapNotNull null
+            val tapMode = SendTapMode.entries.firstOrNull { it.name == entity.tapMode }
+                ?: SendTapMode.POST_FADER
+            MixerAuxSend(
+                id = entity.id,
+                sourceChannelId = entity.sourceChannelId,
+                targetAuxBusId = entity.targetAuxBusId,
+                level = entity.sendLevel.coerceIn(0f, 1.5f),
+                tapMode = tapMode,
+                enabled = entity.isEnabled
+            )
+        }
+
+        return MixerRoutingState(
+            buses = safeBuses,
+            auxSends = safeSends
+        )
+    }
+
     fun toEntities(
         state: ArrangementState,
         sampleRate: Int = 44_100,
         nowMs: Long = System.currentTimeMillis(),
-        mixerConfig: AudioMixerConfig? = null
+        mixerConfig: AudioMixerConfig? = null,
+        routingState: MixerRoutingState = MixerRoutingState()
     ): ProjectWithArrangement {
         val resolvedProjectId = state.projectId?.takeIf { it.isNotBlank() }
             ?: "proj_${UUID.randomUUID()}"
@@ -158,6 +290,16 @@ object ProjectPersistenceMapper {
             beatsPerBar = safeBeatsPerBar
         )
 
+        val busEntities = toBusEntities(resolvedProjectId, routingState)
+        val validSubBusIds = busEntities
+            .filter { it.busType == MixerBusType.SUB_BUS.name }
+            .map { it.id }
+            .toSet()
+        val validAuxBusIds = busEntities
+            .filter { it.busType == MixerBusType.AUX_BUS.name }
+            .map { it.id }
+            .toSet()
+
         val tracks = state.tracks.ifEmpty {
             listOf(
                 ArrangementTrack(
@@ -171,6 +313,11 @@ object ProjectPersistenceMapper {
         val validTrackIds = tracks.map { it.id }.toSet()
 
         val trackEntities = tracks.mapIndexed { index, track ->
+            val safeOutBus = if (track.outputBusId in validSubBusIds) {
+                track.outputBusId
+            } else {
+                MixerRoutingGraph.MASTER_BUS_ID
+            }
             AudioTrackEntity(
                 id = track.id,
                 projectId = resolvedProjectId,
@@ -181,7 +328,8 @@ object ProjectPersistenceMapper {
                 volume = track.volume.coerceIn(0f, 1f),
                 gainDb = track.gainDb.coerceIn(-24f, 12f),
                 pan = track.pan.coerceIn(-1f, 1f),
-                colorName = track.color.name
+                colorName = track.color.name,
+                outputBusId = safeOutBus
             )
         }
 
@@ -227,13 +375,18 @@ object ProjectPersistenceMapper {
             schemaVersion = ProjectEntity.CURRENT_PROJECT_SCHEMA_VERSION
         )
 
-        val mixerSettingsEntity = mixerConfig?.let { toMixerSettingsEntity(resolvedProjectId, it) }
+        val mixerSettingsEntity = mixerConfig?.let {
+            toMixerSettingsEntity(resolvedProjectId, it, validSubBusIds = validSubBusIds)
+        }
+        val auxSendEntities = toAuxSendEntities(resolvedProjectId, routingState, validAuxBusIds)
 
         return ProjectWithArrangement(
             project = projectEntity,
             tracks = trackEntities,
             clips = clipEntities,
-            mixerSettings = mixerSettingsEntity
+            mixerSettings = mixerSettingsEntity,
+            buses = busEntities,
+            auxSends = auxSendEntities
         )
     }
 
@@ -243,11 +396,21 @@ object ProjectPersistenceMapper {
         val safeBeatsPerBar = project.beatsPerBar.coerceIn(2, 12)
         val safeBeatUnit = project.beatUnit.takeIf { it in setOf(2, 4, 8, 16) } ?: 4
 
+        val validSubBusIds = bundle.buses
+            .filter { it.busType == MixerBusType.SUB_BUS.name }
+            .map { it.id }
+            .toSet()
+
         val orderedTracks = bundle.tracks
             .sortedBy { it.trackOrder }
             .mapIndexed { idx, entity ->
                 val color = ArrangementTrackColor.entries.firstOrNull { it.name == entity.colorName }
                     ?: ArrangementTrackColor.entries[idx % ArrangementTrackColor.entries.size]
+                val safeOutBus = if (entity.outputBusId in validSubBusIds) {
+                    entity.outputBusId
+                } else {
+                    MixerRoutingGraph.MASTER_BUS_ID
+                }
                 ArrangementTrack(
                     id = entity.id,
                     number = idx + 1,
@@ -257,7 +420,8 @@ object ProjectPersistenceMapper {
                     volume = entity.volume.coerceIn(0f, 1f),
                     gainDb = entity.gainDb.coerceIn(-24f, 12f),
                     pan = entity.pan.coerceIn(-1f, 1f),
-                    color = color
+                    color = color,
+                    outputBusId = safeOutBus
                 )
             }
             .ifEmpty {
@@ -340,8 +504,8 @@ object ProjectPersistenceMapper {
 
     /**
      * Deep-copies a persisted project into an independent project bundle with brand-new IDs
-     * for the project, every track, and every clip while preserving all original audio URIs
-     * and clip-to-track relationships.
+     * for the project, every track, every clip, every bus, and every aux send while remapping
+     * all routing connections accurately.
      */
     fun duplicateProjectBundle(
         source: ProjectWithArrangement,
@@ -352,16 +516,46 @@ object ProjectPersistenceMapper {
         val resolvedName = newName?.trim()?.takeIf { it.isNotEmpty() }
             ?: "${source.project.name} (Copy)"
 
+        // 1. Remap Bus IDs first so tracks, mixer settings, nested buses, and aux sends point to new IDs
+        val busIdMap = mutableMapOf<String, String>()
+        source.buses.sortedBy { it.sortOrder }.forEach { bus ->
+            val type = MixerBusType.entries.firstOrNull { it.name == bus.busType } ?: MixerBusType.SUB_BUS
+            busIdMap[bus.id] = MixerRoutingGraph.newBusId(type)
+        }
+        val duplicatedBuses = source.buses
+            .sortedBy { it.sortOrder }
+            .mapIndexed { idx, bus ->
+                val newBusId = busIdMap[bus.id] ?: MixerRoutingGraph.newBusId(MixerBusType.SUB_BUS)
+                val mappedOutput = if (bus.outputBusId == MixerRoutingGraph.MASTER_BUS_ID) {
+                    MixerRoutingGraph.MASTER_BUS_ID
+                } else {
+                    busIdMap[bus.outputBusId] ?: MixerRoutingGraph.MASTER_BUS_ID
+                }
+                bus.copy(
+                    id = newBusId,
+                    projectId = newProjectId,
+                    outputBusId = mappedOutput,
+                    sortOrder = idx
+                )
+            }
+
+        // 2. Remap Track IDs and their outputBusId
         val trackIdMap = mutableMapOf<String, String>()
         val duplicatedTracks = source.tracks
             .sortedBy { it.trackOrder }
             .mapIndexed { idx, trk ->
                 val newTrackId = "trk_${UUID.randomUUID()}"
                 trackIdMap[trk.id] = newTrackId
+                val mappedOutput = if (trk.outputBusId == MixerRoutingGraph.MASTER_BUS_ID) {
+                    MixerRoutingGraph.MASTER_BUS_ID
+                } else {
+                    busIdMap[trk.outputBusId] ?: MixerRoutingGraph.MASTER_BUS_ID
+                }
                 trk.copy(
                     id = newTrackId,
                     projectId = newProjectId,
-                    trackOrder = idx
+                    trackOrder = idx,
+                    outputBusId = mappedOutput
                 )
             }
 
@@ -378,6 +572,33 @@ object ProjectPersistenceMapper {
                 )
             }
 
+        val duplicatedMixerSettings = source.mixerSettings?.let { ms ->
+            ms.copy(
+                projectId = newProjectId,
+                midiOutputBusId = if (ms.midiOutputBusId == MixerRoutingGraph.MASTER_BUS_ID) {
+                    MixerRoutingGraph.MASTER_BUS_ID
+                } else {
+                    busIdMap[ms.midiOutputBusId] ?: MixerRoutingGraph.MASTER_BUS_ID
+                },
+                metronomeOutputBusId = if (ms.metronomeOutputBusId == MixerRoutingGraph.MASTER_BUS_ID) {
+                    MixerRoutingGraph.MASTER_BUS_ID
+                } else {
+                    busIdMap[ms.metronomeOutputBusId] ?: MixerRoutingGraph.MASTER_BUS_ID
+                }
+            )
+        }
+
+        val duplicatedSends = source.auxSends.mapNotNull { send ->
+            val mappedAuxId = busIdMap[send.targetAuxBusId] ?: return@mapNotNull null
+            val mappedSourceId = trackIdMap[send.sourceChannelId] ?: send.sourceChannelId
+            send.copy(
+                id = MixerRoutingGraph.newSendId(),
+                projectId = newProjectId,
+                sourceChannelId = mappedSourceId,
+                targetAuxBusId = mappedAuxId
+            )
+        }
+
         val duplicatedProject = source.project.copy(
             id = newProjectId,
             name = resolvedName,
@@ -389,7 +610,9 @@ object ProjectPersistenceMapper {
             project = duplicatedProject,
             tracks = duplicatedTracks,
             clips = duplicatedClips,
-            mixerSettings = source.mixerSettings?.copy(projectId = newProjectId)
+            mixerSettings = duplicatedMixerSettings,
+            buses = duplicatedBuses,
+            auxSends = duplicatedSends
         )
     }
 
@@ -448,10 +671,8 @@ object ProjectPersistenceMapper {
 
 /**
  * Repository coordinating all Room persistence operations for Arrangement projects, tracks,
- * and audio clips through the single [StudioDatabase] instance.
- *
- * All database operations execute strictly off the main thread (`Dispatchers.IO`), use atomic
- * Room transactions for multi-table writes, and NEVER delete user-owned audio files on disk.
+ * audio clips, unified mixer settings, Sub-Buses, Auxiliary Return Buses, and Auxiliary Sends
+ * through the single [StudioDatabase] instance.
  */
 class ProjectRepository(
     private val database: StudioDatabase
@@ -460,6 +681,8 @@ class ProjectRepository(
     private val trackDao: AudioTrackDao = database.audioTrackDao()
     private val clipDao: AudioClipDao = database.audioClipDao()
     private val mixerSettingsDao: ProjectMixerSettingsDao = database.projectMixerSettingsDao()
+    private val busDao: MixerBusDao = database.mixerBusDao()
+    private val auxSendDao: MixerAuxSendDao = database.mixerAuxSendDao()
 
     val projectSummaries: Flow<List<ProjectSummaryRow>> = projectDao.observeProjectSummaries()
 
@@ -489,7 +712,9 @@ class ProjectRepository(
                 mixerSettings = ProjectPersistenceMapper.toMixerSettingsEntity(
                     bundle.project.id,
                     AudioMixerConfig()
-                )
+                ),
+                buses = emptyList(),
+                auxSends = emptyList()
             )
             ProjectPersistenceMapper.toArrangementState(bundle)
         }
@@ -498,19 +723,23 @@ class ProjectRepository(
     suspend fun saveArrangementProject(
         state: ArrangementState,
         sampleRate: Int = 44_100,
-        mixerConfig: AudioMixerConfig? = null
+        mixerConfig: AudioMixerConfig? = null,
+        routingState: MixerRoutingState = MixerRoutingState()
     ): Result<ArrangementState> = withContext(Dispatchers.IO) {
         runCatching {
             val bundle = ProjectPersistenceMapper.toEntities(
                 state = state,
                 sampleRate = sampleRate,
-                mixerConfig = mixerConfig
+                mixerConfig = mixerConfig,
+                routingState = routingState
             )
             projectDao.saveFullProjectTransaction(
                 project = bundle.project,
                 tracks = bundle.tracks,
                 clips = bundle.clips,
-                mixerSettings = bundle.mixerSettings
+                mixerSettings = bundle.mixerSettings,
+                buses = bundle.buses,
+                auxSends = bundle.auxSends
             )
             state.copy(
                 projectId = bundle.project.id,
@@ -532,15 +761,24 @@ class ProjectRepository(
                 val tracks = trackDao.getTracksForProject(projectId)
                 val clips = clipDao.getClipsForProject(projectId)
                 val mixerEntity = mixerSettingsDao.getForProject(projectId)
+                val buses = busDao.getBusesForProject(projectId)
+                val sends = auxSendDao.getSendsForProject(projectId)
                 val bundle = ProjectWithArrangement(
                     project = project,
                     tracks = tracks,
                     clips = clips,
-                    mixerSettings = mixerEntity
+                    mixerSettings = mixerEntity,
+                    buses = buses,
+                    auxSends = sends
                 )
+                val routing = ProjectPersistenceMapper.toRoutingState(buses, sends)
+                val validSubIds = routing.subBuses.map { it.id }.toSet()
                 LoadedProjectBundle(
                     arrangementState = ProjectPersistenceMapper.toArrangementState(bundle),
-                    mixerConfig = mixerEntity?.let { ProjectPersistenceMapper.toMixerConfig(it) }
+                    mixerConfig = mixerEntity?.let {
+                        ProjectPersistenceMapper.toMixerConfig(it, validSubBusIds = validSubIds)
+                    },
+                    routingState = routing
                 )
             }
         }
@@ -558,15 +796,24 @@ class ProjectRepository(
             val tracks = trackDao.getTracksForProject(targetProject.id)
             val clips = clipDao.getClipsForProject(targetProject.id)
             val mixerEntity = mixerSettingsDao.getForProject(targetProject.id)
+            val buses = busDao.getBusesForProject(targetProject.id)
+            val sends = auxSendDao.getSendsForProject(targetProject.id)
             val bundle = ProjectWithArrangement(
                 project = targetProject,
                 tracks = tracks,
                 clips = clips,
-                mixerSettings = mixerEntity
+                mixerSettings = mixerEntity,
+                buses = buses,
+                auxSends = sends
             )
+            val routing = ProjectPersistenceMapper.toRoutingState(buses, sends)
+            val validSubIds = routing.subBuses.map { it.id }.toSet()
             LoadedProjectBundle(
                 arrangementState = ProjectPersistenceMapper.toArrangementState(bundle),
-                mixerConfig = mixerEntity?.let { ProjectPersistenceMapper.toMixerConfig(it) }
+                mixerConfig = mixerEntity?.let {
+                    ProjectPersistenceMapper.toMixerConfig(it, validSubBusIds = validSubIds)
+                },
+                routingState = routing
             )
         }
     }
@@ -593,22 +840,33 @@ class ProjectRepository(
             val sourceTracks = trackDao.getTracksForProject(sourceProjectId)
             val sourceClips = clipDao.getClipsForProject(sourceProjectId)
             val sourceMixer = mixerSettingsDao.getForProject(sourceProjectId)
+            val sourceBuses = busDao.getBusesForProject(sourceProjectId)
+            val sourceSends = auxSendDao.getSendsForProject(sourceProjectId)
             val copyBundle = ProjectPersistenceMapper.duplicateProjectBundle(
-                source = ProjectWithArrangement(sourceProject, sourceTracks, sourceClips, sourceMixer),
+                source = ProjectWithArrangement(
+                    project = sourceProject,
+                    tracks = sourceTracks,
+                    clips = sourceClips,
+                    mixerSettings = sourceMixer,
+                    buses = sourceBuses,
+                    auxSends = sourceSends
+                ),
                 newName = customName
             )
             projectDao.saveFullProjectTransaction(
                 project = copyBundle.project,
                 tracks = copyBundle.tracks,
                 clips = copyBundle.clips,
-                mixerSettings = copyBundle.mixerSettings
+                mixerSettings = copyBundle.mixerSettings,
+                buses = copyBundle.buses,
+                auxSends = copyBundle.auxSends
             )
             copyBundle.project
         }
     }
 
     /**
-     * Deletes the project record from Room (cascading [audio_tracks] and [audio_clips]).
+     * Deletes the project record from Room (cascading tracks, clips, mixer settings, buses, and sends).
      * Deliberately NEVER modifies or deletes the user's original audio files on storage.
      */
     suspend fun deleteProject(projectId: String): Result<Unit> = withContext(Dispatchers.IO) {

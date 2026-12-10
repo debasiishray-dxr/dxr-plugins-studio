@@ -138,6 +138,28 @@ class ArrangementStateController(
         }
     }
 
+    fun setTrackOutputBus(trackId: String, outputBusId: String) {
+        val safeTarget = outputBusId.trim().ifEmpty { studio.dxr.pluginstudio.audio.MixerRoutingGraph.MASTER_BUS_ID }
+        _state.update { st ->
+            st.copy(
+                tracks = st.tracks.map { t ->
+                    if (t.id == trackId) t.copy(outputBusId = safeTarget) else t
+                }
+            )
+        }
+    }
+
+    fun rerouteTracksFromBus(deletedBusId: String, fallbackBusId: String) {
+        val safeFallback = fallbackBusId.trim().ifEmpty { studio.dxr.pluginstudio.audio.MixerRoutingGraph.MASTER_BUS_ID }
+        _state.update { st ->
+            st.copy(
+                tracks = st.tracks.map { t ->
+                    if (t.outputBusId == deletedBusId) t.copy(outputBusId = safeFallback) else t
+                }
+            )
+        }
+    }
+
     fun addClip(
         trackId: String? = null,
         name: String,

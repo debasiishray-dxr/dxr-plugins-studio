@@ -18,8 +18,8 @@ enum class MixerSourceType(val badgeLabel: String) {
 }
 
 /**
- * Output destination bus for a mixer channel.
- * Phase 4.1 routes all channels into [MASTER]; extensible for future group/FX buses.
+ * Legacy output destination enum retained for backwards compatibility with Phase 4.1 callers.
+ * Primary routing destination is controlled by [UnifiedMixerChannel.outputBusId].
  */
 enum class MixerOutputBus {
     MASTER
@@ -38,7 +38,8 @@ data class UnifiedMixerChannel(
     val muted: Boolean = false,
     val soloed: Boolean = false,
     val outputBus: MixerOutputBus = MixerOutputBus.MASTER,
-    val isConnectedToDsp: Boolean = true
+    val isConnectedToDsp: Boolean = true,
+    val outputBusId: String = MixerRoutingGraph.MASTER_BUS_ID
 )
 
 /**
@@ -54,6 +55,7 @@ data class UnifiedMasterConfig(
 
 /**
  * Complete atomic configuration snapshot consumed lock-free by the real-time audio thread.
+ * Includes regular source channels, Sub-Buses, Auxiliary Return Buses, Auxiliary Sends, and Master Bus.
  */
 data class UnifiedMixerSnapshot(
     val channels: List<UnifiedMixerChannel> = listOf(
@@ -70,9 +72,11 @@ data class UnifiedMixerSnapshot(
             volume = 0.70f
         )
     ),
-    val master: UnifiedMasterConfig = UnifiedMasterConfig()
+    val master: UnifiedMasterConfig = UnifiedMasterConfig(),
+    val buses: List<MixerBusConfig> = emptyList(),
+    val auxSends: List<MixerAuxSend> = emptyList()
 ) {
-    val anySoloActive: Boolean = channels.any { it.soloed }
+    val anySoloActive: Boolean = channels.any { it.soloed } || buses.any { it.soloed }
 
     fun isChannelAudible(channel: UnifiedMixerChannel): Boolean {
         if (!channel.isConnectedToDsp) return false
@@ -86,7 +90,8 @@ data class UnifiedMixerSnapshot(
 
         fun fromLegacyAndTracks(
             legacy: AudioMixerConfig,
-            audioTracks: List<UnifiedMixerChannel>
+            audioTracks: List<UnifiedMixerChannel>,
+            routing: MixerRoutingState = MixerRoutingState()
         ): UnifiedMixerSnapshot {
             val midiCh = UnifiedMixerChannel(
                 id = CHANNEL_ID_MIDI,
@@ -98,7 +103,8 @@ data class UnifiedMixerSnapshot(
                 muted = legacy.instrumentChannel.muted,
                 soloed = legacy.instrumentChannel.soloed,
                 outputBus = MixerOutputBus.MASTER,
-                isConnectedToDsp = legacy.instrumentChannel.isConnectedToDsp
+                isConnectedToDsp = legacy.instrumentChannel.isConnectedToDsp,
+                outputBusId = legacy.instrumentChannel.outputBusId
             )
             val metroCh = UnifiedMixerChannel(
                 id = CHANNEL_ID_METRONOME,
@@ -110,7 +116,8 @@ data class UnifiedMixerSnapshot(
                 muted = legacy.metronomeChannel.muted,
                 soloed = legacy.metronomeChannel.soloed,
                 outputBus = MixerOutputBus.MASTER,
-                isConnectedToDsp = legacy.metronomeChannel.isConnectedToDsp
+                isConnectedToDsp = legacy.metronomeChannel.isConnectedToDsp,
+                outputBusId = legacy.metronomeChannel.outputBusId
             )
             val master = UnifiedMasterConfig(
                 volume = legacy.masterVolume.coerceIn(0f, 1f),
@@ -125,14 +132,16 @@ data class UnifiedMixerSnapshot(
                     add(metroCh)
                     addAll(audioTracks)
                 },
-                master = master
+                master = master,
+                buses = routing.buses,
+                auxSends = routing.auxSends
             )
         }
     }
 }
 
 /**
- * Per-channel peak telemetry published from the audio render thread at throttled UI cadence.
+ * Per-channel or per-bus stereo peak telemetry published from the audio render thread at throttled UI cadence.
  */
 data class UnifiedChannelMeter(
     val channelId: String,
@@ -145,19 +154,17 @@ data class UnifiedChannelMeter(
 }
 
 /**
- * Combined telemetry snapshot for Master Bus + all dynamic mixer channels.
+ * Combined telemetry snapshot for Master Bus, all dynamic mixer channels, and all Sub-Buses / Aux Returns.
  */
 data class UnifiedMixerMeterSnapshot(
     val masterMeters: MixerMeterSnapshot = MixerMeterSnapshot(),
-    val channelMeters: Map<String, UnifiedChannelMeter> = emptyMap()
+    val channelMeters: Map<String, UnifiedChannelMeter> = emptyMap(),
+    val busMeters: Map<String, UnifiedChannelMeter> = emptyMap(),
+    val busInputCounts: Map<String, Int> = emptyMap()
 )
 
 /**
  * Shared real-time PCM audio source contract for [UnifiedAudioMixer].
- *
- * Implementations (MIDI synthesizer, Metronome click engine, Arrangement WAV tracks) render
- * real stereo float PCM frames directly into caller-provided pre-allocated scratch buffers
- * without performing file I/O, allocating memory, or acquiring blocking locks on the audio thread.
  */
 interface PcmAudioSource {
     val channelId: String
@@ -191,33 +198,56 @@ data class UnifiedMixBlockSummary(
 )
 
 /**
- * Phase 4.1 Real-Time Multi-Channel PCM Audio Mixer (Pure Kotlin, JVM-testable).
+ * Phase 4.1 + 4.2 Real-Time Multi-Channel PCM Audio Mixer with Bus Routing & Auxiliary Send/Return
+ * (Pure Kotlin, JVM-testable, zero heap allocations inside [mixBlock]).
  *
- * Signal flow per audio block (zero heap allocations inside [mixBlock]):
- * 1. Render each attached [PcmAudioSource] into pre-allocated scratch stereo float buffers.
- * 2. Evaluate unified Mute & Solo across ALL channels (MIDI, Metronome, Arrangement Audio Tracks):
- *    - A channel is audible iff `!muted && (!anySolo || soloed)`.
- *    - Mute always overrides Solo on the same channel; multiple simultaneous Solos are supported.
- * 3. Compute per-channel stereo gain `(leftGain, rightGain)` from `volume * dbToLinear(gainDb) * pan`
- *    and apply click-free per-sample exponential smoothing (de-zippering) so live fader/pan/mute/solo
- *    edits never click or pop.
- * 4. Sum all active channels into the shared stereo Master Bus, recording pre-FX Input Bus peaks.
- * 5. Apply Master Digital Gain, 3-Band RBJ Biquad Parametric EQ, Master Stereo Balance/Pan,
- *    smoothed Master Volume & Master Mute gate, and Android AudioFocus ducking.
- * 6. Latch true clipping indicators before applying headroom-preserving soft limiting
- *    ([ArrangementMixKernel.softLimit]) so overlapping MIDI + multi-clip WAV signals never digitally wrap.
+ * Signal flow per audio block:
+ * 1. Clear Master bus buffer (`busSumLeft/Right`) and active Sub-Bus / Aux-Bus pool buffers.
+ * 2. For each attached [PcmAudioSource]:
+ *    - Render real stereo float PCM ONCE into pre-allocated scratch buffers.
+ *    - Compute click-free exponentially smoothed Pre-Fader (`trim * pan`), Post-Fader
+ *      (`volume * trim * pan`), and Dry Gate (`dryAudible`) signals.
+ *    - Accumulate the channel's dry signal ONCE into its validated destination (Master Bus or Sub-Bus).
+ *    - Tap each enabled Auxiliary Send (Pre-Fader OR Post-Fader) through its smoothed send gain and
+ *      accumulate into the target Auxiliary Bus WITHOUT removing or altering the original dry signal.
+ * 3. Process all Sub-Buses and Auxiliary Return Buses in strict topological order (upstream before
+ *    downstream, guaranteed acyclic by [MixerRoutingGraph.compileRoutingPlan]):
+ *    - Apply click-free smoothed bus `(volume * dbToLinear(gainDb) * pan * audible)` gain.
+ *    - Record stereo L/R bus peaks and accumulate ONCE into the bus's destination (downstream Sub-Bus
+ *      or Master Bus).
+ * 4. Process the Master Bus:
+ *    - Pre-FX Input Metering -> Master Digital Gain -> 3-Band RBJ Parametric EQ -> Smoothed Master
+ *      Volume/Pan/Mute/Ducking -> Clip Latch Detection -> Headroom Soft Limiting -> Output Metering
+ *      & interleaved PCM16 output.
  */
 class UnifiedAudioMixer(
     val maxBlockSizeFrames: Int = DEFAULT_MAX_BLOCK_FRAMES,
     smoothingTimeMs: Float = DEFAULT_SMOOTHING_MS
 ) {
     private class ChannelDspState(
-        var curGainL: Float = 0f,
-        var curGainR: Float = 0f,
+        var curPreGainL: Float = 1f,
+        var curPreGainR: Float = 1f,
+        var curPostGainL: Float = 0f,
+        var curPostGainR: Float = 0f,
+        var curDryGate: Float = 1f,
         var initialized: Boolean = false,
         var accPeakL: Float = 0f,
         var accPeakR: Float = 0f,
         var lastAudible: Boolean = true
+    )
+
+    private class BusDspState(
+        var curGainL: Float = 1f,
+        var curGainR: Float = 1f,
+        var initialized: Boolean = false,
+        var accPeakL: Float = 0f,
+        var accPeakR: Float = 0f,
+        var lastAudible: Boolean = true
+    )
+
+    private class SendDspState(
+        var curLevel: Float = 0f,
+        var initialized: Boolean = false
     )
 
     @Volatile
@@ -232,12 +262,19 @@ class UnifiedAudioMixer(
     // Pre-allocated real-time render buffers (ZERO allocations inside mixBlock)
     private val sourceScratchLeft = FloatArray(maxBlockSizeFrames)
     private val sourceScratchRight = FloatArray(maxBlockSizeFrames)
+    private val chPreLeft = FloatArray(maxBlockSizeFrames)
+    private val chPreRight = FloatArray(maxBlockSizeFrames)
+    private val chPostLeft = FloatArray(maxBlockSizeFrames)
+    private val chPostRight = FloatArray(maxBlockSizeFrames)
     private val busSumLeft = FloatArray(maxBlockSizeFrames)
     private val busSumRight = FloatArray(maxBlockSizeFrames)
+    private val busPoolLeft = Array(MixerRoutingGraph.MAX_BUS_COUNT) { FloatArray(maxBlockSizeFrames) }
+    private val busPoolRight = Array(MixerRoutingGraph.MAX_BUS_COUNT) { FloatArray(maxBlockSizeFrames) }
 
-    // Per-channel smoothers & peak accumulators (only accessed by audio render thread;
-    // meter drain uses a tiny lock-free volatile snapshot swap or lightweight synchronization)
+    // Per-channel, per-bus, and per-send smoothers & peak accumulators (audio thread owned)
     private val channelStates = HashMap<String, ChannelDspState>(16)
+    private val busStates = HashMap<String, BusDspState>(MixerRoutingGraph.MAX_BUS_COUNT)
+    private val sendStates = HashMap<String, SendDspState>(32)
     private val eq = ThreeBandParametricEq()
 
     // Master bus smoothers
@@ -257,9 +294,16 @@ class UnifiedAudioMixer(
     private var clipLatchedR = false
     private var clipEventCount = 0
 
-    // Published lock-free lookup table for fast O(1) channel config lookup on audio thread
+    // Lock-free precompiled routing plan & channel map swapped atomically on updateSnapshot()
     @Volatile
     private var channelConfigMap: Map<String, UnifiedMixerChannel> = buildChannelMap(snapshot)
+
+    @Volatile
+    private var compiledPlan: CompiledRoutingPlan = MixerRoutingGraph.compileRoutingPlan(
+        channels = snapshot.channels,
+        buses = snapshot.buses,
+        auxSends = snapshot.auxSends
+    )
 
     @Volatile
     private var lastEqConfig: ParametricEqConfig? = null
@@ -273,13 +317,23 @@ class UnifiedAudioMixer(
 
     fun currentSnapshot(): UnifiedMixerSnapshot = snapshot
 
+    fun currentCompiledRoutingPlan(): CompiledRoutingPlan = compiledPlan
+
     /**
      * Publishes a new immutable [UnifiedMixerSnapshot] atomically from UI/Control threads.
-     * Safe to call live during active audio playback without locks or restarting streams.
+     * Compiles the validated acyclic topological routing plan OFF the audio thread so the
+     * real-time audio loop performs zero graph validation or allocation.
      */
     fun updateSnapshot(newSnapshot: UnifiedMixerSnapshot, sampleRate: Int = configuredSampleRate) {
         configuredSampleRate = sampleRate.coerceIn(8_000, 192_000)
-        channelConfigMap = buildChannelMap(newSnapshot)
+        val nextMap = buildChannelMap(newSnapshot)
+        val nextPlan = MixerRoutingGraph.compileRoutingPlan(
+            channels = newSnapshot.channels,
+            buses = newSnapshot.buses,
+            auxSends = newSnapshot.auxSends
+        )
+        channelConfigMap = nextMap
+        compiledPlan = nextPlan
         snapshot = newSnapshot
     }
 
@@ -295,16 +349,14 @@ class UnifiedAudioMixer(
 
     fun resetSmoothers() {
         channelStates.values.forEach { it.initialized = false }
+        busStates.values.forEach { it.initialized = false }
+        sendStates.values.forEach { it.initialized = false }
         masterInitialized = false
         eq.reset()
     }
 
     /**
      * Real-time audio block mixing entry point.
-     *
-     * Accepts any combination of [PcmAudioSource] instances (e.g. MIDI synth, Metronome,
-     * plus N Arrangement Audio Track sources), mixes them into [outLeft]/[outRight] (and
-     * optionally interleaved 16-bit PCM [outPcm16Interleaved]), and updates channel/master meters.
      */
     fun mixBlock(
         sources: List<PcmAudioSource>,
@@ -325,7 +377,9 @@ class UnifiedAudioMixer(
         val sr = sampleRate.coerceIn(8_000, 192_000)
         val snap = snapshot
         val configById = channelConfigMap
-        val anySolo = snap.anySoloActive
+        val plan = compiledPlan
+        val orderedBuses = plan.orderedBuses
+        val activeBusCount = min(orderedBuses.size, MixerRoutingGraph.MAX_BUS_COUNT)
 
         // Update RBJ Biquad EQ coefficients only when EQ parameters or sample rate changed
         val masterCfg = snap.master
@@ -337,11 +391,18 @@ class UnifiedAudioMixer(
 
         val smoothAlpha = computeSmoothingAlpha(smoothingTimeMsValue, sr)
 
+        // 1. Clear Master Bus & all active Sub-Bus / Aux-Bus pool buffers
         Arrays.fill(busSumLeft, 0, frames, 0f)
         Arrays.fill(busSumRight, 0, frames, 0f)
+        for (bIdx in 0 until activeBusCount) {
+            Arrays.fill(busPoolLeft[bIdx], 0, frames, 0f)
+            Arrays.fill(busPoolRight[bIdx], 0, frames, 0f)
+        }
 
         var totalActiveSubSources = 0
 
+        // 2. Render each source channel ONCE, accumulate dry signal into its destination bus,
+        //    and tap active Pre-Fader / Post-Fader Auxiliary Sends into target Aux Buses.
         for (sIdx in sources.indices) {
             val source = sources[sIdx]
             Arrays.fill(sourceScratchLeft, 0, frames, 0f)
@@ -361,54 +422,119 @@ class UnifiedAudioMixer(
                 name = source.channelId,
                 sourceType = source.sourceType
             )
+            val route = plan.channelRoutes[source.channelId]
+            val dryAudible = route?.dryAudible
+                ?: (chCfg.isConnectedToDsp && !chCfg.muted && (!plan.anySoloActive || chCfg.soloed))
+            val sends = route?.sends.orEmpty()
+            val anySendAudible = sends.any { it.audible }
 
-            val audible = chCfg.isConnectedToDsp && !chCfg.muted && (!anySolo || chCfg.soloed)
-            if (audible && subCount > 0) {
+            if ((dryAudible || anySendAudible) && subCount > 0) {
                 totalActiveSubSources += subCount
             }
 
-            val baseGain = if (audible) {
-                chCfg.volume.coerceIn(0f, 1.5f) * AudioMixerProcessor.dbToLinear(chCfg.gainDb.coerceIn(-24f, 12f))
-            } else {
-                0f
-            }
+            val trimGain = AudioMixerProcessor.dbToLinear(chCfg.gainDb.coerceIn(-24f, 12f))
+            val faderVol = chCfg.volume.coerceIn(0f, 1.5f)
             val panL = computePanLeftGain(chCfg.pan)
             val panR = computePanRightGain(chCfg.pan)
-            val targetGainL = baseGain * panL
-            val targetGainR = baseGain * panR
+
+            val targetPreL = trimGain * panL
+            val targetPreR = trimGain * panR
+            val targetPostL = faderVol * targetPreL
+            val targetPostR = faderVol * targetPreR
+            val targetDryGate = if (dryAudible) 1f else 0f
 
             val state = channelStates.getOrPut(source.channelId) { ChannelDspState() }
             if (!state.initialized) {
-                state.curGainL = targetGainL
-                state.curGainR = targetGainR
+                state.curPreGainL = targetPreL
+                state.curPreGainR = targetPreR
+                state.curPostGainL = targetPostL
+                state.curPostGainR = targetPostR
+                state.curDryGate = targetDryGate
                 state.initialized = true
             }
-            state.lastAudible = audible
+            state.lastAudible = dryAudible || anySendAudible
 
-            var gL = state.curGainL
-            var gR = state.curGainR
+            var pGL = state.curPreGainL
+            var pGR = state.curPreGainR
+            var fGL = state.curPostGainL
+            var fGR = state.curPostGainR
+            var dGate = state.curDryGate
+
+            val outTargetIdx = route?.outputTargetIndex ?: CompiledRoutingPlan.MASTER_TARGET_INDEX
+            val destLeft = if (outTargetIdx in 0 until activeBusCount) busPoolLeft[outTargetIdx] else busSumLeft
+            val destRight = if (outTargetIdx in 0 until activeBusCount) busPoolRight[outTargetIdx] else busSumRight
+
             var chPeakL = 0f
             var chPeakR = 0f
+            val hasSends = sends.isNotEmpty()
 
             for (i in 0 until frames) {
-                gL += (targetGainL - gL) * smoothAlpha
-                gR += (targetGainR - gR) * smoothAlpha
+                pGL += (targetPreL - pGL) * smoothAlpha
+                pGR += (targetPreR - pGR) * smoothAlpha
+                fGL += (targetPostL - fGL) * smoothAlpha
+                fGR += (targetPostR - fGR) * smoothAlpha
+                dGate += (targetDryGate - dGate) * smoothAlpha
 
-                val sL = sourceScratchLeft[i] * gL
-                val sR = sourceScratchRight[i] * gR
+                val rawL = sourceScratchLeft[i]
+                val rawR = sourceScratchRight[i]
 
-                val aL = abs(sL)
-                val aR = abs(sR)
+                val postL = rawL * fGL
+                val postR = rawR * fGR
+
+                val dryOutL = postL * dGate
+                val dryOutR = postR * dGate
+
+                val aL = abs(dryOutL)
+                val aR = abs(dryOutR)
                 if (aL > chPeakL) chPeakL = aL
                 if (aR > chPeakR) chPeakR = aR
 
-                busSumLeft[i] += sL
-                busSumRight[i] += sR
+                destLeft[i] += dryOutL
+                destRight[i] += dryOutR
+
+                if (hasSends) {
+                    chPreLeft[i] = rawL * pGL
+                    chPreRight[i] = rawR * pGR
+                    chPostLeft[i] = postL
+                    chPostRight[i] = postR
+                }
             }
 
-            // Snap tiny sub-epsilon decay tail to exact 0 to avoid denormals
-            state.curGainL = if (abs(targetGainL - gL) < 1e-6f) targetGainL else gL
-            state.curGainR = if (abs(targetGainR - gR) < 1e-6f) targetGainR else gR
+            state.curPreGainL = snapSmooth(pGL, targetPreL)
+            state.curPreGainR = snapSmooth(pGR, targetPreR)
+            state.curPostGainL = snapSmooth(fGL, targetPostL)
+            state.curPostGainR = snapSmooth(fGR, targetPostR)
+            state.curDryGate = snapSmooth(dGate, targetDryGate)
+
+            // Accumulate channel Auxiliary Sends (Pre-Fader or Post-Fader) into target Aux Buses
+            // without modifying or removing the channel's dry signal.
+            for (sendIdx in sends.indices) {
+                val send = sends[sendIdx]
+                val targetBusIdx = send.targetBusIndex
+                if (targetBusIdx !in 0 until activeBusCount) continue
+
+                val sendTargetGain = if (send.audible) send.level.coerceIn(0f, 1.5f) else 0f
+                val sendState = sendStates.getOrPut(send.sendId) { SendDspState() }
+                if (!sendState.initialized) {
+                    sendState.curLevel = sendTargetGain
+                    sendState.initialized = true
+                }
+
+                var sGain = sendState.curLevel
+                if (sGain == 0f && sendTargetGain == 0f) continue
+
+                val auxL = busPoolLeft[targetBusIdx]
+                val auxR = busPoolRight[targetBusIdx]
+                val tapL = if (send.tapMode == SendTapMode.PRE_FADER) chPreLeft else chPostLeft
+                val tapR = if (send.tapMode == SendTapMode.PRE_FADER) chPreRight else chPostRight
+
+                for (i in 0 until frames) {
+                    sGain += (sendTargetGain - sGain) * smoothAlpha
+                    auxL[i] += tapL[i] * sGain
+                    auxR[i] += tapR[i] * sGain
+                }
+                sendState.curLevel = snapSmooth(sGain, sendTargetGain)
+            }
 
             synchronized(meterLock) {
                 if (chPeakL > state.accPeakL) state.accPeakL = chPeakL
@@ -416,7 +542,66 @@ class UnifiedAudioMixer(
             }
         }
 
-        // Master bus processing (Input Metering -> Master Gain -> 3-Band EQ -> Balance/Vol/Mute -> Clip -> Soft Limit)
+        // 3. Process all Auxiliary Return Buses & Sub-Buses in strict topological order
+        //    (upstream buses are guaranteed completely summed before they feed downstream buses or Master).
+        for (bIdx in 0 until activeBusCount) {
+            val node = orderedBuses[bIdx]
+            val bus = node.bus
+            val inL = busPoolLeft[bIdx]
+            val inR = busPoolRight[bIdx]
+
+            val busBaseGain = if (node.audible) {
+                bus.volume.coerceIn(0f, 1.5f) * AudioMixerProcessor.dbToLinear(bus.gainDb.coerceIn(-24f, 12f))
+            } else {
+                0f
+            }
+            val targetBusL = busBaseGain * computePanLeftGain(bus.pan)
+            val targetBusR = busBaseGain * computePanRightGain(bus.pan)
+
+            val bState = busStates.getOrPut(bus.id) { BusDspState() }
+            if (!bState.initialized) {
+                bState.curGainL = targetBusL
+                bState.curGainR = targetBusR
+                bState.initialized = true
+            }
+            bState.lastAudible = node.audible
+
+            var bGL = bState.curGainL
+            var bGR = bState.curGainR
+
+            val destIdx = node.outputTargetIndex
+            val outBusL = if (destIdx in (bIdx + 1) until activeBusCount) busPoolLeft[destIdx] else busSumLeft
+            val outBusR = if (destIdx in (bIdx + 1) until activeBusCount) busPoolRight[destIdx] else busSumRight
+
+            var bPeakL = 0f
+            var bPeakR = 0f
+
+            for (i in 0 until frames) {
+                bGL += (targetBusL - bGL) * smoothAlpha
+                bGR += (targetBusR - bGR) * smoothAlpha
+
+                val processedL = inL[i] * bGL
+                val processedR = inR[i] * bGR
+
+                val aL = abs(processedL)
+                val aR = abs(processedR)
+                if (aL > bPeakL) bPeakL = aL
+                if (aR > bPeakR) bPeakR = aR
+
+                outBusL[i] += processedL
+                outBusR[i] += processedR
+            }
+
+            bState.curGainL = snapSmooth(bGL, targetBusL)
+            bState.curGainR = snapSmooth(bGR, targetBusR)
+
+            synchronized(meterLock) {
+                if (bPeakL > bState.accPeakL) bState.accPeakL = bPeakL
+                if (bPeakR > bState.accPeakR) bState.accPeakR = bPeakR
+            }
+        }
+
+        // 4. Master Bus processing (Input Metering -> Master Gain -> 3-Band EQ -> Balance/Vol/Mute -> Clip -> Soft Limit)
         val masterDigitalGain = AudioMixerProcessor.dbToLinear(masterCfg.gainDb.coerceIn(-18f, 18f))
         val masterBase = if (masterCfg.muted) {
             0f
@@ -487,8 +672,8 @@ class UnifiedAudioMixer(
             }
         }
 
-        masterGainL = if (abs(targetMasterL - mGL) < 1e-6f) targetMasterL else mGL
-        masterGainR = if (abs(targetMasterR - mGR) < 1e-6f) targetMasterR else mGR
+        masterGainL = snapSmooth(mGL, targetMasterL)
+        masterGainR = snapSmooth(mGR, targetMasterR)
 
         synchronized(meterLock) {
             if (blockInPeakL > accInputPeakL) accInputPeakL = blockInPeakL
@@ -517,11 +702,12 @@ class UnifiedAudioMixer(
     }
 
     /**
-     * Drains accumulated per-channel and master peak meters for throttled UI publishing (~25–30 Hz).
+     * Drains accumulated per-channel, per-bus (Sub-Bus & Aux Return), and Master peak meters
+     * for throttled UI publishing (~25–30 Hz).
      */
     fun drainMeterSnapshot(): UnifiedMixerMeterSnapshot {
         val snap = snapshot
-        val activeChannelIds = snap.channels.map { it.id }
+        val plan = compiledPlan
 
         return synchronized(meterLock) {
             val inL = accInputPeakL
@@ -533,7 +719,7 @@ class UnifiedAudioMixer(
             accOutputPeakL = 0f
             accOutputPeakR = 0f
 
-            val channelMap = LinkedHashMap<String, UnifiedChannelMeter>(activeChannelIds.size)
+            val channelMap = LinkedHashMap<String, UnifiedChannelMeter>(snap.channels.size)
             for (ch in snap.channels) {
                 val st = channelStates[ch.id]
                 val pL = st?.accPeakL ?: 0f
@@ -543,12 +729,35 @@ class UnifiedAudioMixer(
                     st.accPeakR = 0f
                 }
                 val pMax = max(pL, pR)
+                val route = plan.channelRoutes[ch.id]
+                val audible = route?.let { it.dryAudible || it.sends.any { s -> s.audible } }
+                    ?: snap.isChannelAudible(ch)
                 channelMap[ch.id] = UnifiedChannelMeter(
                     channelId = ch.id,
                     peakLeft = pL.coerceIn(0f, 1f),
                     peakRight = pR.coerceIn(0f, 1f),
                     peakDb = AudioMixerProcessor.linearToDb(pMax),
-                    isAudible = snap.isChannelAudible(ch)
+                    isAudible = audible
+                )
+            }
+
+            val busMap = LinkedHashMap<String, UnifiedChannelMeter>(plan.orderedBuses.size)
+            for (node in plan.orderedBuses) {
+                val busId = node.bus.id
+                val st = busStates[busId]
+                val pL = st?.accPeakL ?: 0f
+                val pR = st?.accPeakR ?: 0f
+                if (st != null) {
+                    st.accPeakL = 0f
+                    st.accPeakR = 0f
+                }
+                val pMax = max(pL, pR)
+                busMap[busId] = UnifiedChannelMeter(
+                    channelId = busId,
+                    peakLeft = pL.coerceIn(0f, 1f),
+                    peakRight = pR.coerceIn(0f, 1f),
+                    peakDb = AudioMixerProcessor.linearToDb(pMax),
+                    isAudible = node.audible
                 )
             }
 
@@ -573,9 +782,15 @@ class UnifiedAudioMixer(
                     maxHeldDbLeft = AudioMixerProcessor.linearToDb(maxHeldPeakL),
                     maxHeldDbRight = AudioMixerProcessor.linearToDb(maxHeldPeakR)
                 ),
-                channelMeters = channelMap
+                channelMeters = channelMap,
+                busMeters = busMap,
+                busInputCounts = plan.busInputCounts
             )
         }
+    }
+
+    private fun snapSmooth(current: Float, target: Float): Float {
+        return if (abs(target - current) < 1e-6f) target else current
     }
 
     private fun buildChannelMap(snap: UnifiedMixerSnapshot): Map<String, UnifiedMixerChannel> {
@@ -592,7 +807,7 @@ class UnifiedAudioMixer(
 
         /**
          * Stereo pan / balance gain for Left channel (`pan` in `-1f..+1f`):
-         * - Center (`0f`): `1.0f` (unity transparent for stereo & mono-upmixed signals)
+         * - Center (`0f`): `1.0f`
          * - Hard Left (`-1f`): `1.0f`
          * - Hard Right (`+1f`): `0.0f`
          */
@@ -603,7 +818,7 @@ class UnifiedAudioMixer(
 
         /**
          * Stereo pan / balance gain for Right channel (`pan` in `-1f..+1f`):
-         * - Center (`0f`): `1.0f` (unity transparent for stereo & mono-upmixed signals)
+         * - Center (`0f`): `1.0f`
          * - Hard Left (`-1f`): `0.0f`
          * - Hard Right (`+1f`): `1.0f`
          */

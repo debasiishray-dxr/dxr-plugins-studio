@@ -36,7 +36,8 @@ data class ArrangementTrack(
     val volume: Float = 1.0f,
     val gainDb: Float = 0f,
     val pan: Float = 0f,
-    val color: ArrangementTrackColor = ArrangementTrackColor.ELECTRIC_BLUE
+    val color: ArrangementTrackColor = ArrangementTrackColor.ELECTRIC_BLUE,
+    val outputBusId: String = studio.dxr.pluginstudio.audio.MixerRoutingGraph.MASTER_BUS_ID
 )
 
 /**

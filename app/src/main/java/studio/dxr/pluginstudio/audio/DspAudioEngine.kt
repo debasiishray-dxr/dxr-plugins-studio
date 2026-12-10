@@ -51,6 +51,9 @@ class DspAudioEngine(context: Context) {
     private val _mixerConfig = MutableStateFlow(AudioMixerConfig())
     val mixerConfig: StateFlow<AudioMixerConfig> = _mixerConfig.asStateFlow()
 
+    private val _mixerRoutingState = MutableStateFlow(MixerRoutingState())
+    val mixerRoutingState: StateFlow<MixerRoutingState> = _mixerRoutingState.asStateFlow()
+
     private val audioTrackChannelsRef = AtomicReference<List<UnifiedMixerChannel>>(emptyList())
 
     private val _unifiedMixerSnapshot = MutableStateFlow(UnifiedMixerSnapshot())
@@ -334,6 +337,9 @@ class DspAudioEngine(context: Context) {
                 masterMeters = _mixerMeters.value,
                 channelMeters = snap.channelMeters.mapValues { (_, m) ->
                     m.copy(peakLeft = 0f, peakRight = 0f, peakDb = -60f)
+                },
+                busMeters = snap.busMeters.mapValues { (_, m) ->
+                    m.copy(peakLeft = 0f, peakRight = 0f, peakDb = -60f)
                 }
             )
         }
@@ -409,10 +415,33 @@ class DspAudioEngine(context: Context) {
         _unifiedMixerMeters.update { it.copy(masterMeters = _mixerMeters.value) }
     }
 
+    /**
+     * Atomically updates the Sub-Bus / Auxiliary Send routing graph and publishes the newly
+     * compiled acyclic [CompiledRoutingPlan] into [UnifiedAudioMixer] without restarting playback.
+     */
+    fun updateRoutingState(transform: (MixerRoutingState) -> MixerRoutingState) {
+        val next = transform(_mixerRoutingState.value)
+        setRoutingState(next)
+    }
+
+    fun setRoutingState(newState: MixerRoutingState) {
+        val safeBuses = MixerRoutingGraph.sanitizeBuses(newState.buses)
+        val validAuxIds = safeBuses.filter { it.type == MixerBusType.AUX_BUS }.map { it.id }.toSet()
+        val seenPairs = HashSet<String>(newState.auxSends.size)
+        val safeSends = newState.auxSends.mapNotNull { send ->
+            if (send.targetAuxBusId !in validAuxIds) return@mapNotNull null
+            if (!seenPairs.add("${send.sourceChannelId}|${send.targetAuxBusId}")) return@mapNotNull null
+            send.copy(level = send.level.coerceIn(0f, 1.5f))
+        }
+        _mixerRoutingState.value = MixerRoutingState(buses = safeBuses, auxSends = safeSends)
+        publishUnifiedMixerSnapshot()
+    }
+
     private fun publishUnifiedMixerSnapshot() {
         val snap = UnifiedMixerSnapshot.fromLegacyAndTracks(
             legacy = _mixerConfig.value,
-            audioTracks = audioTrackChannelsRef.get()
+            audioTracks = audioTrackChannelsRef.get(),
+            routing = _mixerRoutingState.value
         )
         _unifiedMixerSnapshot.value = snap
         unifiedMixer.updateSnapshot(snap, sampleRate)
