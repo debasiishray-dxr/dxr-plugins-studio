@@ -74,6 +74,7 @@ data class AudioTrackEntity(
     val isMuted: Boolean = false,
     val isSoloed: Boolean = false,
     val volume: Float = 1.0f,
+    val gainDb: Float = 0.0f,
     val pan: Float = 0.0f,
     val colorName: String = "ELECTRIC_BLUE"
 )
@@ -124,6 +125,48 @@ data class AudioClipEntity(
 )
 
 /**
+ * Project-scoped Unified Mixer settings (MIDI instrument bus, Metronome bus, Master bus, and
+ * 3-Band Parametric EQ) stored alongside each [ProjectEntity].
+ * Automatically removed via ON DELETE CASCADE when its parent project is deleted.
+ */
+@Entity(
+    tableName = "project_mixer_settings",
+    foreignKeys = [
+        ForeignKey(
+            entity = ProjectEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["projectId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ]
+)
+data class ProjectMixerSettingsEntity(
+    @PrimaryKey val projectId: String,
+    val midiVolume: Float = 0.88f,
+    val midiGainDb: Float = 0.0f,
+    val midiPan: Float = 0.0f,
+    val midiMuted: Boolean = false,
+    val midiSoloed: Boolean = false,
+    val metronomeVolume: Float = 0.72f,
+    val metronomeGainDb: Float = 0.0f,
+    val metronomePan: Float = 0.0f,
+    val metronomeMuted: Boolean = false,
+    val metronomeSoloed: Boolean = false,
+    val masterVolume: Float = 0.85f,
+    val masterGainDb: Float = 0.0f,
+    val masterPan: Float = 0.0f,
+    val masterMuted: Boolean = false,
+    val eqEnabled: Boolean = true,
+    val eqLowFreq: Float = 110f,
+    val eqLowGainDb: Float = 0.0f,
+    val eqMidFreq: Float = 1000f,
+    val eqMidGainDb: Float = 0.0f,
+    val eqMidQ: Float = 1.2f,
+    val eqHighFreq: Float = 7500f,
+    val eqHighGainDb: Float = 0.0f
+)
+
+/**
  * Lightweight projection for the Project Browser list displaying track & clip counts
  * without loading full child tables into memory.
  */
@@ -139,8 +182,21 @@ data class ProjectSummaryRow(
 data class ProjectWithArrangement(
     val project: ProjectEntity,
     val tracks: List<AudioTrackEntity>,
-    val clips: List<AudioClipEntity>
+    val clips: List<AudioClipEntity>,
+    val mixerSettings: ProjectMixerSettingsEntity? = null
 )
+
+@Dao
+interface ProjectMixerSettingsDao {
+    @Query("SELECT * FROM project_mixer_settings WHERE projectId = :projectId LIMIT 1")
+    suspend fun getForProject(projectId: String): ProjectMixerSettingsEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(settings: ProjectMixerSettingsEntity)
+
+    @Query("DELETE FROM project_mixer_settings WHERE projectId = :projectId")
+    suspend fun deleteForProject(projectId: String)
+}
 
 @Dao
 interface AudioTrackDao {
@@ -249,16 +305,21 @@ interface ProjectDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertClips(clips: List<AudioClipEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMixerSettings(settings: ProjectMixerSettingsEntity)
+
     /**
-     * Atomically saves a project along with all of its tracks and audio clips inside one
-     * SQLite transaction. Uses INSERT-or-UPDATE on [projects] (never INSERT OR REPLACE) so
-     * parent rows never fire spurious ON DELETE CASCADE triggers before child synchronization.
+     * Atomically saves a project along with all of its tracks, audio clips, and optional
+     * unified mixer settings inside one SQLite transaction. Uses INSERT-or-UPDATE on [projects]
+     * (never INSERT OR REPLACE) so parent rows never fire spurious ON DELETE CASCADE triggers
+     * before child synchronization.
      */
     @Transaction
     suspend fun saveFullProjectTransaction(
         project: ProjectEntity,
         tracks: List<AudioTrackEntity>,
-        clips: List<AudioClipEntity>
+        clips: List<AudioClipEntity>,
+        mixerSettings: ProjectMixerSettingsEntity? = null
     ) {
         val insertedRowId = insertProjectIgnore(project)
         if (insertedRowId == -1L) {
@@ -271,6 +332,9 @@ interface ProjectDao {
         }
         if (clips.isNotEmpty()) {
             insertClips(clips)
+        }
+        if (mixerSettings != null) {
+            upsertMixerSettings(mixerSettings)
         }
     }
 }

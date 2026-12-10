@@ -160,6 +160,9 @@ fun MidiStudioScreen(
     val audioEngineActive = engineState.status == AudioEngineStatus.RUNNING
 
     Column(modifier = modifier.fillMaxSize()) {
+        val headerIconBtnSize = screenConfig.scaledDp(38f, minDp = 32f, maxDp = 48f)
+        val compactBarIconBtnSize = screenConfig.scaledDp(34f, minDp = 30f, maxDp = 44f)
+
         // In portrait / tall screens show full Project Header; in short-height landscape collapse
         // project + transport + routing into ONE sleek horizontally scrollable strip so Piano Roll
         // always receives abundant vertical space.
@@ -169,7 +172,7 @@ fun MidiStudioScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(StudioNavySurface)
-                    .padding(horizontal = screenConfig.scaledDp(10f, minDp = 6f, maxDp = 16f), vertical = 4.dp),
+                    .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -179,10 +182,10 @@ fun MidiStudioScreen(
                         .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { showProjectDialog = true }
-                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                        .padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)
                 ) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = "Switch project", tint = ElectricBlueBright, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Filled.FolderOpen, contentDescription = "Switch project", tint = ElectricBlueBright, modifier = Modifier.size(screenConfig.iconSize))
+                    Spacer(Modifier.width(screenConfig.controlSpacing))
                     Column {
                         Text(
                             text = midiState.projectName,
@@ -202,39 +205,39 @@ fun MidiStudioScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = onOpenScreenMode,
-                        modifier = Modifier.testTag("midi_screen_mode_button")
+                        modifier = Modifier.size(headerIconBtnSize).testTag("midi_screen_mode_button")
                     ) {
-                        Icon(Icons.Filled.AspectRatio, contentDescription = "Screen Mode & UI Scaling", tint = VividVioletBright)
+                        Icon(Icons.Filled.AspectRatio, contentDescription = "Screen Mode & UI Scaling", tint = VividVioletBright, modifier = Modifier.size(screenConfig.iconSize))
                     }
                     IconButton(
                         onClick = onOpenArrangement,
-                        modifier = Modifier.testTag("midi_open_arrangement_button")
+                        modifier = Modifier.size(headerIconBtnSize).testTag("midi_open_arrangement_button")
                     ) {
-                        Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright)
+                        Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright, modifier = Modifier.size(screenConfig.iconSize))
                     }
                     IconButton(
                         onClick = onSaveProject,
-                        modifier = Modifier.testTag("midi_save_project_button")
+                        modifier = Modifier.size(headerIconBtnSize).testTag("midi_save_project_button")
                     ) {
-                        Icon(Icons.Filled.Save, contentDescription = "Save MIDI project", tint = ElectricBlueBright)
+                        Icon(Icons.Filled.Save, contentDescription = "Save MIDI project", tint = ElectricBlueBright, modifier = Modifier.size(screenConfig.iconSize))
                     }
                     IconButton(
                         onClick = onImportMidiClick,
-                        modifier = Modifier.testTag("midi_import_button")
+                        modifier = Modifier.size(headerIconBtnSize).testTag("midi_import_button")
                     ) {
-                        Icon(Icons.Filled.FileUpload, contentDescription = "Import .mid file", tint = VividVioletBright)
+                        Icon(Icons.Filled.FileUpload, contentDescription = "Import .mid file", tint = VividVioletBright, modifier = Modifier.size(screenConfig.iconSize))
                     }
                     IconButton(
                         onClick = onExportMidiClick,
-                        modifier = Modifier.testTag("midi_export_button")
+                        modifier = Modifier.size(headerIconBtnSize).testTag("midi_export_button")
                     ) {
-                        Icon(Icons.Filled.FileDownload, contentDescription = "Export .mid file", tint = StatusSupported)
+                        Icon(Icons.Filled.FileDownload, contentDescription = "Export .mid file", tint = StatusSupported, modifier = Modifier.size(screenConfig.iconSize))
                     }
                     IconButton(
                         onClick = onClearAll,
-                        modifier = Modifier.testTag("midi_clear_button")
+                        modifier = Modifier.size(headerIconBtnSize).testTag("midi_clear_button")
                     ) {
-                        Icon(Icons.Filled.ClearAll, contentDescription = "Clear all MIDI notes", tint = StudioTextSecondary)
+                        Icon(Icons.Filled.ClearAll, contentDescription = "Clear all MIDI notes", tint = StudioTextSecondary, modifier = Modifier.size(screenConfig.iconSize))
                     }
                 }
             }
@@ -246,33 +249,34 @@ fun MidiStudioScreen(
                 .fillMaxWidth()
                 .background(StudioNavyDeep)
                 .border(1.dp, StudioBorderSubtle)
-                .padding(horizontal = 8.dp, vertical = if (screenConfig.isCompactHeight) 3.dp else 6.dp)
+                .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding)
                 .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
         ) {
             if (screenConfig.isCompactHeight) {
                 // Compact Project Switcher Pill inline in landscape
                 Surface(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable { showProjectDialog = true }
                         .testTag("midi_compact_project_button"),
                     color = StudioNavyContainer,
                     border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f)),
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(7.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Filled.FolderOpen, contentDescription = "Switch project", tint = ElectricBlueBright, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Filled.FolderOpen, contentDescription = "Switch project", tint = ElectricBlueBright, modifier = Modifier.size(screenConfig.smallIconSize))
+                        Spacer(Modifier.width(3.dp))
                         Text(
                             text = midiState.projectName,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -280,19 +284,24 @@ fun MidiStudioScreen(
 
             Button(
                 onClick = onTogglePlay,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = if (screenConfig.isCompactHeight) 4.dp else 6.dp),
+                contentPadding = PaddingValues(
+                    horizontal = screenConfig.scaledDp(10f, minDp = 7f, maxDp = 15f),
+                    vertical = screenConfig.chipVerticalPadding
+                ),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (midiState.isPlaying) StatusUnsupported else ElectricBlue
                 ),
-                modifier = Modifier.testTag("midi_play_stop_button")
+                modifier = Modifier
+                    .heightIn(min = screenConfig.scaledDp(32f, minDp = 26f, maxDp = 42f))
+                    .testTag("midi_play_stop_button")
             ) {
                 Icon(
                     imageVector = if (midiState.isPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
                     contentDescription = if (midiState.isPlaying) "Stop playback" else "Play sequence",
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(screenConfig.smallIconSize + 2.dp)
                 )
-                Spacer(Modifier.width(4.dp))
-                Text(if (midiState.isPlaying) "Stop" else "Play")
+                Spacer(Modifier.width(3.dp))
+                Text(if (midiState.isPlaying) "Stop" else "Play", style = MaterialTheme.typography.labelSmall)
             }
 
             TransportToggleChip(
@@ -323,37 +332,38 @@ fun MidiStudioScreen(
             )
 
             // BPM Control (stepper + tap for slider dialog)
+            val bpmBtnSize = screenConfig.scaledDp(28f, minDp = 24f, maxDp = 38f)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(7.dp))
                     .background(StudioNavyContainer)
-                    .border(1.dp, StudioBorderSubtle, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 2.dp)
+                    .border(1.dp, StudioBorderSubtle, RoundedCornerShape(7.dp))
+                    .padding(horizontal = 1.dp)
             ) {
                 IconButton(
                     onClick = { onBpmChange(midiState.bpm - 5) },
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(bpmBtnSize)
                         .testTag("midi_bpm_down")
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Decrease BPM")
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Decrease BPM", modifier = Modifier.size(screenConfig.smallIconSize + 2.dp))
                 }
                 Text(
                     text = "${midiState.bpm} BPM",
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelSmall,
                     color = ElectricBlueBright,
                     modifier = Modifier
                         .clickable { showTempoDialog = true }
-                        .padding(horizontal = 4.dp, vertical = 6.dp)
+                        .padding(horizontal = 3.dp, vertical = screenConfig.chipVerticalPadding)
                 )
                 IconButton(
                     onClick = { onBpmChange(midiState.bpm + 5) },
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(bpmBtnSize)
                         .testTag("midi_bpm_up")
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Increase BPM")
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Increase BPM", modifier = Modifier.size(screenConfig.smallIconSize + 2.dp))
                 }
             }
 
@@ -361,19 +371,19 @@ fun MidiStudioScreen(
             Box {
                 Surface(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable { quantizeMenuExpanded = true }
                         .testTag("midi_quantize_selector"),
                     color = StudioNavyContainer,
                     border = BorderStroke(1.dp, VividViolet.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(7.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Filled.GridOn, contentDescription = "Quantization grid", tint = VividVioletBright, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Filled.GridOn, contentDescription = "Quantization grid", tint = VividVioletBright, modifier = Modifier.size(screenConfig.smallIconSize))
+                        Spacer(Modifier.width(3.dp))
                         Text(
                             text = "Q ${midiState.quantization.label}",
                             style = MaterialTheme.typography.labelSmall,
@@ -414,18 +424,18 @@ fun MidiStudioScreen(
             Box {
                 Surface(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable { stepCountMenuExpanded = true }
                         .testTag("midi_steps_toggle"),
                     color = StudioNavyContainer,
                     border = BorderStroke(1.dp, StudioBorderSubtle),
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(7.dp)
                 ) {
                     Text(
                         text = "${midiState.stepCount} STEPS",
                         style = MaterialTheme.typography.labelSmall,
                         color = ElectricBlueBright,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp)
+                        modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)
                     )
                 }
                 DropdownMenu(
@@ -465,7 +475,7 @@ fun MidiStudioScreen(
                 // Inline Audio Routing, MIDI Devices, File I/O & Screen Mode in landscape
                 Surface(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable(onClick = onToggleAudioEngine)
                         .testTag("midi_audio_routing_pill"),
                     color = if (audioEngineActive) StudioNavyContainer else StatusUnsupported.copy(alpha = 0.16f),
@@ -473,73 +483,75 @@ fun MidiStudioScreen(
                         1.dp,
                         if (audioEngineActive) StatusSupported.copy(alpha = 0.45f) else StatusUnsupported.copy(alpha = 0.5f)
                     ),
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(7.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = Icons.Filled.GraphicEq,
                             contentDescription = "Audio instrument output status",
                             tint = if (audioEngineActive) StatusSupported else StatusUnsupported,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(screenConfig.smallIconSize)
                         )
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(3.dp))
                         Text(
                             text = if (audioEngineActive) activeInstrumentName else "No Audio",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (audioEngineActive) StatusSupported else StatusUnsupported,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
                 IconButton(
                     onClick = { showDevicesDialog = true },
-                    modifier = Modifier.testTag("midi_devices_status_button")
+                    modifier = Modifier.size(compactBarIconBtnSize).testTag("midi_devices_status_button")
                 ) {
                     Icon(
                         Icons.Filled.Usb,
                         contentDescription = "MIDI input devices",
-                        tint = if (connectedDeviceCount > 0) StatusSupported else StudioTextSecondary
+                        tint = if (connectedDeviceCount > 0) StatusSupported else StudioTextSecondary,
+                        modifier = Modifier.size(screenConfig.iconSize)
                     )
                 }
                 IconButton(
                     onClick = onOpenArrangement,
-                    modifier = Modifier.testTag("midi_open_arrangement_button")
+                    modifier = Modifier.size(compactBarIconBtnSize).testTag("midi_open_arrangement_button")
                 ) {
-                    Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright)
+                    Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright, modifier = Modifier.size(screenConfig.iconSize))
                 }
                 IconButton(
                     onClick = onSaveProject,
-                    modifier = Modifier.testTag("midi_save_project_button")
+                    modifier = Modifier.size(compactBarIconBtnSize).testTag("midi_save_project_button")
                 ) {
-                    Icon(Icons.Filled.Save, contentDescription = "Save MIDI project", tint = ElectricBlueBright)
+                    Icon(Icons.Filled.Save, contentDescription = "Save MIDI project", tint = ElectricBlueBright, modifier = Modifier.size(screenConfig.iconSize))
                 }
                 IconButton(
                     onClick = onImportMidiClick,
-                    modifier = Modifier.testTag("midi_import_button")
+                    modifier = Modifier.size(compactBarIconBtnSize).testTag("midi_import_button")
                 ) {
-                    Icon(Icons.Filled.FileUpload, contentDescription = "Import .mid file", tint = VividVioletBright)
+                    Icon(Icons.Filled.FileUpload, contentDescription = "Import .mid file", tint = VividVioletBright, modifier = Modifier.size(screenConfig.iconSize))
                 }
                 IconButton(
                     onClick = onExportMidiClick,
-                    modifier = Modifier.testTag("midi_export_button")
+                    modifier = Modifier.size(compactBarIconBtnSize).testTag("midi_export_button")
                 ) {
-                    Icon(Icons.Filled.FileDownload, contentDescription = "Export .mid file", tint = StatusSupported)
+                    Icon(Icons.Filled.FileDownload, contentDescription = "Export .mid file", tint = StatusSupported, modifier = Modifier.size(screenConfig.iconSize))
                 }
                 IconButton(
                     onClick = onClearAll,
-                    modifier = Modifier.testTag("midi_clear_button")
+                    modifier = Modifier.size(compactBarIconBtnSize).testTag("midi_clear_button")
                 ) {
-                    Icon(Icons.Filled.ClearAll, contentDescription = "Clear all MIDI notes", tint = StudioTextSecondary)
+                    Icon(Icons.Filled.ClearAll, contentDescription = "Clear all MIDI notes", tint = StudioTextSecondary, modifier = Modifier.size(screenConfig.iconSize))
                 }
                 IconButton(
                     onClick = onOpenScreenMode,
-                    modifier = Modifier.testTag("midi_screen_mode_button")
+                    modifier = Modifier.size(compactBarIconBtnSize).testTag("midi_screen_mode_button")
                 ) {
-                    Icon(Icons.Filled.AspectRatio, contentDescription = "Screen Mode & UI Scaling", tint = VividVioletBright)
+                    Icon(Icons.Filled.AspectRatio, contentDescription = "Screen Mode & UI Scaling", tint = VividVioletBright, modifier = Modifier.size(screenConfig.iconSize))
                 }
             }
         }
@@ -550,7 +562,7 @@ fun MidiStudioScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(StudioObsidian)
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -647,11 +659,12 @@ fun MidiStudioScreen(
                 border = BorderStroke(1.dp, StudioBorderSubtle)
             ) {
                 if (selectedNote != null) {
-                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = if (screenConfig.isCompactHeight) 2.dp else 5.dp)) {
+                    val inspectorBtnSize = screenConfig.scaledDp(28f, minDp = 24f, maxDp = 36f)
+                    Column(modifier = Modifier.padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
                         ) {
                             Text(
                                 text = "${MidiNoteUtils.noteName(selectedNote.midiNote)} @${selectedNote.startStep + 1}",
@@ -665,7 +678,7 @@ fun MidiStudioScreen(
                                 valueRange = 1f..127f,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(26.dp)
+                                    .height(screenConfig.scaledDp(24f, minDp = 18f, maxDp = 32f))
                                     .testTag("midi_velocity_slider"),
                                 colors = SliderDefaults.colors(
                                     thumbColor = VividVioletBright,
@@ -677,7 +690,7 @@ fun MidiStudioScreen(
                                 text = "${selectedNote.velocity}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ElectricBlueBright,
-                                modifier = Modifier.width(26.dp)
+                                modifier = Modifier.width(24.dp)
                             )
                             // Precision duration resize stepper
                             Surface(
@@ -695,26 +708,26 @@ fun MidiStudioScreen(
                                 Text(
                                     text = "LEN ${selectedNote.durationSteps}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                    modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)
                                 )
                             }
                             IconButton(
                                 onClick = { onNudgeSelectedNote(0, 1) },
-                                modifier = Modifier.size(30.dp)
+                                modifier = Modifier.size(inspectorBtnSize)
                             ) {
-                                Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move note up 1 semitone", modifier = Modifier.size(16.dp))
+                                Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move note up 1 semitone", modifier = Modifier.size(screenConfig.smallIconSize + 1.dp))
                             }
                             IconButton(
                                 onClick = { onNudgeSelectedNote(0, -1) },
-                                modifier = Modifier.size(30.dp)
+                                modifier = Modifier.size(inspectorBtnSize)
                             ) {
-                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Move note down 1 semitone", modifier = Modifier.size(16.dp))
+                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Move note down 1 semitone", modifier = Modifier.size(screenConfig.smallIconSize + 1.dp))
                             }
                             IconButton(
                                 onClick = onDeleteSelectedNote,
-                                modifier = Modifier.size(30.dp)
+                                modifier = Modifier.size(inspectorBtnSize)
                             ) {
-                                Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete selected note", tint = StatusUnsupported, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete selected note", tint = StatusUnsupported, modifier = Modifier.size(screenConfig.smallIconSize + 2.dp))
                             }
                         }
                     }
@@ -722,7 +735,7 @@ fun MidiStudioScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -734,7 +747,7 @@ fun MidiStudioScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(screenConfig.controlSpacing))
                         Text(
                             text = "${midiState.notes.size} notes",
                             style = MaterialTheme.typography.labelSmall,
@@ -1003,26 +1016,30 @@ private fun TransportToggleChip(
     onClick: () -> Unit,
     testTag: String
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     Surface(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
             .testTag(testTag),
         color = if (active) activeColor.copy(alpha = 0.22f) else StudioNavyContainer,
         border = BorderStroke(1.dp, if (active) activeColor else StudioBorderSubtle),
-        shape = RoundedCornerShape(8.dp)
+        shape = RoundedCornerShape(7.dp)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.padding(
+                horizontal = screenConfig.chipHorizontalPadding,
+                vertical = screenConfig.chipVerticalPadding
+            ),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
                 tint = if (active) activeColor else StudioTextSecondary,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(screenConfig.smallIconSize)
             )
-            Spacer(Modifier.width(4.dp))
+            Spacer(Modifier.width(3.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,

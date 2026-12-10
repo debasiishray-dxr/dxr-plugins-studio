@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -112,14 +113,20 @@ fun GlobalTransportBar(
         color = StudioNavySurface,
         border = BorderStroke(1.dp, StudioBorderStrong)
     ) {
-        if (screenConfig.isCompactHeight) {
-            // Compact single-row bar in short-height landscape (saves ~34dp vertical height)
+        if (screenConfig.isCompactHeight || screenConfig.isUltraCompactDensity) {
+            // Ultra-compact single-row transport bar in landscape & 50%/60% density
+            val btnPadH = screenConfig.chipHorizontalPadding
+            val btnPadV = screenConfig.chipVerticalPadding
+            val iconSz = screenConfig.smallIconSize
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(
+                        horizontal = screenConfig.toolbarHorizontalPadding,
+                        vertical = screenConfig.toolbarVerticalPadding
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
             ) {
                 Surface(
                     modifier = Modifier
@@ -135,7 +142,8 @@ fun GlobalTransportBar(
                         style = MaterialTheme.typography.labelSmall,
                         color = sourceBadgeTint,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = btnPadH, vertical = btnPadV)
                     )
                 }
 
@@ -143,7 +151,8 @@ fun GlobalTransportBar(
                     Text(
                         text = GlobalTransportMath.formatTimeShort(displayPosMs),
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (state.isPlaying) StatusSupported else StudioTextSecondary
+                        color = if (state.isPlaying) StatusSupported else StudioTextSecondary,
+                        maxLines = 1
                     )
                     Slider(
                         value = displayFraction.coerceIn(0f, 1f),
@@ -159,7 +168,7 @@ fun GlobalTransportBar(
                         },
                         modifier = Modifier
                             .weight(1f)
-                            .height(22.dp)
+                            .height(screenConfig.scaledDp(20f, minDp = 16f, maxDp = 28f))
                             .testTag("global_transport_seek_slider"),
                         colors = SliderDefaults.colors(
                             thumbColor = if (state.isPlaying) StatusSupported else ElectricBlueBright,
@@ -170,7 +179,8 @@ fun GlobalTransportBar(
                     Text(
                         text = state.durationTimeLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = StudioTextSecondary
+                        color = StudioTextSecondary,
+                        maxLines = 1
                     )
                 } else {
                     Text(
@@ -183,68 +193,90 @@ fun GlobalTransportBar(
                     )
                 }
 
-                Surface(
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
+                        .heightIn(min = screenConfig.toolbarTouchTarget)
                         .clickable(onClick = onTogglePlayPause)
                         .testTag("global_transport_play_pause"),
-                    color = if (state.isPlaying) StatusSupported else ElectricBlue,
-                    shape = RoundedCornerShape(7.dp)
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (state.isPlaying) StatusSupported else ElectricBlue)
+                            .padding(horizontal = btnPadH + 2.dp, vertical = btnPadV)
+                    ) {
                         Icon(
                             imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                             contentDescription = if (state.isPlaying) "Pause playback" else "Play arrangement",
                             tint = StudioObsidian,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(iconSz)
                         )
                     }
                 }
-                Surface(
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
+                        .heightIn(min = screenConfig.toolbarTouchTarget)
                         .clickable(onClick = onStop)
                         .testTag("global_transport_stop"),
-                    color = StudioNavyContainer,
-                    border = BorderStroke(1.dp, StudioBorderSubtle),
-                    shape = RoundedCornerShape(7.dp)
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
-                        Icon(Icons.Filled.Stop, contentDescription = "Stop playback", tint = StudioTextPrimary, modifier = Modifier.size(16.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(StudioNavyContainer)
+                            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(6.dp))
+                            .padding(horizontal = btnPadH, vertical = btnPadV)
+                    ) {
+                        Icon(Icons.Filled.Stop, contentDescription = "Stop playback", tint = StudioTextPrimary, modifier = Modifier.size(iconSz))
                     }
                 }
-                Surface(
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
+                        .heightIn(min = screenConfig.toolbarTouchTarget)
                         .clickable(onClick = onRestart)
                         .testTag("global_transport_restart"),
-                    color = StudioNavyContainer,
-                    border = BorderStroke(1.dp, StudioBorderSubtle),
-                    shape = RoundedCornerShape(7.dp)
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
-                        Icon(Icons.Filled.Replay, contentDescription = "Restart playback from beginning", tint = ElectricBlueBright, modifier = Modifier.size(16.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(StudioNavyContainer)
+                            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(6.dp))
+                            .padding(horizontal = btnPadH, vertical = btnPadV)
+                    ) {
+                        Icon(Icons.Filled.Replay, contentDescription = "Restart playback from beginning", tint = ElectricBlueBright, modifier = Modifier.size(iconSz))
                     }
                 }
-                Surface(
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
+                        .heightIn(min = screenConfig.toolbarTouchTarget)
                         .clickable(onClick = onOpenArrangement)
                         .testTag("global_transport_timeline_button"),
-                    color = StudioNavyDeep,
-                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f)),
-                    shape = RoundedCornerShape(7.dp)
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
-                        Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright, modifier = Modifier.size(16.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(StudioNavyDeep)
+                            .border(1.dp, ElectricBlue.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = btnPadH, vertical = btnPadV)
+                    ) {
+                        Icon(Icons.Filled.ViewTimeline, contentDescription = "Open Audio Arrangement timeline", tint = ElectricBlueBright, modifier = Modifier.size(iconSz))
                     }
                 }
             }
         } else {
+            val iconSz = screenConfig.iconSize
+            val btnPadH = screenConfig.chipHorizontalPadding + 1.dp
+            val btnPadV = screenConfig.chipVerticalPadding + 1.dp
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .padding(
+                        horizontal = screenConfig.toolbarHorizontalPadding,
+                        vertical = screenConfig.toolbarVerticalPadding
+                    )
             ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -297,91 +329,91 @@ fun GlobalTransportBar(
                 // Right: Synchronized global transport controls
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
                 ) {
                     Surface(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
                             .clickable(onClick = onTogglePlayPause)
                             .testTag("global_transport_play_pause"),
                         color = if (state.isPlaying) StatusSupported else ElectricBlue,
-                        shape = RoundedCornerShape(8.dp)
+                        shape = RoundedCornerShape(7.dp)
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = btnPadH + 2.dp, vertical = btnPadV),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                                 contentDescription = if (state.isPlaying) "Pause playback" else "Play arrangement",
                                 tint = StudioObsidian,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(iconSz)
                             )
                         }
                     }
 
                     Surface(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
                             .clickable(onClick = onStop)
                             .testTag("global_transport_stop"),
                         color = StudioNavyContainer,
                         border = BorderStroke(1.dp, StudioBorderSubtle),
-                        shape = RoundedCornerShape(8.dp)
+                        shape = RoundedCornerShape(7.dp)
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = btnPadH, vertical = btnPadV),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Stop,
                                 contentDescription = "Stop playback",
                                 tint = StudioTextPrimary,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(iconSz)
                             )
                         }
                     }
 
                     Surface(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
                             .clickable(onClick = onRestart)
                             .testTag("global_transport_restart"),
                         color = StudioNavyContainer,
                         border = BorderStroke(1.dp, StudioBorderSubtle),
-                        shape = RoundedCornerShape(8.dp)
+                        shape = RoundedCornerShape(7.dp)
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = btnPadH, vertical = btnPadV),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Replay,
                                 contentDescription = "Restart playback from beginning",
                                 tint = ElectricBlueBright,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(iconSz)
                             )
                         }
                     }
 
                     Surface(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
                             .clickable(onClick = onOpenArrangement)
                             .testTag("global_transport_timeline_button"),
                         color = StudioNavyDeep,
                         border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f)),
-                        shape = RoundedCornerShape(8.dp)
+                        shape = RoundedCornerShape(7.dp)
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = btnPadH, vertical = btnPadV),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.ViewTimeline,
                                 contentDescription = "Open Audio Arrangement timeline",
                                 tint = ElectricBlueBright,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(iconSz)
                             )
                         }
                     }

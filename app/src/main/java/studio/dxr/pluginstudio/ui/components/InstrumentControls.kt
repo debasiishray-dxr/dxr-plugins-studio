@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import studio.dxr.pluginstudio.model.InstrumentLoadStatus
 import studio.dxr.pluginstudio.model.MidiActivitySignal
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -109,6 +110,7 @@ fun ModuleLinkBadge(
     state: ControlEngineLinkState,
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     val (bg, fg, label) = when (state) {
         ControlEngineLinkState.DSP_LIVE -> Triple(StatusSupportedBg, StatusSupported, "DSP LIVE")
         ControlEngineLinkState.ENGINE_DISCONNECTED -> Triple(StatusUnverifiedBg, StatusUnverified, "ENGINE PAUSED")
@@ -119,9 +121,9 @@ fun ModuleLinkBadge(
             .clip(RoundedCornerShape(6.dp))
             .background(bg)
             .border(1.dp, fg.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-            .padding(horizontal = 7.dp, vertical = 3.dp),
+            .padding(horizontal = screenConfig.chipHorizontalPadding, vertical = (screenConfig.chipVerticalPadding - 1.dp).coerceAtLeast(1.5.dp)),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         if (state == ControlEngineLinkState.AWAITING_ENGINE) {
             Icon(
@@ -171,16 +173,17 @@ fun InstrumentLoadStatusPill(
         Modifier
     }
 
+    val screenConfig = LocalStudioScreenConfig.current
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(7.dp))
             .background(bg)
-            .border(1.dp, fg.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+            .border(1.dp, fg.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
             .then(clickableMod)
-            .padding(horizontal = 9.dp, vertical = 5.dp)
+            .padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)
             .testTag("instrument_load_status_pill"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
     ) {
         when (status) {
             InstrumentLoadStatus.LOADING -> CircularProgressIndicator(
@@ -328,29 +331,32 @@ fun PresetLcdRackBar(
     onResetPreset: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
+    val rackBtnSize = screenConfig.scaledDp(36f, minDp = 30f, maxDp = 44f)
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = StudioNavyDeep,
         border = BorderStroke(1.dp, StudioBorderStrong.copy(alpha = 0.8f))
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             IconButton(
                 onClick = onPrevPreset,
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(rackBtnSize)
                     .testTag("preset_prev_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.ChevronLeft,
                     contentDescription = "Previous preset",
-                    tint = ElectricBlueBright
+                    tint = ElectricBlueBright,
+                    modifier = Modifier.size(screenConfig.iconSize)
                 )
             }
 
@@ -403,13 +409,14 @@ fun PresetLcdRackBar(
             IconButton(
                 onClick = onNextPreset,
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(rackBtnSize)
                     .testTag("preset_next_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.ChevronRight,
                     contentDescription = "Next preset",
-                    tint = ElectricBlueBright
+                    tint = ElectricBlueBright,
+                    modifier = Modifier.size(screenConfig.iconSize)
                 )
             }
 
@@ -417,13 +424,14 @@ fun PresetLcdRackBar(
                 IconButton(
                     onClick = onResetPreset,
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(rackBtnSize)
                         .testTag("preset_reset_button")
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
                         contentDescription = "Revert preset edits",
-                        tint = StatusUnverified
+                        tint = StatusUnverified,
+                        modifier = Modifier.size(screenConfig.iconSize)
                     )
                 }
             }
@@ -431,20 +439,21 @@ fun PresetLcdRackBar(
             IconButton(
                 onClick = onOpenBrowser,
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(rackBtnSize)
                     .testTag("preset_browser_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.FolderOpen,
                     contentDescription = "Open instrument and preset browser",
-                    tint = StudioTextPrimary
+                    tint = StudioTextPrimary,
+                    modifier = Modifier.size(screenConfig.iconSize)
                 )
             }
 
             IconButton(
                 onClick = onSavePreset,
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(rackBtnSize)
                     .clip(RoundedCornerShape(8.dp))
                     .background(VividVioletContainer)
                     .border(1.dp, VividViolet.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
@@ -454,7 +463,7 @@ fun PresetLcdRackBar(
                     imageVector = Icons.Filled.Save,
                     contentDescription = "Save current preset",
                     tint = VividVioletBright,
-                    modifier = Modifier.size(19.dp)
+                    modifier = Modifier.size(screenConfig.iconSize)
                 )
             }
         }
@@ -477,7 +486,7 @@ fun StudioRotaryKnob(
     modifier: Modifier = Modifier,
     bipolar: Boolean = false,
     enabled: Boolean = true,
-    knobSize: Dp = 56.dp,
+    knobSize: Dp = LocalStudioScreenConfig.current.mixerMasterKnobSize,
     testTag: String = ""
 ) {
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)

@@ -70,6 +70,7 @@ import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackState
@@ -82,6 +83,7 @@ import studio.dxr.pluginstudio.model.ArrangementTrackColor
 import studio.dxr.pluginstudio.model.ArrangementViewport
 import studio.dxr.pluginstudio.model.ClipViewportSlice
 import studio.dxr.pluginstudio.model.ClipWaveformState
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -136,6 +138,7 @@ fun ArrangementToolbar(
     onTimeSignatureChange: (Int, Int) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     var snapMenuExpanded by remember { mutableStateOf(false) }
     var barsMenuExpanded by remember { mutableStateOf(false) }
     var timeSigMenuExpanded by remember { mutableStateOf(false) }
@@ -146,9 +149,9 @@ fun ArrangementToolbar(
             .background(StudioNavyDeep)
             .border(1.dp, StudioBorderSubtle)
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 5.dp),
+            .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
     ) {
         // Primary SAF Multi-WAV Import
         ToolbarChipButton(
@@ -182,14 +185,14 @@ fun ArrangementToolbar(
                 contentDescription = "Zoom out timeline horizontally",
                 testTag = "arrangement_zoom_out"
             ) {
-                Icon(Icons.Filled.ZoomOut, contentDescription = null, tint = StudioTextPrimary, modifier = Modifier.size(16.dp))
+                Icon(Icons.Filled.ZoomOut, contentDescription = null, tint = StudioTextPrimary, modifier = Modifier.size(screenConfig.smallIconSize + 1.dp))
             }
             Text(
                 text = "${viewport.zoomXPercent}%",
                 style = MaterialTheme.typography.labelSmall,
                 color = StudioTextSecondary,
                 modifier = Modifier
-                    .padding(horizontal = 3.dp)
+                    .padding(horizontal = 2.dp)
                     .testTag("arrangement_zoom_label")
             )
             ToolbarIconButton(
@@ -197,7 +200,7 @@ fun ArrangementToolbar(
                 contentDescription = "Zoom in timeline horizontally",
                 testTag = "arrangement_zoom_in"
             ) {
-                Icon(Icons.Filled.ZoomIn, contentDescription = null, tint = StudioTextPrimary, modifier = Modifier.size(16.dp))
+                Icon(Icons.Filled.ZoomIn, contentDescription = null, tint = StudioTextPrimary, modifier = Modifier.size(screenConfig.smallIconSize + 1.dp))
             }
         }
 
@@ -345,9 +348,10 @@ private fun ToolbarIconButton(
     testTag: String,
     content: @Composable () -> Unit
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     Box(
         modifier = Modifier
-            .size(30.dp)
+            .size(screenConfig.scaledDp(28f, minDp = 24f, maxDp = 38f))
             .clip(RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
             .semantics { this.contentDescription = contentDescription }
@@ -367,22 +371,26 @@ private fun ToolbarChipButton(
     onClick: () -> Unit,
     testTag: String
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     Surface(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
             .testTag(testTag),
         color = containerColor,
         border = BorderStroke(1.dp, StudioBorderSubtle),
-        shape = RoundedCornerShape(8.dp)
+        shape = RoundedCornerShape(7.dp)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier.padding(
+                horizontal = screenConfig.chipHorizontalPadding,
+                vertical = screenConfig.chipVerticalPadding
+            ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             if (icon != null) {
-                Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(14.dp))
+                Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(screenConfig.smallIconSize))
             }
             Text(
                 text = label,
@@ -414,6 +422,7 @@ fun ArrangementTimelineRuler(
     onViewportTransform: ((ArrangementViewport) -> ArrangementViewport) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     val textMeasurer = rememberTextMeasurer()
     val latestViewport by rememberUpdatedState(viewport)
     val latestTotalBars by rememberUpdatedState(totalBars)
@@ -421,24 +430,26 @@ fun ArrangementTimelineRuler(
     val latestBeatsPerBar by rememberUpdatedState(beatsPerBar)
     var rulerWidthPx by remember { mutableStateOf(0f) }
 
-    val barLabelStyle = remember {
+    val barSp = (9.5f * screenConfig.fontScaleFactor).coerceIn(7.5f, 13f).sp
+    val timeSp = (8.5f * screenConfig.fontScaleFactor).coerceIn(7f, 12f).sp
+    val barLabelStyle = remember(barSp) {
         TextStyle(
             color = StudioTextPrimary,
-            fontSize = 10.sp,
+            fontSize = barSp,
             fontWeight = FontWeight.SemiBold
         )
     }
-    val timeLabelStyle = remember {
+    val timeLabelStyle = remember(timeSp) {
         TextStyle(
             color = ElectricBlueBright.copy(alpha = 0.82f),
-            fontSize = 9.sp,
+            fontSize = timeSp,
             fontWeight = FontWeight.Medium
         )
     }
 
     Canvas(
         modifier = modifier
-            .height(ArrangementTimelineMath.RULER_HEIGHT_DP.dp)
+            .height(screenConfig.arrangementRulerHeight)
             .clipToBounds()
             .background(StudioNavyDeep)
             .onSizeChanged { size ->
@@ -640,15 +651,20 @@ fun ArrangementTrackHeader(
     onToggleMute: () -> Unit,
     onToggleSolo: () -> Unit,
     onRemoveEmptyTrack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    trackHeaderWidthDp: Dp = LocalStudioScreenConfig.current.arrangementTrackHeaderWidth,
+    trackHeightDp: Dp = LocalStudioScreenConfig.current.arrangementTrackHeight
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     val accent = track.color.toAccentColor()
     val canDeleteThisTrack = clipCount == 0 && canRemoveTrack
+    val hPad = screenConfig.scaledDp(6f, minDp = 3.5f, maxDp = 9f)
+    val vPad = screenConfig.scaledDp(4f, minDp = 2.5f, maxDp = 7f)
 
     Surface(
         modifier = modifier
-            .width(ArrangementTimelineMath.TRACK_HEADER_WIDTH_DP.dp)
-            .height(ArrangementTimelineMath.TRACK_HEIGHT_DP.dp)
+            .width(trackHeaderWidthDp)
+            .height(trackHeightDp)
             .clip(RoundedCornerShape(6.dp))
             .clickable(onClick = onSelectTrack)
             .testTag("arrangement_track_header_${track.id}"),
@@ -663,7 +679,7 @@ fun ArrangementTrackHeader(
             // Left track color indicator bar
             Box(
                 modifier = Modifier
-                    .width(4.dp)
+                    .width(if (screenConfig.isUltraCompactDensity) 3.dp else 4.dp)
                     .fillMaxHeight()
                     .background(if (isAudible) accent else accent.copy(alpha = 0.28f))
             )
@@ -672,14 +688,14 @@ fun ArrangementTrackHeader(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .padding(horizontal = 7.dp, vertical = 5.dp),
+                    .padding(horizontal = hPad, vertical = vPad),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 // Top row: Track number + Name + optional Delete button for empty tracks
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Text(
                         text = String.format(Locale.US, "%02d", track.number),
@@ -689,7 +705,7 @@ fun ArrangementTrackHeader(
                     )
                     Text(
                         text = track.name,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = if (screenConfig.isCompactDensity) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                         color = if (isAudible) StudioTextPrimary else StudioTextMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -698,7 +714,7 @@ fun ArrangementTrackHeader(
                     if (canDeleteThisTrack) {
                         Box(
                             modifier = Modifier
-                                .size(22.dp)
+                                .size(screenConfig.scaledDp(20f, minDp = 16f, maxDp = 26f))
                                 .clip(RoundedCornerShape(4.dp))
                                 .clickable(onClick = onRemoveEmptyTrack)
                                 .semantics { contentDescription = "Remove empty track ${track.name}" }
@@ -709,7 +725,7 @@ fun ArrangementTrackHeader(
                                 imageVector = Icons.Filled.DeleteOutline,
                                 contentDescription = null,
                                 tint = StudioTextSecondary,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(screenConfig.smallIconSize)
                             )
                         }
                     }
@@ -721,7 +737,7 @@ fun ArrangementTrackHeader(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                         TrackControlPill(
                             label = "M",
                             active = track.isMuted,
@@ -744,11 +760,14 @@ fun ArrangementTrackHeader(
                         )
                     }
 
-                    Text(
-                        text = if (clipCount == 0) "Empty" else "${clipCount}c",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = StudioTextMuted
-                    )
+                    if (trackHeaderWidthDp >= 86.dp) {
+                        Text(
+                            text = if (clipCount == 0) "Empty" else "${clipCount}c",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextMuted,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -766,12 +785,15 @@ private fun TrackControlPill(
     testTag: String,
     onClick: () -> Unit
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
+    val pillW = screenConfig.scaledDp(24f, minDp = 19f, maxDp = 32f)
+    val pillH = screenConfig.scaledDp(20f, minDp = 16f, maxDp = 28f)
     Box(
         modifier = Modifier
-            .size(width = 26.dp, height = 22.dp)
-            .clip(RoundedCornerShape(5.dp))
+            .size(width = pillW, height = pillH)
+            .clip(RoundedCornerShape(4.dp))
             .background(if (active) activeBg else StudioObsidian)
-            .border(1.dp, if (active) activeBorder else StudioBorderSubtle, RoundedCornerShape(5.dp))
+            .border(1.dp, if (active) activeBorder else StudioBorderSubtle, RoundedCornerShape(4.dp))
             .clickable(onClick = onClick)
             .semantics { this.contentDescription = contentDescription }
             .testTag(testTag),
@@ -816,11 +838,14 @@ fun ArrangementClipBlock(
     isDragging: Boolean = false,
     isGhostOrigin: Boolean = false,
     beatsPerBar: Int = 4,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    trackHeightDp: Dp = LocalStudioScreenConfig.current.arrangementTrackHeight
 ) {
     val density = LocalDensity.current
+    val screenConfig = LocalStudioScreenConfig.current
     val visibleWidthPx = slice.screenWidthPx.coerceAtLeast(4f)
     val visibleWidthDp = with(density) { visibleWidthPx.toDp() }
+    val clipHeightDp = (trackHeightDp - 4.dp).coerceAtLeast(32.dp)
     val durationLabel = remember(clip.durationMs, clip.durationBeats, beatsPerBar) {
         ArrangementTimelineMath.formatClipDuration(clip.durationMs, clip.durationBeats, beatsPerBar)
     }
@@ -829,10 +854,10 @@ fun ArrangementClipBlock(
     }
 
     val clipShape = RoundedCornerShape(
-        topStart = if (slice.clippedLeft) 0.dp else 7.dp,
-        bottomStart = if (slice.clippedLeft) 0.dp else 7.dp,
-        topEnd = if (slice.clippedRight) 0.dp else 7.dp,
-        bottomEnd = if (slice.clippedRight) 0.dp else 7.dp
+        topStart = if (slice.clippedLeft) 0.dp else 6.dp,
+        bottomStart = if (slice.clippedLeft) 0.dp else 6.dp,
+        topEnd = if (slice.clippedRight) 0.dp else 6.dp,
+        bottomEnd = if (slice.clippedRight) 0.dp else 6.dp
     )
 
     val borderColor = when {
@@ -857,7 +882,7 @@ fun ArrangementClipBlock(
     Column(
         modifier = modifier
             .width(visibleWidthDp)
-            .height((ArrangementTimelineMath.TRACK_HEIGHT_DP - 4f).dp)
+            .height(clipHeightDp)
             .alpha(effectiveAlpha)
             .clip(clipShape)
             .background(StudioNavyContainer)
@@ -872,21 +897,21 @@ fun ArrangementClipBlock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(22.dp)
+                .height(screenConfig.arrangementClipHeaderHeight)
                 .background(headerBg)
-                .padding(horizontal = if (visibleWidthDp >= 24.dp) 6.dp else 2.dp),
+                .padding(horizontal = if (visibleWidthDp >= 24.dp) 5.dp else 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            if (visibleWidthDp >= 28.dp) {
+            if (visibleWidthDp >= 26.dp) {
                 if (!clip.isSourceAccessible) {
                     Icon(
                         imageVector = Icons.Filled.Warning,
                         contentDescription = "Source file inaccessible",
                         tint = Color.White,
-                        modifier = Modifier.size(12.dp)
+                        modifier = Modifier.size(screenConfig.smallIconSize - 2.dp)
                     )
-                    Spacer(Modifier.width(3.dp))
+                    Spacer(Modifier.width(2.dp))
                 }
                 Text(
                     text = if (slice.clippedLeft) "◀ ${clip.name}" else clip.name,
@@ -1068,6 +1093,7 @@ fun ArrangementSelectedClipBar(
     onRelinkSelectedClip: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = StudioNavySurface,
@@ -1078,7 +1104,7 @@ fun ArrangementSelectedClipBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -1110,10 +1136,10 @@ fun ArrangementSelectedClipBar(
                     )
                 }
 
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(screenConfig.controlSpacing))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
                 ) {
                     ToolbarIconButton(
                         onClick = onNudgeLeft,
@@ -1124,7 +1150,7 @@ fun ArrangementSelectedClipBar(
                             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
                             contentDescription = null,
                             tint = ElectricBlueBright,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(screenConfig.iconSize)
                         )
                     }
                     ToolbarIconButton(
@@ -1136,29 +1162,29 @@ fun ArrangementSelectedClipBar(
                             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                             contentDescription = null,
                             tint = ElectricBlueBright,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(screenConfig.iconSize)
                         )
                     }
                     if (!selectedClip.isSourceAccessible) {
                         Surface(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(7.dp))
                                 .clickable { onRelinkSelectedClip(selectedClip.id) }
                                 .testTag("arrangement_relink_clip_button"),
                             color = StatusUnverified.copy(alpha = 0.2f),
                             border = BorderStroke(1.dp, StatusUnverified.copy(alpha = 0.75f)),
-                            shape = RoundedCornerShape(8.dp)
+                            shape = RoundedCornerShape(7.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Link,
                                     contentDescription = "Relink missing audio file",
                                     tint = StatusUnverified,
-                                    modifier = Modifier.size(14.dp)
+                                    modifier = Modifier.size(screenConfig.smallIconSize)
                                 )
                                 Text(
                                     text = "Relink",
@@ -1171,23 +1197,23 @@ fun ArrangementSelectedClipBar(
                     }
                     Surface(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
                             .clickable(onClick = onDuplicateSelectedClip)
                             .testTag("arrangement_duplicate_clip_button"),
                         color = ElectricBlueContainer,
                         border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.65f)),
-                        shape = RoundedCornerShape(8.dp)
+                        shape = RoundedCornerShape(7.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.ContentCopy,
                                 contentDescription = "Duplicate selected clip",
                                 tint = ElectricBlueBright,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(screenConfig.smallIconSize)
                             )
                             Text(
                                 text = "Dup",
@@ -1199,23 +1225,23 @@ fun ArrangementSelectedClipBar(
                     }
                     Surface(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
                             .clickable(onClick = onDeleteSelectedClip)
                             .testTag("arrangement_delete_clip_button"),
                         color = StatusUnsupported.copy(alpha = 0.16f),
                         border = BorderStroke(1.dp, StatusUnsupported.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(8.dp)
+                        shape = RoundedCornerShape(7.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.DeleteOutline,
                                 contentDescription = "Delete selected clip",
                                 tint = StatusUnsupported,
-                                modifier = Modifier.size(15.dp)
+                                modifier = Modifier.size(screenConfig.smallIconSize)
                             )
                             Text(
                                 text = "Del",
@@ -1231,7 +1257,7 @@ fun ArrangementSelectedClipBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding + 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {

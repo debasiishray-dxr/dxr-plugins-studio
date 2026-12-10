@@ -250,6 +250,46 @@ class MidiWorkspaceEngine(
         _state.update { it.copy(isPlaying = false, isPaused = false, currentStep = -1, stepRecordCursor = 0) }
     }
 
+    /**
+     * Synchronizes MIDI Workspace transport UI flags (`isPlaying`, `isPaused`, `currentStep`)
+     * from the single authoritative unified audio engine transport clock (Phase 4.1) without
+     * launching a competing coroutine sequencer loop.
+     */
+    fun syncExternalTransportState(
+        isPlaying: Boolean,
+        isPaused: Boolean,
+        currentStep: Int
+    ) {
+        if (isPlaying || isPaused) {
+            sequencerJob?.cancel()
+            sequencerJob = null
+        }
+        _state.update { st ->
+            val safeStep = when {
+                !isPlaying && !isPaused -> -1
+                currentStep >= 0 -> currentStep.coerceIn(0, st.stepCount.coerceAtLeast(16) - 1)
+                else -> st.currentStep
+            }
+            if (st.isPlaying == isPlaying && st.isPaused == isPaused && st.currentStep == safeStep) {
+                st
+            } else {
+                st.copy(
+                    isPlaying = isPlaying,
+                    isPaused = isPaused,
+                    currentStep = safeStep
+                )
+            }
+        }
+    }
+
+    fun syncExternalStep(step: Int) {
+        _state.update { st ->
+            if (!st.isPlaying && step >= 0) return@update st
+            val safeStep = if (step < 0) -1 else step.coerceIn(0, st.stepCount.coerceAtLeast(16) - 1)
+            if (st.currentStep == safeStep) st else st.copy(currentStep = safeStep)
+        }
+    }
+
     // --- Piano Roll Note Editing (Add, Select, Move, Resize, Velocity, Quantize) ---
 
     fun placeOrSelectNote(midiNote: Int, step: Int) {

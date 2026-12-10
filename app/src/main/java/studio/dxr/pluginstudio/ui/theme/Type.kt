@@ -104,29 +104,30 @@ val StudioTypography = Typography(
 )
 
 /**
- * Produces a semantically scaled [Typography] for the active Screen Mode & UI scaling percentage.
- * Scales font sizes and line heights proportionally while clamping legibility minimums.
+ * Produces a semantically scaled [Typography] for the active Screen Mode & fine-grained UI
+ * density scaling percentage (50% Ultra Compact through 150% Maximum).
+ * Scales font sizes and line heights proportionally while keeping compact labels crisp and readable.
  */
 fun scaledStudioTypography(fontScale: Float): Typography {
-    val clamped = fontScale.coerceIn(0.68f, 1.42f)
+    val clamped = fontScale.coerceIn(0.60f, 1.44f)
     if (clamped in 0.99f..1.01f) return StudioTypography
-    fun TextStyle.scaled(minSp: Float = 8.5f): TextStyle {
-        val nextFontSize = (fontSize.value * clamped).coerceAtLeast(minSp).sp
-        val nextLineHeight = (lineHeight.value * clamped).coerceAtLeast(minSp + 3f).sp
-        return copy(fontSize = nextFontSize, lineHeight = nextLineHeight)
+    fun TextStyle.scaled(minSp: Float = 7.5f, linePaddingSp: Float = 2.5f): TextStyle {
+        val nextFontSize = (fontSize.value * clamped).coerceAtLeast(minSp)
+        val nextLineHeight = (lineHeight.value * clamped).coerceAtLeast(nextFontSize + linePaddingSp)
+        return copy(fontSize = nextFontSize.sp, lineHeight = nextLineHeight.sp)
     }
     return StudioTypography.copy(
-        displaySmall = StudioTypography.displaySmall.scaled(18f),
-        headlineMedium = StudioTypography.headlineMedium.scaled(16f),
-        headlineSmall = StudioTypography.headlineSmall.scaled(14f),
-        titleMedium = StudioTypography.titleMedium.scaled(12f),
-        titleSmall = StudioTypography.titleSmall.scaled(11f),
-        bodyLarge = StudioTypography.bodyLarge.scaled(11.5f),
-        bodyMedium = StudioTypography.bodyMedium.scaled(10.5f),
-        bodySmall = StudioTypography.bodySmall.scaled(9.5f),
-        labelLarge = StudioTypography.labelLarge.scaled(10.5f),
-        labelMedium = StudioTypography.labelMedium.scaled(9.5f),
-        labelSmall = StudioTypography.labelSmall.scaled(8.5f)
+        displaySmall = StudioTypography.displaySmall.scaled(minSp = 15.5f, linePaddingSp = 3.5f),
+        headlineMedium = StudioTypography.headlineMedium.scaled(minSp = 13.5f, linePaddingSp = 3f),
+        headlineSmall = StudioTypography.headlineSmall.scaled(minSp = 12f, linePaddingSp = 3f),
+        titleMedium = StudioTypography.titleMedium.scaled(minSp = 10.5f, linePaddingSp = 2.5f),
+        titleSmall = StudioTypography.titleSmall.scaled(minSp = 9.5f, linePaddingSp = 2.5f),
+        bodyLarge = StudioTypography.bodyLarge.scaled(minSp = 10f, linePaddingSp = 3f),
+        bodyMedium = StudioTypography.bodyMedium.scaled(minSp = 9.2f, linePaddingSp = 2.5f),
+        bodySmall = StudioTypography.bodySmall.scaled(minSp = 8.5f, linePaddingSp = 2.5f),
+        labelLarge = StudioTypography.labelLarge.scaled(minSp = 9.2f, linePaddingSp = 2.5f),
+        labelMedium = StudioTypography.labelMedium.scaled(minSp = 8.4f, linePaddingSp = 2.2f),
+        labelSmall = StudioTypography.labelSmall.scaled(minSp = 7.6f, linePaddingSp = 2.0f)
     )
 }
 

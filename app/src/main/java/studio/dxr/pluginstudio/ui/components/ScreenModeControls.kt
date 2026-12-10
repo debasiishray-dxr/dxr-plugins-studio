@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -72,12 +71,12 @@ import studio.dxr.pluginstudio.ui.theme.VividVioletContainer
 import kotlin.math.roundToInt
 
 /**
- * Shared Screen Mode & Custom UI Scaling control panel rendered inside both the
+ * Shared Screen Mode & Fine-Grained UI Scaling control panel rendered inside both the
  * Settings screen and the quick workspace Display/Layout dialog.
  *
- * Preset selection (`Auto`, `Phone`, `Phone XL`, `Tablet`, `Tablet XL`) and custom
- * UI scale percentage (`50%`..`150%`) operate independently — changing one never
- * resets the other.
+ * Supports all 5 layout presets (`Auto`, `Phone`, `Phone XL`, `Tablet`, `Tablet XL`)
+ * independently of all 9 density scaling levels (`50% Ultra Compact` through `150% Maximum`).
+ * Uses separate visual vs. touch bounds where needed so compact pills remain easy to tap (~48dp).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -93,19 +92,23 @@ fun ScreenModeControlPanel(
 ) {
     val snappedPercent = UiScaleOptions.snapToSupported(uiScalePercent)
     val sliderIndex = UiScaleOptions.indexOf(snappedPercent)
+    val densityLabel = UiScaleOptions.labelFor(snappedPercent)
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
     ) {
         // Active status banner
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .background(StudioObsidian)
-                .border(1.dp, StudioBorderStrong, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .border(1.dp, StudioBorderStrong, RoundedCornerShape(8.dp))
+                .padding(
+                    horizontal = screenConfig.panelPadding,
+                    vertical = screenConfig.chipVerticalPadding + 2.dp
+                ),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -129,7 +132,7 @@ fun ScreenModeControlPanel(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(screenConfig.controlSpacing))
             Surface(
                 color = StatusSupportedBg,
                 border = BorderStroke(1.dp, StatusSupported.copy(alpha = 0.55f)),
@@ -141,7 +144,10 @@ fun ScreenModeControlPanel(
                     color = StatusSupported,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .padding(
+                            horizontal = screenConfig.chipHorizontalPadding,
+                            vertical = screenConfig.chipVerticalPadding
+                        )
                         .testTag("screen_mode_scale_label")
                 )
             }
@@ -155,33 +161,40 @@ fun ScreenModeControlPanel(
         )
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing),
+            verticalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
         ) {
             ScreenModePreset.entries.forEach { preset ->
                 val isSelected = selectedPreset == preset
-                Surface(
-                    onClick = { onSelectPreset(preset) },
-                    color = if (isSelected) ElectricBlueContainer else StudioNavyDeep,
-                    border = BorderStroke(
-                        width = if (isSelected) 1.5.dp else 1.dp,
-                        color = if (isSelected) ElectricBlueBright else StudioBorderSubtle
-                    ),
-                    shape = RoundedCornerShape(10.dp),
+                // Separate touch target (~48dp min height) from crisp compact visual pill
+                Box(
                     modifier = Modifier
                         .heightIn(min = screenConfig.minTouchTarget)
-                        .testTag("screen_mode_preset_${preset.storageKey}")
+                        .clickable { onSelectPreset(preset) }
+                        .testTag("screen_mode_preset_${preset.storageKey}"),
+                    contentAlignment = Alignment.Center
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isSelected) ElectricBlueContainer else StudioNavyDeep)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) ElectricBlueBright else StudioBorderSubtle,
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .padding(
+                                horizontal = screenConfig.chipHorizontalPadding + 3.dp,
+                                vertical = screenConfig.chipVerticalPadding + 3.dp
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Icon(
                             imageVector = presetIcon(preset),
                             contentDescription = null,
                             tint = if (isSelected) ElectricBlueBright else StudioTextSecondary,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(screenConfig.smallIconSize)
                         )
                         Text(
                             text = preset.label,
@@ -200,22 +213,25 @@ fun ScreenModeControlPanel(
             color = StudioTextSecondary
         )
 
-        // Independent Custom UI Scaling Slider
+        // Independent Fine-Grained Compact UI Scaling Slider (9 levels: 50%..150%)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Custom UI Scaling",
+                text = "UI Density Scale",
                 style = MaterialTheme.typography.labelLarge,
                 color = StudioTextSecondary
             )
             Text(
-                text = if (snappedPercent == UiScaleOptions.DEFAULT_PERCENT) "100% (Default)" else "$snappedPercent%",
+                text = "$snappedPercent% · $densityLabel",
                 style = MaterialTheme.typography.labelMedium,
                 color = VividVioletBright,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("screen_mode_scale_description")
             )
         }
 
@@ -242,12 +258,12 @@ fun ScreenModeControlPanel(
                 .testTag("screen_mode_scale_slider")
         )
 
-        // Visible percentage labels (directly tappable with accessible >= 48dp touch height)
+        // All 9 percentage labels directly tappable (separate compact pill inside 48dp touch height)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing),
             verticalAlignment = Alignment.CenterVertically
         ) {
             UiScaleOptions.SUPPORTED_PERCENTS.forEach { pct ->
@@ -255,25 +271,33 @@ fun ScreenModeControlPanel(
                 Box(
                     modifier = Modifier
                         .heightIn(min = screenConfig.minTouchTarget)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (isSelected) VividVioletContainer else StudioObsidian)
-                        .border(
-                            width = if (isSelected) 1.5.dp else 1.dp,
-                            color = if (isSelected) VividVioletBright else StudioBorderSubtle,
-                            shape = RoundedCornerShape(8.dp)
-                        )
                         .clickable { onSelectScalePercent(pct) }
-                        .padding(horizontal = 10.dp, vertical = 10.dp)
                         .testTag("screen_mode_scale_chip_$pct"),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "$pct%",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isSelected) VividVioletBright else StudioTextSecondary,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (isSelected) VividVioletContainer else StudioObsidian)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) VividVioletBright else StudioBorderSubtle,
+                                shape = RoundedCornerShape(7.dp)
+                            )
+                            .padding(
+                                horizontal = screenConfig.chipHorizontalPadding + 2.dp,
+                                vertical = screenConfig.chipVerticalPadding + 2.dp
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "$pct%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSelected) VividVioletBright else StudioTextSecondary,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -281,7 +305,7 @@ fun ScreenModeControlPanel(
         // Reset actions row
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
         ) {
             OutlinedButton(
                 onClick = onResetToAuto,
@@ -290,7 +314,10 @@ fun ScreenModeControlPanel(
                     1.dp,
                     if (selectedPreset != ScreenModePreset.AUTO) ElectricBlue.copy(alpha = 0.7f) else StudioBorderSubtle
                 ),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(
+                    horizontal = screenConfig.chipHorizontalPadding + 2.dp,
+                    vertical = screenConfig.chipVerticalPadding + 2.dp
+                ),
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = screenConfig.minTouchTarget)
@@ -300,11 +327,11 @@ fun ScreenModeControlPanel(
                     imageVector = Icons.Filled.AutoAwesome,
                     contentDescription = null,
                     tint = if (selectedPreset != ScreenModePreset.AUTO) ElectricBlueBright else StudioTextSecondary,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(screenConfig.smallIconSize)
                 )
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "Reset to Auto",
+                    text = "Reset Auto",
                     style = MaterialTheme.typography.labelMedium,
                     color = if (selectedPreset != ScreenModePreset.AUTO) ElectricBlueBright else StudioTextSecondary,
                     maxLines = 1,
@@ -319,7 +346,10 @@ fun ScreenModeControlPanel(
                     1.dp,
                     if (snappedPercent != UiScaleOptions.DEFAULT_PERCENT) VividViolet.copy(alpha = 0.7f) else StudioBorderSubtle
                 ),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(
+                    horizontal = screenConfig.chipHorizontalPadding + 2.dp,
+                    vertical = screenConfig.chipVerticalPadding + 2.dp
+                ),
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = screenConfig.minTouchTarget)
@@ -329,9 +359,9 @@ fun ScreenModeControlPanel(
                     imageVector = Icons.Filled.RestartAlt,
                     contentDescription = null,
                     tint = if (snappedPercent != UiScaleOptions.DEFAULT_PERCENT) VividVioletBright else StudioTextSecondary,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(screenConfig.smallIconSize)
                 )
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
                     text = "Reset 100%",
                     style = MaterialTheme.typography.labelMedium,
@@ -343,7 +373,7 @@ fun ScreenModeControlPanel(
         }
 
         Text(
-            text = "Adjusts DXR workspace layout density and typography internally without changing Android display resolution or system font settings. MIDI notes, clips, and playback stay untouched.",
+            text = "Scales DXR typography, toolbars, track headers, piano-roll density, and panels internally without altering Android system resolution, MIDI timing, or playback.",
             style = MaterialTheme.typography.labelSmall,
             color = StudioTextSecondary
         )
@@ -370,16 +400,16 @@ fun ScreenModeQuickDialog(
         title = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
             ) {
                 Icon(
                     imageVector = Icons.Filled.AspectRatio,
                     contentDescription = null,
                     tint = ElectricBlueBright,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(screenConfig.iconSize)
                 )
                 Text(
-                    text = "Screen Mode & UI Scale",
+                    text = "Screen Mode & UI Density",
                     style = MaterialTheme.typography.titleMedium,
                     color = StudioTextPrimary,
                     maxLines = 1,
@@ -408,7 +438,7 @@ fun ScreenModeQuickDialog(
             TextButton(
                 onClick = onDismiss,
                 modifier = Modifier
-                    .heightIn(min = 48.dp)
+                    .heightIn(min = screenConfig.minTouchTarget)
                     .testTag("screen_mode_dialog_done")
             ) {
                 Text("Done", color = ElectricBlueBright, fontWeight = FontWeight.Bold)
@@ -431,7 +461,7 @@ private fun PreviewScreenModePhonePortrait() {
     val cfg = ScreenModeResolver.resolve(390f, 844f, ScreenModePreset.AUTO, 100)
     CompositionLocalProvider(LocalStudioScreenConfig provides cfg) {
         DxrStudioTheme(fontScale = cfg.fontScaleFactor) {
-            StudioPanel(modifier = Modifier.padding(12.dp)) {
+            StudioPanel(modifier = Modifier.padding(10.dp)) {
                 ScreenModeControlPanel(
                     selectedPreset = ScreenModePreset.AUTO,
                     uiScalePercent = 100,
@@ -446,16 +476,16 @@ private fun PreviewScreenModePhonePortrait() {
     }
 }
 
-@Preview(name = "ScreenMode Phone Landscape 90%", widthDp = 844, heightDp = 390, showBackground = true)
+@Preview(name = "ScreenMode Phone Landscape 60% Very Compact", widthDp = 844, heightDp = 390, showBackground = true)
 @Composable
-private fun PreviewScreenModePhoneLandscape() {
-    val cfg = ScreenModeResolver.resolve(844f, 390f, ScreenModePreset.PHONE_XL, 90)
+private fun PreviewScreenModePhoneLandscapeCompact() {
+    val cfg = ScreenModeResolver.resolve(844f, 390f, ScreenModePreset.AUTO, 60)
     CompositionLocalProvider(LocalStudioScreenConfig provides cfg) {
         DxrStudioTheme(fontScale = cfg.fontScaleFactor) {
-            StudioPanel(modifier = Modifier.padding(12.dp)) {
+            StudioPanel(modifier = Modifier.padding(8.dp)) {
                 ScreenModeControlPanel(
-                    selectedPreset = ScreenModePreset.PHONE_XL,
-                    uiScalePercent = 90,
+                    selectedPreset = ScreenModePreset.AUTO,
+                    uiScalePercent = 60,
                     screenConfig = cfg,
                     onSelectPreset = {},
                     onSelectScalePercent = {},

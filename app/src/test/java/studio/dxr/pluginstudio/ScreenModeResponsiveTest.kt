@@ -77,29 +77,94 @@ class ScreenModeResponsiveTest {
     }
 
     @Test
-    fun allSupportedScalePercents_scaleMonotonically_andPreserveAccessibleTouchTargets() {
+    fun allNineSupportedScalePercents_scaleMonotonically_haveLabels_andPreserveAccessibleTouchTargets() {
         val percents = UiScaleOptions.SUPPORTED_PERCENTS
-        assertEquals(listOf(50, 75, 90, 100, 110, 125, 150), percents)
+        assertEquals(listOf(50, 60, 75, 85, 90, 100, 110, 125, 150), percents)
+
+        val expectedLabels = mapOf(
+            50 to "Ultra Compact",
+            60 to "Very Compact",
+            75 to "Compact",
+            85 to "Small",
+            90 to "Slightly Small",
+            100 to "Default",
+            110 to "Large",
+            125 to "Extra Large",
+            150 to "Maximum"
+        )
 
         var prevUiScale = 0f
         var prevFontScale = 0f
+        var prevTrackHeight = 0f
+        var prevStepWidth = 0f
+        var prevRowHeight = 0f
+        var prevKnobSize = 0f
+
         percents.forEach { pct ->
+            assertEquals(expectedLabels[pct], UiScaleOptions.labelFor(pct))
+            assertEquals("$pct% · ${expectedLabels[pct]}", UiScaleOptions.formattedWithLabel(pct))
+
             val cfg = ScreenModeResolver.resolve(412f, 915f, ScreenModePreset.PHONE_XL, pct)
             assertEquals(pct, cfg.uiScalePercent)
+            assertEquals(expectedLabels[pct], cfg.scaleLabel)
             assertTrue("uiScaleFactor must increase monotonically at $pct%", cfg.uiScaleFactor > prevUiScale)
             assertTrue("fontScaleFactor must increase monotonically at $pct%", cfg.fontScaleFactor > prevFontScale)
-            assertTrue("fontScaleFactor must remain readable (>= 0.68) at $pct%", cfg.fontScaleFactor >= 0.68f)
+            assertTrue("fontScaleFactor must remain readable (>= 0.60) at $pct%", cfg.fontScaleFactor >= 0.60f)
+            assertTrue("arrangementTrackHeightDp must grow non-decreasingly at $pct%", cfg.arrangementTrackHeightDp >= prevTrackHeight)
+            assertTrue("pianoRollBaseStepWidthDp must grow non-decreasingly at $pct%", cfg.pianoRollBaseStepWidthDp >= prevStepWidth)
+            assertTrue("pianoRollBaseRowHeightDp must grow non-decreasingly at $pct%", cfg.pianoRollBaseRowHeightDp >= prevRowHeight)
+            assertTrue("mixerMasterKnobSizeDp must grow non-decreasingly at $pct%", cfg.mixerMasterKnobSizeDp >= prevKnobSize)
             assertEquals("Accessible 48dp minimum touch target must be preserved at $pct%", 48.dp, cfg.minTouchTarget)
             prevUiScale = cfg.uiScaleFactor
             prevFontScale = cfg.fontScaleFactor
+            prevTrackHeight = cfg.arrangementTrackHeightDp
+            prevStepWidth = cfg.pianoRollBaseStepWidthDp
+            prevRowHeight = cfg.pianoRollBaseRowHeightDp
+            prevKnobSize = cfg.mixerMasterKnobSizeDp
 
-            // Verify scaled typography produces valid positive sizes at every percentage
+            // Verify scaled typography produces valid readable positive sizes at every percentage
             val typo = scaledStudioTypography(cfg.fontScaleFactor)
-            assertTrue(typo.headlineMedium.fontSize.value >= 16f)
-            assertTrue(typo.bodyMedium.fontSize.value >= 10f)
-            assertTrue(typo.labelSmall.fontSize.value >= 8.5f)
-            assertTrue(typo.bodyMedium.lineHeight.value > typo.bodyMedium.fontSize.value)
+            assertTrue("headlineMedium >= 13.5sp at $pct%", typo.headlineMedium.fontSize.value >= 13.5f)
+            assertTrue("bodyMedium >= 9.0sp at $pct%", typo.bodyMedium.fontSize.value >= 9.0f)
+            assertTrue("labelSmall >= 7.6sp at $pct%", typo.labelSmall.fontSize.value >= 7.6f)
+            assertTrue("lineHeight > fontSize at $pct%", typo.bodyMedium.lineHeight.value > typo.bodyMedium.fontSize.value)
         }
+
+        // Ultra Compact (50%) must be meaningfully denser than Default (100%) across chrome & DAW grids
+        val ultra = ScreenModeResolver.resolve(412f, 915f, ScreenModePreset.PHONE_XL, 50)
+        val normal = ScreenModeResolver.resolve(412f, 915f, ScreenModePreset.PHONE_XL, 100)
+        assertTrue(ultra.isUltraCompactDensity)
+        assertTrue(ultra.isCompactDensity)
+        assertFalse(normal.isCompactDensity)
+        assertTrue(ultra.panelPaddingDp < normal.panelPaddingDp)
+        assertTrue(ultra.iconSizeDp < normal.iconSizeDp)
+        assertTrue(ultra.arrangementTrackHeightDp < normal.arrangementTrackHeightDp)
+        assertTrue(ultra.pianoRollBaseStepWidthDp < normal.pianoRollBaseStepWidthDp)
+        assertTrue(ultra.pianoRollBaseRowHeightDp < normal.pianoRollBaseRowHeightDp)
+        assertTrue(ultra.mixerMasterKnobSizeDp < normal.mixerMasterKnobSizeDp)
+    }
+
+    @Test
+    fun landscapeCompactMode_tightensChromeAndShowsMoreMidiNotesStepsAndTracks() {
+        val portrait = ScreenModeResolver.resolve(390f, 844f, ScreenModePreset.AUTO, 100)
+        val landscape = ScreenModeResolver.resolve(844f, 390f, ScreenModePreset.AUTO, 100)
+        val landscapeCompact60 = ScreenModeResolver.resolve(844f, 390f, ScreenModePreset.AUTO, 60)
+
+        assertTrue(landscape.isLandscape)
+        assertTrue(landscape.isCompactHeight)
+        assertTrue("Landscape must apply tighter density factor", landscape.landscapeDensityFactor < portrait.landscapeDensityFactor)
+        assertTrue("Landscape panel padding tighter than portrait", landscape.panelPaddingDp < portrait.panelPaddingDp)
+        assertTrue("Landscape toolbar vertical padding tighter than portrait", landscape.toolbarVerticalPaddingDp < portrait.toolbarVerticalPaddingDp)
+        assertTrue("Landscape arrangement tracks tighter to fit more tracks", landscape.arrangementTrackHeightDp < portrait.arrangementTrackHeightDp)
+        assertTrue("Landscape Piano Roll step width tighter to show more steps", landscape.pianoRollBaseStepWidthDp < portrait.pianoRollBaseStepWidthDp)
+        assertTrue("Landscape Piano Roll row height tighter to show more pitches", landscape.pianoRollBaseRowHeightDp < portrait.pianoRollBaseRowHeightDp)
+
+        // 60% Very Compact in landscape packs even more workspace while preserving 48dp accessible touch bounds
+        assertTrue(landscapeCompact60.isUltraCompactDensity)
+        assertTrue(landscapeCompact60.pianoRollBaseRowHeightDp < landscape.pianoRollBaseRowHeightDp)
+        assertTrue(landscapeCompact60.arrangementTrackHeightDp < landscape.arrangementTrackHeightDp)
+        assertTrue(landscapeCompact60.navRailWidthDp < landscape.navRailWidthDp)
+        assertEquals(48.dp, landscapeCompact60.minTouchTarget)
     }
 
     @Test
@@ -117,19 +182,22 @@ class ScreenModeResponsiveTest {
                         cfg.midiKeyboardHeightDp <= h * 0.30f + 1f
                     )
                     assertTrue(
-                        "MIDI keyboard must remain usable (>= 60dp)",
-                        cfg.midiKeyboardHeightDp >= 60f
+                        "MIDI keyboard must remain usable (>= 52dp)",
+                        cfg.midiKeyboardHeightDp >= 52f
                     )
 
                     // Arrangement track header must never exceed 28% of viewport width even at 150%
                     assertTrue(
                         "Track header ${cfg.arrangementTrackHeaderWidthDp}dp exceeds 28% of ${w}dp ($preset $pct%)",
-                        cfg.arrangementTrackHeaderWidthDp <= (w * 0.28f).coerceAtLeast(80f) + 0.5f
+                        cfg.arrangementTrackHeaderWidthDp <= (w * 0.28f).coerceAtLeast(68f) + 0.5f
                     )
 
-                    // Instrument wheel height must always stay positive and smaller than viewport
-                    assertTrue(cfg.instrumentWheelHeightDp in 70f..h)
-                    assertTrue(cfg.pianoRollKeyColumnWidthDp in 40f..76f)
+                    // Instrument wheel height, Piano Roll key column & grid cells stay strictly bounded
+                    assertTrue(cfg.instrumentWheelHeightDp in 60f..h)
+                    assertTrue(cfg.pianoRollKeyColumnWidthDp in 34f..72f)
+                    assertTrue(cfg.pianoRollBaseStepWidthDp in 20f..48f)
+                    assertTrue(cfg.pianoRollBaseRowHeightDp in 13f..34f)
+                    assertTrue(cfg.arrangementTrackHeightDp in 40f..102f)
                 }
             }
         }
@@ -137,9 +205,11 @@ class ScreenModeResponsiveTest {
 
     @Test
     fun independentPresetAndScaleCombinations_preserveBothSettingsSafelyEvenOnSmallPhone() {
-        // Verify requested combinations work independently
+        // Verify requested combinations work independently across all 9 levels
         val combinations = listOf(
-            ScreenModePreset.PHONE to 100,
+            ScreenModePreset.PHONE to 50,
+            ScreenModePreset.PHONE to 60,
+            ScreenModePreset.PHONE_XL to 85,
             ScreenModePreset.PHONE_XL to 90,
             ScreenModePreset.TABLET to 110,
             ScreenModePreset.TABLET_XL to 125,
@@ -156,21 +226,21 @@ class ScreenModeResponsiveTest {
             assertEquals(preset, smallPhoneCfg.selectedPreset)
             assertEquals(preset, smallPhoneCfg.resolvedProfile)
             assertEquals(pct, smallPhoneCfg.uiScalePercent)
-            assertTrue(smallPhoneCfg.contentPaddingDp in 6f..22f)
+            assertTrue(smallPhoneCfg.contentPaddingDp in 4f..22f)
             assertTrue(smallPhoneCfg.arrangementTrackHeaderWidthDp <= 360f * 0.28f + 0.5f)
             assertEquals(48.dp, smallPhoneCfg.minTouchTarget)
         }
 
-        // Changing preset from Phone to Tablet does not alter custom scaling (e.g., 125% remains 125%)
-        val initial = StudioSettings(screenModePreset = ScreenModePreset.PHONE, uiScalePercent = 125)
+        // Changing preset from Phone to Tablet does not alter custom scaling (e.g., 60% remains 60%)
+        val initial = StudioSettings(screenModePreset = ScreenModePreset.PHONE, uiScalePercent = 60)
         val afterPresetChange = initial.copy(screenModePreset = ScreenModePreset.TABLET)
         assertEquals(ScreenModePreset.TABLET, afterPresetChange.screenModePreset)
-        assertEquals(125, afterPresetChange.uiScalePercent)
+        assertEquals(60, afterPresetChange.uiScalePercent)
 
-        // Changing scaling from 125% to 75% does not alter preset (Tablet remains Tablet)
-        val afterScaleChange = afterPresetChange.copy(uiScalePercent = 75)
+        // Changing scaling from 60% to 85% does not alter preset (Tablet remains Tablet)
+        val afterScaleChange = afterPresetChange.copy(uiScalePercent = 85)
         assertEquals(ScreenModePreset.TABLET, afterScaleChange.screenModePreset)
-        assertEquals(75, afterScaleChange.uiScalePercent)
+        assertEquals(85, afterScaleChange.uiScalePercent)
 
         // Different presets produce distinct resolved profiles on the same screen
         val phoneCfg = ScreenModeResolver.resolve(800f, 600f, ScreenModePreset.PHONE, 100)
@@ -188,6 +258,7 @@ class ScreenModeResponsiveTest {
         assertEquals(ScreenModePreset.AUTO, ScreenModePreset.fromStorageKey(null))
         assertEquals(ScreenModePreset.AUTO, ScreenModePreset.fromStorageKey("unknown_mode"))
 
+        assertEquals(9, UiScaleOptions.SUPPORTED_PERCENTS.size)
         UiScaleOptions.SUPPORTED_PERCENTS.forEachIndexed { idx, pct ->
             assertEquals(idx, UiScaleOptions.indexOf(pct))
             assertEquals(pct, UiScaleOptions.percentAtIndex(idx))
@@ -195,7 +266,10 @@ class ScreenModeResponsiveTest {
         }
         // Arbitrary out-of-range values snap cleanly to nearest supported step
         assertEquals(50, UiScaleOptions.snapToSupported(10))
+        assertEquals(60, UiScaleOptions.snapToSupported(62))
         assertEquals(75, UiScaleOptions.snapToSupported(73))
+        assertEquals(85, UiScaleOptions.snapToSupported(84))
+        assertEquals(90, UiScaleOptions.snapToSupported(91))
         assertEquals(100, UiScaleOptions.snapToSupported(98))
         assertEquals(150, UiScaleOptions.snapToSupported(250))
     }

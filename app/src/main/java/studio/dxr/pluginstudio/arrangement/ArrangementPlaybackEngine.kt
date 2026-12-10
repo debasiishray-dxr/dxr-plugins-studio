@@ -1,16 +1,14 @@
 package studio.dxr.pluginstudio.arrangement
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.net.Uri
 import android.os.Process
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import studio.dxr.pluginstudio.audio.AudioFocusController
+import studio.dxr.pluginstudio.audio.PcmAudioSource
+import studio.dxr.pluginstudio.audio.UnifiedAudioMixer
 import studio.dxr.pluginstudio.model.ArrangementState
 import java.io.File
 import java.io.FileInputStream
@@ -19,34 +17,45 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.math.roundToLong
 
 /**
- * Centralized Phase 3.4 Shared Multi-Clip Audio Playback Engine.
+ * Phase 4.1 Unified Project Transport & Off-Thread Multi-Clip WAV Feeder Engine.
  *
  * Key architectural guarantees:
- * - Uses **ONE shared `AudioTrack`** (`USAGE_MEDIA`, stereo `ENCODING_PCM_16BIT`, `MODE_STREAM`)
- *   for the entire multi-track arrangement — never creates per-clip `AudioTrack` instances.
- * - Decouples file I/O & WAV decoding onto a dedicated async I/O feeder thread communicating with
- *   the real-time audio render thread strictly through bounded lock-free ring buffers and an
- *   `AtomicReference<ArrangementPlaybackSnapshot>`.
- * - Supports live track Mute/Solo updates, live clip moves/deletions, frame-accurate seeking into
- *   clips or empty timeline gaps, Pause/Resume/Stop/Restart, and Android AudioFocus/ducking.
+ * - **NO separate `AudioTrack`**: implements [UnifiedTransportBridge] and streams per-track
+ *   decoded float PCM directly into [studio.dxr.pluginstudio.audio.UnifiedAudioMixer] running on
+ *   [studio.dxr.pluginstudio.audio.DspAudioEngine]'s **single shared `AudioTrack`**.
+ * - All WAV file I/O, decoding, and resampling execute strictly off the audio thread inside the
+ *   dedicated `DXR-Arrangement-IO-Feeder` thread, communicating with the real-time audio render
+ *   thread exclusively through bounded lock-free [StereoFloatRingBuffer]s and atomic snapshots.
+ * - Maintains the single authoritative `transportFrame` clock shared simultaneously by MIDI
+ *   sequenced instruments, Metronome clicks, and all overlapping Arrangement WAV tracks.
  */
 class ArrangementPlaybackEngine(
     context: Context,
-    val outputSampleRate: Int = ArrangementTimelineScheduler.DEFAULT_OUTPUT_SAMPLE_RATE
-) {
+    initialSampleRate: Int = ArrangementTimelineScheduler.DEFAULT_OUTPUT_SAMPLE_RATE
+) : UnifiedTransportBridge {
+
     private val appContext = context.applicationContext
 
     private val streamOpener = ClipStreamOpener { uriString ->
         openAudioInputStream(uriString)
     }
 
-    private val mixKernel = ArrangementMixKernel(
+    @Volatile
+    var outputSampleRate: Int = initialSampleRate.coerceIn(8_000, 192_000)
+        private set
+
+    @Volatile
+    private var mixKernel = ArrangementMixKernel(
         streamOpener = streamOpener,
         outputSampleRate = outputSampleRate,
-        maxBlockSizeFrames = BLOCK_SIZE_FRAMES
+        maxBlockSizeFrames = UnifiedAudioMixer.DEFAULT_MAX_BLOCK_FRAMES
     )
+
+    @Volatile
+    private var lastArrangementState: ArrangementState? = null
 
     private val snapshotRef = AtomicReference(
         ArrangementPlaybackSnapshot(
@@ -58,9 +67,11 @@ class ArrangementPlaybackEngine(
                 ArrangementTimelineScheduler.beatsToOutputFrames(64.0, 120, outputSampleRate),
                 outputSampleRate
             ),
-            clips = emptyList()
+            clips = emptyList(),
+            trackIds = emptyList()
         )
     )
+    private val trackSourcesRef = AtomicReference<List<PcmAudioSource>>(emptyList())
     private val snapshotVersion = AtomicLong(0L)
 
     // Authoritative single global transport clock (in shared output PCM frames)
@@ -73,22 +84,20 @@ class ArrangementPlaybackEngine(
     private val controlLock = Any()
 
     @Volatile
-    private var audioTrack: AudioTrack? = null
-
-    @Volatile
-    private var renderThread: Thread? = null
-
-    @Volatile
     private var feederThread: Thread? = null
 
     @Volatile
-    private var masterVolume: Float = 0.85f
+    private var lastUiPublishNs: Long = 0L
+
+    // Host hooks wired by StudioPlaybackHost to coordinate with the single shared AudioTrack
+    @Volatile
+    var onEnsureSharedAudioReady: (() -> Boolean)? = null
 
     @Volatile
-    private var isDucked: Boolean = false
+    var onTransportSeekOrStop: (() -> Unit)? = null
 
     @Volatile
-    private var resumeAfterTransientFocusLoss: Boolean = false
+    var onFlushSharedAudioOutput: (() -> Unit)? = null
 
     private val _playbackState = MutableStateFlow(
         ArrangementPlaybackState(
@@ -99,48 +108,127 @@ class ArrangementPlaybackEngine(
     )
     val playbackState: StateFlow<ArrangementPlaybackState> = _playbackState.asStateFlow()
 
-    private val audioFocusController = AudioFocusController(
-        context = appContext,
-        onFocusGained = {
-            isDucked = false
-            _playbackState.update { it.copy(isDucked = false) }
-            if (resumeAfterTransientFocusLoss) {
-                resumeAfterTransientFocusLoss = false
-                resume()
+    // --- UnifiedTransportBridge implementation (called on single shared AudioTrack thread) ---
+
+    override val isTransportPlaying: Boolean
+        get() = isRunning.get() && !isReleased.get()
+
+    override val currentTransportFrame: Long
+        get() = transportFrame.get()
+
+    override val currentSeekEpoch: Long
+        get() = seekEpoch.get()
+
+    override val totalDurationFrames: Long
+        get() = snapshotRef.get().totalDurationFrames
+
+    override fun getTrackPcmSources(): List<PcmAudioSource> = trackSourcesRef.get()
+
+    override fun onAudioBlockRendered(
+        renderedStartFrame: Long,
+        framesRendered: Int,
+        renderedEpoch: Long,
+        activeAudioClips: Int,
+        masterPeakLevel: Float
+    ) {
+        if (!isRunning.get() || framesRendered <= 0) return
+
+        val snapshot = snapshotRef.get()
+        if (seekEpoch.get() == renderedEpoch) {
+            val nextFrame = renderedStartFrame + framesRendered.toLong()
+            transportFrame.compareAndSet(renderedStartFrame, nextFrame)
+            if (nextFrame >= snapshot.totalDurationFrames) {
+                handleReachedEndOfArrangement(snapshot)
+                return
             }
-        },
-        onFocusLost = {
-            resumeAfterTransientFocusLoss = false
-            isDucked = false
-            pause("Paused (audio focus lost)")
-        },
-        onFocusLostTransient = {
-            if (_playbackState.value.status == ArrangementPlaybackStatus.PLAYING) {
-                resumeAfterTransientFocusLoss = true
-                pause("Paused (interrupted by another app)")
-            }
-        },
-        onDuckChanged = { ducked ->
-            isDucked = ducked
-            _playbackState.update { it.copy(isDucked = ducked) }
         }
-    )
+
+        wakeFeeder()
+
+        val nowNs = System.nanoTime()
+        if (nowNs - lastUiPublishNs >= UI_PUBLISH_INTERVAL_NS) {
+            lastUiPublishNs = nowNs
+            val updatedFrame = transportFrame.get().coerceIn(0L, snapshot.totalDurationFrames)
+            val sr = outputSampleRate
+            _playbackState.update { st ->
+                if (st.status != ArrangementPlaybackStatus.PLAYING) st else st.copy(
+                    positionMs = ArrangementTimelineScheduler.outputFramesToMs(updatedFrame, sr),
+                    durationMs = snapshot.totalDurationMs,
+                    positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(
+                        updatedFrame,
+                        snapshot.bpm,
+                        sr
+                    ),
+                    activeClipCount = activeAudioClips,
+                    totalScheduledClips = snapshot.clips.size,
+                    outputSampleRate = sr,
+                    underrunCount = mixKernel.underrunCount,
+                    peakLevel = masterPeakLevel
+                )
+            }
+        }
+    }
+
+    override fun onAudioOutputSampleRateChanged(sampleRate: Int) {
+        val safeRate = sampleRate.coerceIn(8_000, 192_000)
+        if (safeRate == outputSampleRate) return
+        synchronized(controlLock) {
+            val oldRate = outputSampleRate
+            if (safeRate == oldRate) return
+            val oldFrame = transportFrame.get()
+            val scaledFrame = if (oldRate > 0) {
+                ((oldFrame.toDouble() / oldRate.toDouble()) * safeRate.toDouble()).roundToLong().coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            outputSampleRate = safeRate
+            mixKernel.closeAllStreams()
+            mixKernel = ArrangementMixKernel(
+                streamOpener = streamOpener,
+                outputSampleRate = safeRate,
+                maxBlockSizeFrames = UnifiedAudioMixer.DEFAULT_MAX_BLOCK_FRAMES
+            )
+            transportFrame.set(scaledFrame)
+            seekEpoch.incrementAndGet()
+            lastArrangementState?.let { updateSnapshot(it) }
+            wakeFeeder()
+        }
+    }
+
+    // --- Public Transport & Snapshot API ---
 
     /**
      * Atomically publishes the latest Arrangement timeline state (tracks, clips, mute/solo, BPM)
-     * to the audio engine without blocking or regressing the real-time audio clock.
+     * to the unified audio engine without blocking or regressing the real-time audio clock.
      */
     fun updateSnapshot(arrangementState: ArrangementState) {
+        lastArrangementState = arrangementState
+        val sr = outputSampleRate
         val nextVer = snapshotVersion.incrementAndGet()
         val snapshot = ArrangementTimelineScheduler.buildSnapshot(
             state = arrangementState,
-            outputSampleRate = outputSampleRate,
+            outputSampleRate = sr,
             version = nextVer
         )
         snapshotRef.set(snapshot)
 
+        // Rebuild per-track PcmAudioSource list only when track IDs changed
+        val currentSources = trackSourcesRef.get()
+        if (currentSources.size != snapshot.trackIds.size ||
+            currentSources.indices.any { currentSources[it].channelId != snapshot.trackIds[it] }
+        ) {
+            val rebuilt = snapshot.trackIds.map { trackId ->
+                ArrangementTrackPcmSource(
+                    channelId = trackId,
+                    kernelProvider = { mixKernel },
+                    snapshotProvider = { snapshotRef.get() },
+                    seekEpochProvider = { seekEpoch.get() }
+                )
+            }
+            trackSourcesRef.set(rebuilt)
+        }
+
         // Lock-free CAS clamp ONLY if the authoritative transportFrame exceeds the new bounds.
-        // Never blindly overwrite transportFrame while the audio render loop is advancing it.
         var frame = transportFrame.get()
         while (frame < 0L || frame > snapshot.totalDurationFrames) {
             val clamped = frame.coerceIn(0L, snapshot.totalDurationFrames)
@@ -151,19 +239,19 @@ class ArrangementPlaybackEngine(
             frame = transportFrame.get()
         }
 
-        val posMs = ArrangementTimelineScheduler.outputFramesToMs(frame, outputSampleRate)
-        val posBeat = ArrangementTimelineScheduler.outputFramesToBeats(frame, snapshot.bpm, outputSampleRate)
+        val posMs = ArrangementTimelineScheduler.outputFramesToMs(frame, sr)
+        val posBeat = ArrangementTimelineScheduler.outputFramesToBeats(frame, snapshot.bpm, sr)
         val currentlyPlaying = isRunning.get() && _playbackState.value.status == ArrangementPlaybackStatus.PLAYING
 
         _playbackState.update { st ->
             if (currentlyPlaying) {
-                // Keep authoritative audio-thread position clock uninterrupted; update duration & clip count
                 st.copy(
                     durationMs = snapshot.totalDurationMs,
+                    outputSampleRate = sr,
                     positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(
                         transportFrame.get().coerceIn(0L, snapshot.totalDurationFrames),
                         snapshot.bpm,
-                        outputSampleRate
+                        sr
                     ),
                     totalScheduledClips = snapshot.clips.size
                 )
@@ -171,6 +259,7 @@ class ArrangementPlaybackEngine(
                 st.copy(
                     positionMs = posMs,
                     durationMs = snapshot.totalDurationMs,
+                    outputSampleRate = sr,
                     positionBeat = posBeat,
                     totalScheduledClips = snapshot.clips.size
                 )
@@ -179,8 +268,11 @@ class ArrangementPlaybackEngine(
         wakeFeeder()
     }
 
-    fun setMasterVolume(volume: Float) {
-        masterVolume = volume.coerceIn(0f, 1.25f)
+    /**
+     * Kept for backwards compatibility; master volume is now controlled centrally by [UnifiedAudioMixer].
+     */
+    fun setMasterVolume(@Suppress("UNUSED_PARAMETER") volume: Float) {
+        // Master volume lives centrally in DspAudioEngine's UnifiedAudioMixer.
     }
 
     fun play() {
@@ -192,7 +284,6 @@ class ArrangementPlaybackEngine(
             val st = _playbackState.value.status
             if (st == ArrangementPlaybackStatus.PLAYING && isRunning.get()) return
 
-            // If previously completed or at end of arrangement, rewind to 0 before starting
             if (st == ArrangementPlaybackStatus.COMPLETED ||
                 transportFrame.get() >= snapshot.totalDurationFrames
             ) {
@@ -230,20 +321,20 @@ class ArrangementPlaybackEngine(
             if (!isRunning.get() && _playbackState.value.status != ArrangementPlaybackStatus.PLAYING) {
                 return
             }
-            stopThreadsAndTrack(releaseTrack = false)
-            audioFocusController.abandonFocus()
+            stopFeederAndCloseStreams()
+            onTransportSeekOrStop?.invoke()
 
             val snapshot = snapshotRef.get()
+            val sr = outputSampleRate
             val frame = transportFrame.get().coerceIn(0L, snapshot.totalDurationFrames)
             _playbackState.update {
                 it.copy(
                     status = ArrangementPlaybackStatus.PAUSED,
-                    positionMs = ArrangementTimelineScheduler.outputFramesToMs(frame, outputSampleRate),
+                    positionMs = ArrangementTimelineScheduler.outputFramesToMs(frame, sr),
                     durationMs = snapshot.totalDurationMs,
-                    positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(frame, snapshot.bpm, outputSampleRate),
+                    positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(frame, snapshot.bpm, sr),
                     activeClipCount = 0,
                     peakLevel = 0f,
-                    isDucked = false,
                     statusNote = reason ?: "Paused"
                 )
             }
@@ -252,13 +343,11 @@ class ArrangementPlaybackEngine(
 
     fun stop() {
         synchronized(controlLock) {
-            resumeAfterTransientFocusLoss = false
-            isDucked = false
-            stopThreadsAndTrack(releaseTrack = true)
-            audioFocusController.abandonFocus()
-
+            stopFeederAndCloseStreams()
             transportFrame.set(0L)
             seekEpoch.incrementAndGet()
+            onTransportSeekOrStop?.invoke()
+
             val snapshot = snapshotRef.get()
             _playbackState.update {
                 it.copy(
@@ -268,7 +357,6 @@ class ArrangementPlaybackEngine(
                     positionBeat = 0.0,
                     activeClipCount = 0,
                     peakLevel = 0f,
-                    isDucked = false,
                     statusNote = "Stopped",
                     errorMessage = null
                 )
@@ -279,36 +367,31 @@ class ArrangementPlaybackEngine(
     fun restart() {
         synchronized(controlLock) {
             if (isReleased.get()) return
-            stopThreadsAndTrack(releaseTrack = false)
+            stopFeederAndCloseStreams()
             transportFrame.set(0L)
             seekEpoch.incrementAndGet()
+            onTransportSeekOrStop?.invoke()
             val snapshot = snapshotRef.get()
             startPlaybackInternal(snapshot)
         }
     }
 
-    /**
-     * Frame-accurately seeks the shared multi-clip arrangement to [positionMs].
-     * Works seamlessly whether seeking into the middle of one or more overlapping clips,
-     * into an empty timeline region, while playing, or while paused/stopped.
-     */
     fun seekToMs(positionMs: Long) {
         synchronized(controlLock) {
             val snapshot = snapshotRef.get()
+            val sr = outputSampleRate
             val clampedMs = positionMs.coerceIn(0L, snapshot.totalDurationMs)
-            val targetFrame = ArrangementTimelineScheduler.msToOutputFrames(clampedMs, outputSampleRate)
+            val targetFrame = ArrangementTimelineScheduler.msToOutputFrames(clampedMs, sr)
                 .coerceIn(0L, snapshot.totalDurationFrames)
             applySeekFrameLocked(targetFrame, snapshot)
         }
     }
 
-    /**
-     * Frame-accurately seeks the shared multi-clip arrangement to [beat].
-     */
     fun seekToBeat(beat: Double) {
         synchronized(controlLock) {
             val snapshot = snapshotRef.get()
-            val targetFrame = ArrangementTimelineScheduler.beatsToOutputFrames(beat, snapshot.bpm, outputSampleRate)
+            val sr = outputSampleRate
+            val targetFrame = ArrangementTimelineScheduler.beatsToOutputFrames(beat, snapshot.bpm, sr)
                 .coerceIn(0L, snapshot.totalDurationFrames)
             applySeekFrameLocked(targetFrame, snapshot)
         }
@@ -318,29 +401,21 @@ class ArrangementPlaybackEngine(
         val wasPlaying = _playbackState.value.status == ArrangementPlaybackStatus.PLAYING && isRunning.get()
         transportFrame.set(targetFrame)
         val nextEpoch = seekEpoch.incrementAndGet()
+        onTransportSeekOrStop?.invoke()
 
-        val posMs = ArrangementTimelineScheduler.outputFramesToMs(targetFrame, outputSampleRate)
-        val posBeat = ArrangementTimelineScheduler.outputFramesToBeats(targetFrame, snapshot.bpm, outputSampleRate)
+        val sr = outputSampleRate
+        val posMs = ArrangementTimelineScheduler.outputFramesToMs(targetFrame, sr)
+        val posBeat = ArrangementTimelineScheduler.outputFramesToBeats(targetFrame, snapshot.bpm, sr)
 
         if (wasPlaying) {
-            // Flush queued AudioTrack hardware buffer cleanly without creating a second AudioTrack
-            runCatching {
-                audioTrack?.let { track ->
-                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        track.pause()
-                        track.flush()
-                        track.play()
-                    }
-                }
-            }
-            // Prime streams briefly so playback resumes immediately from the exact target sample
             wakeFeeder()
+            onFlushSharedAudioOutput?.invoke()
             _playbackState.update {
                 it.copy(
                     positionMs = posMs,
                     durationMs = snapshot.totalDurationMs,
                     positionBeat = posBeat,
-                    statusNote = "Playing"
+                    statusNote = "Playing unified mix"
                 )
             }
         } else {
@@ -357,7 +432,6 @@ class ArrangementPlaybackEngine(
                 )
             }
         }
-        // Keep seekEpoch referenced clearly for debugging
         if (nextEpoch <= 0L) seekEpoch.set(1L)
     }
 
@@ -370,83 +444,80 @@ class ArrangementPlaybackEngine(
     fun release() {
         synchronized(controlLock) {
             isReleased.set(true)
-            resumeAfterTransientFocusLoss = false
-            stopThreadsAndTrack(releaseTrack = true)
-            audioFocusController.abandonFocus()
+            stopFeederAndCloseStreams()
         }
     }
 
     private fun startPlaybackInternal(snapshot: ArrangementPlaybackSnapshot) {
-        stopThreadsAndTrack(releaseTrack = false)
-        if (!audioFocusController.requestFocus()) {
+        stopFeederAndCloseStreams()
+
+        val sharedReady = onEnsureSharedAudioReady?.invoke() ?: true
+        if (!sharedReady) {
             _playbackState.update {
                 it.copy(
                     status = ArrangementPlaybackStatus.ERROR,
-                    errorMessage = "Could not obtain Android audio focus."
+                    errorMessage = "Could not start shared studio audio engine."
                 )
             }
             return
         }
 
-        val track = ensureSharedAudioTrack()
-        if (track == null) {
-            audioFocusController.abandonFocus()
-            _playbackState.update {
-                it.copy(
-                    status = ArrangementPlaybackStatus.ERROR,
-                    errorMessage = "Could not initialize shared stereo AudioTrack."
-                )
-            }
-            return
-        }
-
-        val epoch = seekEpoch.incrementAndGet()
+        val sr = outputSampleRate
+        seekEpoch.incrementAndGet()
         val startFrame = transportFrame.get().coerceIn(0L, snapshot.totalDurationFrames)
         mixKernel.resetUnderrunCount()
+        lastUiPublishNs = 0L
+
+        // Start dedicated off-thread WAV streaming / decoding / resampling feeder FIRST
+        val feederActive = AtomicBoolean(true)
         isRunning.set(true)
 
-        _playbackState.update {
-            it.copy(
-                status = ArrangementPlaybackStatus.PLAYING,
-                positionMs = ArrangementTimelineScheduler.outputFramesToMs(startFrame, outputSampleRate),
-                durationMs = snapshot.totalDurationMs,
-                positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(startFrame, snapshot.bpm, outputSampleRate),
-                totalScheduledClips = snapshot.clips.size,
-                isDucked = isDucked,
-                statusNote = if (snapshot.clips.isEmpty()) "Playing empty timeline" else "Playing shared mix",
-                errorMessage = null
-            )
-        }
-
-        // Dedicated async WAV streaming / decoding / resampling feeder thread
         val feeder = thread(
             start = true,
             isDaemon = true,
             name = "DXR-Arrangement-IO-Feeder"
         ) {
-            runFeederLoop()
+            runFeederLoop(feederActive)
         }
         feederThread = feeder
 
-        // Dedicated high-priority real-time audio render & shared AudioTrack output thread
-        val renderer = thread(
-            start = true,
-            isDaemon = true,
-            name = "DXR-Arrangement-Audio-Out"
-        ) {
-            runRenderLoop(track, epoch)
+        // Brief non-audio-thread pre-roll wait (up to 35 ms) if clips are present right at playhead
+        val hasImmediateClip = snapshot.clips.any {
+            startFrame >= it.startOutputFrame && startFrame < it.endOutputFrame
         }
-        renderThread = renderer
+        if (hasImmediateClip) {
+            val deadline = System.nanoTime() + 35_000_000L
+            while (isRunning.get() && mixKernel.openStreamCount == 0 && System.nanoTime() < deadline) {
+                try {
+                    Thread.sleep(4L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+
+        _playbackState.update {
+            it.copy(
+                status = ArrangementPlaybackStatus.PLAYING,
+                positionMs = ArrangementTimelineScheduler.outputFramesToMs(startFrame, sr),
+                durationMs = snapshot.totalDurationMs,
+                positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(startFrame, snapshot.bpm, sr),
+                totalScheduledClips = snapshot.clips.size,
+                outputSampleRate = sr,
+                statusNote = "Playing unified mix",
+                errorMessage = null
+            )
+        }
     }
 
-    private fun runFeederLoop() {
+    private fun runFeederLoop(feederActive: AtomicBoolean) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
         } catch (_: Throwable) {
-            // Safe fallback on environments disallowing thread priority adjustment
+            // Safe fallback
         }
 
-        while (isRunning.get()) {
+        while (isRunning.get() && feederActive.get()) {
             val snapshot = snapshotRef.get()
             val frame = transportFrame.get()
             val epoch = seekEpoch.get()
@@ -460,9 +531,9 @@ class ArrangementPlaybackEngine(
                 false
             }
 
-            if (!didWork && isRunning.get()) {
+            if (!didWork && isRunning.get() && feederActive.get()) {
                 synchronized(feederWakeLock) {
-                    if (isRunning.get()) {
+                    if (isRunning.get() && feederActive.get()) {
                         try {
                             feederWakeLock.wait(FEEDER_IDLE_WAIT_MS)
                         } catch (_: InterruptedException) {
@@ -475,150 +546,12 @@ class ArrangementPlaybackEngine(
         mixKernel.closeAllStreams()
     }
 
-    private fun runRenderLoop(track: AudioTrack, initialEpoch: Long) {
-        try {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-        } catch (_: Throwable) {
-            // Safe fallback
-        }
-
-        // Pre-allocate single reusable 16-bit interleaved stereo PCM buffer (ZERO per-block allocations)
-        val outPcm = ShortArray(BLOCK_SIZE_FRAMES * 2)
-        var lastObservedEpoch = initialEpoch
-
-        // Brief pre-roll wait (up to 45 ms) so initial clips at playhead are pre-buffered before AudioTrack starts
-        val preRollDeadline = System.nanoTime() + 45_000_000L
-        while (isRunning.get() && System.nanoTime() < preRollDeadline) {
-            val snap = snapshotRef.get()
-            val curFrame = transportFrame.get()
-            val hasImmediateClip = snap.clips.any {
-                it.isAudible && curFrame >= it.startOutputFrame && curFrame < it.endOutputFrame
-            }
-            if (!hasImmediateClip || mixKernel.openStreamCount > 0) {
-                try {
-                    Thread.sleep(5L)
-                } catch (_: InterruptedException) {
-                    break
-                }
-                break
-            }
-            try {
-                Thread.sleep(4L)
-            } catch (_: InterruptedException) {
-                break
-            }
-        }
-
-        try {
-            track.flush()
-            track.play()
-        } catch (e: Exception) {
-            isRunning.set(false)
-            _playbackState.update {
-                it.copy(
-                    status = ArrangementPlaybackStatus.ERROR,
-                    errorMessage = "AudioTrack start error: ${e.message}"
-                )
-            }
-            return
-        }
-
-        var lastUiPublishNs = 0L
-
-        while (isRunning.get()) {
-            val snapshot = snapshotRef.get()
-            val currentEpoch = seekEpoch.get()
-            if (currentEpoch != lastObservedEpoch) {
-                lastObservedEpoch = currentEpoch
-                wakeFeeder()
-                // Brief 12 ms yield after seek so feeder opens & primes streams at new position
-                try {
-                    Thread.sleep(12L)
-                } catch (_: InterruptedException) {
-                    break
-                }
-            }
-
-            val currentFrame = transportFrame.get()
-            if (currentFrame >= snapshot.totalDurationFrames) {
-                handleReachedEndOfArrangement(snapshot)
-                break
-            }
-
-            val remainingFrames = snapshot.totalDurationFrames - currentFrame
-            val blockFrames = minOf(BLOCK_SIZE_FRAMES.toLong(), remainingFrames).toInt()
-            if (blockFrames <= 0) {
-                handleReachedEndOfArrangement(snapshot)
-                break
-            }
-
-            val effectiveGain = if (isDucked) masterVolume * 0.25f else masterVolume
-            val result = mixKernel.renderBlock(
-                transportFrame = currentFrame,
-                frameCount = blockFrames,
-                snapshot = snapshot,
-                seekEpoch = currentEpoch,
-                masterGain = effectiveGain,
-                outPcm16Interleaved = outPcm
-            )
-
-            // Write interleaved stereo shorts to the single shared AudioTrack
-            val samplesToWrite = blockFrames * 2
-            var written = 0
-            while (written < samplesToWrite && isRunning.get()) {
-                val res = track.write(outPcm, written, samplesToWrite - written, AudioTrack.WRITE_BLOCKING)
-                if (res < 0) {
-                    // Recoverable or stopped track error
-                    break
-                }
-                written += res
-            }
-
-            if (!isRunning.get()) break
-
-            // Only advance transport if a concurrent seek didn't change the epoch mid-write
-            if (seekEpoch.get() == currentEpoch) {
-                transportFrame.compareAndSet(currentFrame, currentFrame + blockFrames.toLong())
-            }
-
-            wakeFeeder()
-
-            val nowNs = System.nanoTime()
-            if (nowNs - lastUiPublishNs >= UI_PUBLISH_INTERVAL_NS) {
-                lastUiPublishNs = nowNs
-                val updatedFrame = transportFrame.get().coerceIn(0L, snapshot.totalDurationFrames)
-                _playbackState.update { st ->
-                    if (st.status != ArrangementPlaybackStatus.PLAYING) st else st.copy(
-                        positionMs = ArrangementTimelineScheduler.outputFramesToMs(updatedFrame, outputSampleRate),
-                        durationMs = snapshot.totalDurationMs,
-                        positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(
-                            updatedFrame,
-                            snapshot.bpm,
-                            outputSampleRate
-                        ),
-                        activeClipCount = result.activeAudibleClipCount,
-                        totalScheduledClips = snapshot.clips.size,
-                        underrunCount = mixKernel.underrunCount,
-                        peakLevel = result.peakLevel
-                    )
-                }
-            }
-        }
-    }
-
     private fun handleReachedEndOfArrangement(snapshot: ArrangementPlaybackSnapshot) {
         isRunning.set(false)
         wakeFeeder()
-        runCatching {
-            audioTrack?.let { t ->
-                if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    t.pause()
-                    t.flush()
-                }
-            }
-        }
-        audioFocusController.abandonFocus()
+        onTransportSeekOrStop?.invoke()
         transportFrame.set(snapshot.totalDurationFrames)
+        val sr = outputSampleRate
         _playbackState.update {
             it.copy(
                 status = ArrangementPlaybackStatus.COMPLETED,
@@ -627,7 +560,7 @@ class ArrangementPlaybackEngine(
                 positionBeat = ArrangementTimelineScheduler.outputFramesToBeats(
                     snapshot.totalDurationFrames,
                     snapshot.bpm,
-                    outputSampleRate
+                    sr
                 ),
                 activeClipCount = 0,
                 peakLevel = 0f,
@@ -636,92 +569,19 @@ class ArrangementPlaybackEngine(
         }
     }
 
-    private fun stopThreadsAndTrack(releaseTrack: Boolean) {
+    private fun stopFeederAndCloseStreams() {
         isRunning.set(false)
         wakeFeeder()
 
-        val track = audioTrack
-        if (track != null) {
-            runCatching {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.pause()
-                }
-                track.flush()
-            }
-        }
-
         val currentThread = Thread.currentThread()
-        val rThread = renderThread
-        renderThread = null
-        if (rThread != null && rThread !== currentThread) {
-            rThread.interrupt()
-            runCatching { rThread.join(600L) }
-        }
-
         val fThread = feederThread
         feederThread = null
         if (fThread != null && fThread !== currentThread) {
             fThread.interrupt()
-            runCatching { fThread.join(600L) }
+            runCatching { fThread.join(450L) }
         }
 
         mixKernel.closeAllStreams()
-
-        if (releaseTrack && track != null) {
-            audioTrack = null
-            runCatching { track.stop() }
-            runCatching { track.release() }
-        }
-    }
-
-    private fun ensureSharedAudioTrack(): AudioTrack? {
-        val existing = audioTrack
-        if (existing != null && existing.state == AudioTrack.STATE_INITIALIZED) {
-            return existing
-        }
-        if (existing != null) {
-            runCatching { existing.release() }
-            audioTrack = null
-        }
-
-        val minBufBytes = AudioTrack.getMinBufferSize(
-            outputSampleRate,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(BLOCK_SIZE_FRAMES * 4 * 2)
-
-        // ~4x block buffer (~46 ms) gives glitch-free playback while keeping live mute/solo & seek crisp
-        val bufferSizeBytes = maxOf(minBufBytes, BLOCK_SIZE_FRAMES * 4 * 4)
-
-        val created = try {
-            AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(outputSampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufferSizeBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-        } catch (_: Exception) {
-            null
-        }
-
-        if (created == null || created.state != AudioTrack.STATE_INITIALIZED) {
-            runCatching { created?.release() }
-            return null
-        }
-
-        audioTrack = created
-        return created
     }
 
     private fun openAudioInputStream(uriString: String): InputStream? {
@@ -747,7 +607,7 @@ class ArrangementPlaybackEngine(
     }
 
     companion object {
-        const val BLOCK_SIZE_FRAMES = 512 // ~11.6 ms at 44.1 kHz
+        const val BLOCK_SIZE_FRAMES = 512
         private const val FEEDER_IDLE_WAIT_MS = 12L
         private const val UI_PUBLISH_INTERVAL_NS = 33_000_000L // ~30 fps smooth playhead updates
     }

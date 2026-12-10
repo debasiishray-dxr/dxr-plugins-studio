@@ -57,11 +57,33 @@ enum class ScreenModePreset(
 }
 
 /**
- * Supported custom UI scaling percentages (independent of [ScreenModePreset]).
+ * Fine-grained user-selectable UI density scaling levels (independent of [ScreenModePreset]).
+ *
+ * Covers compact through expanded densities:
+ * 50% (Ultra Compact), 60% (Very Compact), 75% (Compact), 85% (Small),
+ * 90% (Slightly Small), 100% (Default), 110% (Large), 125% (Extra Large), 150% (Maximum).
  */
 object UiScaleOptions {
-    val SUPPORTED_PERCENTS: List<Int> = listOf(50, 75, 90, 100, 110, 125, 150)
+    val SUPPORTED_PERCENTS: List<Int> = listOf(50, 60, 75, 85, 90, 100, 110, 125, 150)
     const val DEFAULT_PERCENT: Int = 100
+
+    fun labelFor(percent: Int): String = when (snapToSupported(percent)) {
+        50 -> "Ultra Compact"
+        60 -> "Very Compact"
+        75 -> "Compact"
+        85 -> "Small"
+        90 -> "Slightly Small"
+        100 -> "Default"
+        110 -> "Large"
+        125 -> "Extra Large"
+        150 -> "Maximum"
+        else -> "Default"
+    }
+
+    fun formattedWithLabel(percent: Int): String {
+        val snapped = snapToSupported(percent)
+        return "$snapped% · ${labelFor(snapped)}"
+    }
 
     fun snapToSupported(rawPercent: Int): Int {
         return SUPPORTED_PERCENTS.minByOrNull { abs(it - rawPercent) } ?: DEFAULT_PERCENT
@@ -91,12 +113,15 @@ enum class WorkspaceHeightClass {
 }
 
 /**
- * Centralized, immutable responsive layout & UI scaling specification provided via
+ * Centralized, immutable responsive layout & fine-grained UI density specification provided via
  * [LocalStudioScreenConfig].
  *
- * Scaling is applied semantically to padding, spacing, chrome dimensions, and typography
- * (never via global `graphicsLayer` scaling), while always preserving minimum accessible
- * interactive touch targets (`>= 48.dp`) even when scaled down to 50%.
+ * Applies semantic density scaling to typography, toolbars, buttons, icons, panels, track headers,
+ * piano-roll cell projection, mixer knobs, and dialogs — never via global `graphicsLayer` scaling,
+ * and never mutating MIDI timing, audio clip coordinates, or playback calculations.
+ *
+ * Primary interactive touch targets preserve accessible ~48.dp bounds via [minTouchTarget] while
+ * allowing smaller visual chrome in compact densities and landscape mode.
  */
 @Immutable
 data class StudioScreenConfig(
@@ -114,18 +139,47 @@ data class StudioScreenConfig(
     val gridColumns: Int = 1,
     val uiScaleFactor: Float = 1f,
     val fontScaleFactor: Float = 1f,
-    val contentPaddingDp: Float = 14f,
-    val panelSpacingDp: Float = 12f,
-    val pianoRollKeyColumnWidthDp: Float = 52f,
-    val pianoRollRulerHeightDp: Float = 24f,
-    val arrangementTrackHeaderWidthDp: Float = 112f,
-    val arrangementTrackHeightDp: Float = 72f,
-    val midiKeyboardHeightDp: Float = 104f,
-    val instrumentKeyboardHeightDp: Float = 156f,
-    val instrumentWheelHeightDp: Float = 126f
+    val landscapeDensityFactor: Float = 1f,
+    // Layout & container spacing
+    val contentPaddingDp: Float = 12f,
+    val panelPaddingDp: Float = 12f,
+    val panelSpacingDp: Float = 10f,
+    val controlSpacingDp: Float = 6f,
+    // Toolbars, navigation & icons
+    val navRailWidthDp: Float = 64f,
+    val toolbarHorizontalPaddingDp: Float = 8f,
+    val toolbarVerticalPaddingDp: Float = 4f,
+    val chipHorizontalPaddingDp: Float = 7f,
+    val chipVerticalPaddingDp: Float = 4f,
+    val iconSizeDp: Float = 18f,
+    val smallIconSizeDp: Float = 14f,
+    // MIDI Piano Roll visual projection & chrome (never mutates MIDI step/pitch data)
+    val pianoRollKeyColumnWidthDp: Float = 48f,
+    val pianoRollRulerHeightDp: Float = 22f,
+    val pianoRollBaseStepWidthDp: Float = 36f,
+    val pianoRollBaseRowHeightDp: Float = 24f,
+    // Audio Arrangement visual sizing (never mutates clip startBeat/durationBeats/audio)
+    val arrangementTrackHeaderWidthDp: Float = 104f,
+    val arrangementTrackHeightDp: Float = 66f,
+    val arrangementTrackSpacingDp: Float = 5f,
+    val arrangementRulerHeightDp: Float = 30f,
+    val arrangementClipHeaderHeightDp: Float = 20f,
+    // Virtual keyboards & Mixer visual sizing
+    val midiKeyboardHeightDp: Float = 96f,
+    val instrumentKeyboardHeightDp: Float = 148f,
+    val instrumentWheelHeightDp: Float = 118f,
+    val mixerMasterKnobSizeDp: Float = 52f,
+    val mixerCompactKnobSizeDp: Float = 44f,
+    val mixerEqCanvasHeightDp: Float = 88f
 ) {
     val isCompactHeight: Boolean
         get() = heightClass == WorkspaceHeightClass.SHORT
+
+    val isCompactDensity: Boolean
+        get() = uiScalePercent <= 90
+
+    val isUltraCompactDensity: Boolean
+        get() = uiScalePercent <= 60
 
     val isExpandedWorkspace: Boolean
         get() = resolvedProfile == ScreenModePreset.TABLET || resolvedProfile == ScreenModePreset.TABLET_XL
@@ -133,15 +187,49 @@ data class StudioScreenConfig(
     val isMaximumWorkspace: Boolean
         get() = resolvedProfile == ScreenModePreset.TABLET_XL
 
-    /** Minimum accessible interactive touch target is preserved at 48.dp across all scale levels. */
+    val scaleLabel: String
+        get() = UiScaleOptions.labelFor(uiScalePercent)
+
+    /** Primary accessible interactive touch target (~48.dp) preserved across all density levels. */
     val minTouchTarget: Dp
         get() = 48.dp
+
+    /** Compact toolbar touch height keeping controls easy to tap while saving vertical room in landscape. */
+    val toolbarTouchTarget: Dp
+        get() = if (isCompactHeight && uiScalePercent <= 75) 40.dp else 44.dp
 
     val contentPadding: Dp
         get() = contentPaddingDp.dp
 
+    val panelPadding: Dp
+        get() = panelPaddingDp.dp
+
     val panelSpacing: Dp
         get() = panelSpacingDp.dp
+
+    val controlSpacing: Dp
+        get() = controlSpacingDp.dp
+
+    val navRailWidth: Dp
+        get() = navRailWidthDp.dp
+
+    val toolbarHorizontalPadding: Dp
+        get() = toolbarHorizontalPaddingDp.dp
+
+    val toolbarVerticalPadding: Dp
+        get() = toolbarVerticalPaddingDp.dp
+
+    val chipHorizontalPadding: Dp
+        get() = chipHorizontalPaddingDp.dp
+
+    val chipVerticalPadding: Dp
+        get() = chipVerticalPaddingDp.dp
+
+    val iconSize: Dp
+        get() = iconSizeDp.dp
+
+    val smallIconSize: Dp
+        get() = smallIconSizeDp.dp
 
     val pianoRollKeyColumnWidth: Dp
         get() = pianoRollKeyColumnWidthDp.dp
@@ -155,6 +243,15 @@ data class StudioScreenConfig(
     val arrangementTrackHeight: Dp
         get() = arrangementTrackHeightDp.dp
 
+    val arrangementTrackSpacing: Dp
+        get() = arrangementTrackSpacingDp.dp
+
+    val arrangementRulerHeight: Dp
+        get() = arrangementRulerHeightDp.dp
+
+    val arrangementClipHeaderHeight: Dp
+        get() = arrangementClipHeaderHeightDp.dp
+
     val midiKeyboardHeight: Dp
         get() = midiKeyboardHeightDp.dp
 
@@ -164,11 +261,20 @@ data class StudioScreenConfig(
     val instrumentWheelHeight: Dp
         get() = instrumentWheelHeightDp.dp
 
+    val mixerMasterKnobSize: Dp
+        get() = mixerMasterKnobSizeDp.dp
+
+    val mixerCompactKnobSize: Dp
+        get() = mixerCompactKnobSizeDp.dp
+
+    val mixerEqCanvasHeight: Dp
+        get() = mixerEqCanvasHeightDp.dp
+
     val activeSummaryLabel: String
         get() = if (selectedPreset == ScreenModePreset.AUTO) {
-            "Auto (${resolvedProfile.shortLabel}) · $uiScalePercent%"
+            "Auto (${resolvedProfile.shortLabel}) · ${UiScaleOptions.formattedWithLabel(uiScalePercent)}"
         } else {
-            "${selectedPreset.shortLabel} · $uiScalePercent%"
+            "${selectedPreset.shortLabel} · ${UiScaleOptions.formattedWithLabel(uiScalePercent)}"
         }
 
     val compactBadgeLabel: String
@@ -179,7 +285,7 @@ data class StudioScreenConfig(
         }
 
     fun scaledDp(baseDp: Float, minDp: Float = 2f, maxDp: Float = Float.MAX_VALUE): Dp {
-        return (baseDp * uiScaleFactor).coerceIn(minDp, maxDp).dp
+        return (baseDp * uiScaleFactor * landscapeDensityFactor).coerceIn(minDp, maxDp).dp
     }
 
     companion object {
@@ -188,9 +294,13 @@ data class StudioScreenConfig(
 }
 
 /**
- * Pure, JVM-testable responsive layout resolver combining physical available viewport
+ * Pure, JVM-testable responsive layout & UI density resolver combining physical available viewport
  * dimensions (`availableWidthDp`, `availableHeightDp`), [ScreenModePreset], and independent
- * custom `uiScalePercent` (50%–150%).
+ * fine-grained `uiScalePercent` (50%–150%).
+ *
+ * Preserves existing portrait/landscape orientation detection & NavigationRail behavior while
+ * tightening visual chrome, padding, icons, headers, piano-roll grid density, and mixer controls
+ * especially at compact percentages (50%–90%) and in landscape mode.
  */
 object ScreenModeResolver {
 
@@ -211,7 +321,7 @@ object ScreenModeResolver {
             else -> WorkspaceHeightClass.TALL
         }
 
-        // Auto-detect profile from actual window dimensions without assuming every landscape phone is a tablet
+        // Preserve existing orientation & device profile detection
         val autoProfile = when {
             safeW >= 1020f && safeH >= 640f -> ScreenModePreset.TABLET_XL
             safeW >= 800f && safeH >= 520f -> ScreenModePreset.TABLET
@@ -235,13 +345,10 @@ object ScreenModeResolver {
             ScreenModePreset.AUTO -> WorkspaceWidthClass.COMPACT
         }
 
-        // Switch to side NavigationRail on landscape phones (reclaims ~80dp of vertical height!)
-        // and on Tablet / Tablet XL profiles whenever width safely permits (>= 460dp)
+        // Preserve existing NavigationRail & multi-panel rules
         val useNavigationRail = (isLandscape && safeW >= 520f) ||
             ((resolvedProfile == ScreenModePreset.TABLET || resolvedProfile == ScreenModePreset.TABLET_XL) && safeW >= 460f)
 
-        // Multi-panel workspaces (side-by-side split views) activate on Tablet/Tablet XL
-        // OR wide landscape screens where side-by-side panels prevent vertical collapse
         val useMultiPanelLayout = when (resolvedProfile) {
             ScreenModePreset.TABLET_XL -> safeW >= 520f
             ScreenModePreset.TABLET -> safeW >= 540f
@@ -264,66 +371,111 @@ object ScreenModeResolver {
             else -> 1
         }
 
-        // Preset base density factor is independent of the user's custom percentage scale
         val presetDensity = when (resolvedProfile) {
-            ScreenModePreset.PHONE -> 0.92f
+            ScreenModePreset.PHONE -> 0.94f
             ScreenModePreset.PHONE_XL -> 1.00f
-            ScreenModePreset.TABLET -> 1.06f
-            ScreenModePreset.TABLET_XL -> 1.12f
+            ScreenModePreset.TABLET -> 1.05f
+            ScreenModePreset.TABLET_XL -> 1.10f
             ScreenModePreset.AUTO -> 1.00f
         }
-        val customScale = snappedPercent / 100f
-        val uiScaleFactor = (customScale * presetDensity).coerceIn(0.55f, 1.55f)
 
-        // Font scaling stays comfortably readable at 50% (0.72x) and spacious without clipping at 150% (1.36x)
-        val fontScaleFactor = when (snappedPercent) {
-            50 -> 0.72f
-            75 -> 0.84f
+        // Direct fine-grained UI scale curve across all 9 levels (50%..150%)
+        val customUiScale = when (snappedPercent) {
+            50 -> 0.56f
+            60 -> 0.64f
+            75 -> 0.76f
+            85 -> 0.85f
+            90 -> 0.91f
+            100 -> 1.00f
+            110 -> 1.10f
+            125 -> 1.24f
+            150 -> 1.44f
+            else -> (snappedPercent / 100f).coerceIn(0.56f, 1.44f)
+        }
+        val uiScaleFactor = (customUiScale * presetDensity).coerceIn(0.52f, 1.54f)
+
+        // Landscape-specific compact compression factor so landscape mode exposes maximum DAW workspace
+        val isShort = heightClass == WorkspaceHeightClass.SHORT
+        val landscapeDensityFactor = when {
+            isLandscape && isShort -> 0.84f
+            isLandscape -> 0.92f
+            else -> 1.00f
+        }
+        val effectiveDensity = (uiScaleFactor * landscapeDensityFactor).coerceIn(0.46f, 1.50f)
+
+        // Fine-grained font scale curve: genuinely compact at 50%–90% while staying crisp & readable
+        val baseFontScale = when (snappedPercent) {
+            50 -> 0.64f
+            60 -> 0.71f
+            75 -> 0.80f
+            85 -> 0.88f
             90 -> 0.93f
             100 -> 1.00f
-            110 -> 1.08f
-            125 -> 1.20f
-            150 -> 1.36f
-            else -> customScale.coerceIn(0.72f, 1.36f)
-        } * when (resolvedProfile) {
+            110 -> 1.09f
+            125 -> 1.21f
+            150 -> 1.38f
+            else -> (snappedPercent / 100f).coerceIn(0.64f, 1.38f)
+        }
+        val presetFontBias = when (resolvedProfile) {
             ScreenModePreset.PHONE -> 0.97f
             ScreenModePreset.PHONE_XL -> 1.00f
-            ScreenModePreset.TABLET -> 1.03f
-            ScreenModePreset.TABLET_XL -> 1.06f
+            ScreenModePreset.TABLET -> 1.02f
+            ScreenModePreset.TABLET_XL -> 1.05f
             ScreenModePreset.AUTO -> 1.00f
         }
+        val landscapeFontBias = if (isLandscape && isShort) 0.94f else 1.00f
+        val fontScaleFactor = (baseFontScale * presetFontBias * landscapeFontBias).coerceIn(0.60f, 1.44f)
 
-        val isShort = heightClass == WorkspaceHeightClass.SHORT
-        val contentPaddingDp = ((if (isShort) 8f else 14f) * uiScaleFactor).coerceIn(6f, 22f)
-        val panelSpacingDp = ((if (isShort) 8f else 12f) * uiScaleFactor).coerceIn(6f, 20f)
+        // Container, panel & toolbar spacing (significantly tighter in compact & landscape modes)
+        val contentPaddingDp = ((if (isShort) 6f else 12f) * effectiveDensity).coerceIn(4f, 20f)
+        val panelPaddingDp = ((if (isShort) 8f else 13f) * effectiveDensity).coerceIn(5f, 20f)
+        val panelSpacingDp = ((if (isShort) 6f else 11f) * effectiveDensity).coerceIn(4f, 18f)
+        val controlSpacingDp = ((if (isShort) 4f else 6f) * effectiveDensity).coerceIn(3f, 12f)
 
-        val pianoRollKeyColumnWidthDp = (52f * uiScaleFactor).coerceIn(40f, 76f)
-        val pianoRollRulerHeightDp = ((if (isShort) 20f else 24f) * uiScaleFactor).coerceIn(18f, 32f)
+        val navRailWidthDp = ((if (isShort) 56f else 68f) * uiScaleFactor).coerceIn(50f, 84f)
+        val toolbarHorizontalPaddingDp = ((if (isShort) 6f else 8f) * effectiveDensity).coerceIn(4f, 14f)
+        val toolbarVerticalPaddingDp = ((if (isShort) 2.5f else 5f) * effectiveDensity).coerceIn(1.5f, 9f)
+        val chipHorizontalPaddingDp = (7f * effectiveDensity).coerceIn(4f, 13f)
+        val chipVerticalPaddingDp = ((if (isShort) 3f else 5f) * effectiveDensity).coerceIn(2f, 9f)
 
-        // Ensure timeline track header never consumes > 28% of available width even at 150% scale
-        val rawTrackHeaderW = (112f * uiScaleFactor).coerceIn(82f, 152f)
-        val arrangementTrackHeaderWidthDp = rawTrackHeaderW.coerceAtMost((safeW * 0.28f).coerceAtLeast(80f))
+        val iconSizeDp = (18f * effectiveDensity).coerceIn(13f, 24f)
+        val smallIconSizeDp = (14f * effectiveDensity).coerceIn(11f, 20f)
 
-        val baseTrackHeight = if (isShort) 58f else 72f
-        val arrangementTrackHeightDp = (baseTrackHeight * uiScaleFactor).coerceIn(48f, 108f)
+        // Piano Roll visual projection & chrome — more visible notes & beat steps in compact/landscape!
+        val pianoRollKeyColumnWidthDp = (48f * effectiveDensity).coerceIn(34f, 72f)
+        val pianoRollRulerHeightDp = ((if (isShort) 18f else 22f) * effectiveDensity).coerceIn(15f, 30f)
+        val pianoRollBaseStepWidthDp = ((if (isLandscape) 30f else 36f) * uiScaleFactor).coerceIn(20f, 48f)
+        val pianoRollBaseRowHeightDp = ((if (isShort) 19f else 24f) * uiScaleFactor).coerceIn(13f, 34f)
+
+        // Audio Arrangement visual sizing — narrower track headers & shorter lanes reveal more tracks/clips
+        val rawTrackHeaderW = (104f * effectiveDensity).coerceIn(68f, 148f)
+        val arrangementTrackHeaderWidthDp = rawTrackHeaderW.coerceAtMost((safeW * 0.28f).coerceAtLeast(68f))
+        val arrangementTrackHeightDp = ((if (isShort) 54f else 68f) * effectiveDensity).coerceIn(40f, 102f)
+        val arrangementTrackSpacingDp = (5f * effectiveDensity).coerceIn(2.5f, 9f)
+        val arrangementRulerHeightDp = ((if (isShort) 26f else 32f) * effectiveDensity).coerceIn(22f, 40f)
+        val arrangementClipHeaderHeightDp = ((if (isShort) 17f else 21f) * effectiveDensity).coerceIn(14f, 27f)
 
         // Dynamically cap keyboard heights relative to availableHeightDp so Piano Roll & Synth Rack
-        // NEVER collapse or disappear in landscape or at 150% scaling!
-        val desiredMidiKbH = (104f * uiScaleFactor).coerceIn(68f, 146f)
-        val maxMidiKbH = if (isShort) (safeH * 0.28f).coerceIn(62f, 92f) else (safeH * 0.24f).coerceIn(84f, 152f)
+        // NEVER collapse or disappear in landscape or at 150% scaling
+        val desiredMidiKbH = (96f * effectiveDensity).coerceIn(54f, 140f)
+        val maxMidiKbH = if (isShort) (safeH * 0.26f).coerceIn(54f, 84f) else (safeH * 0.23f).coerceIn(72f, 146f)
         val midiKeyboardHeightDp = desiredMidiKbH.coerceAtMost(maxMidiKbH)
 
-        val desiredInstKbH = (156f * uiScaleFactor).coerceIn(96f, 210f)
+        val desiredInstKbH = (146f * effectiveDensity).coerceIn(82f, 198f)
         val maxInstKbH = if (isShort && useMultiPanelLayout) {
-            // In landscape side-by-side split, keyboard occupies the right column and can be taller!
-            (safeH * 0.50f).coerceIn(110f, 184f)
+            (safeH * 0.46f).coerceIn(92f, 168f)
         } else if (isShort) {
-            (safeH * 0.30f).coerceIn(82f, 118f)
+            (safeH * 0.28f).coerceIn(74f, 110f)
         } else {
-            (safeH * 0.28f).coerceIn(118f, 210f)
+            (safeH * 0.26f).coerceIn(104f, 198f)
         }
         val instrumentKeyboardHeightDp = desiredInstKbH.coerceAtMost(maxInstKbH)
-        val instrumentWheelHeightDp = (instrumentKeyboardHeightDp * 0.80f).coerceIn(76f, 164f)
+        val instrumentWheelHeightDp = (instrumentKeyboardHeightDp * 0.78f).coerceIn(68f, 152f)
+
+        // Mixer visual sizing
+        val mixerMasterKnobSizeDp = (52f * effectiveDensity).coerceIn(34f, 68f)
+        val mixerCompactKnobSizeDp = (44f * effectiveDensity).coerceIn(30f, 58f)
+        val mixerEqCanvasHeightDp = ((if (isShort) 66f else 90f) * effectiveDensity).coerceIn(50f, 120f)
 
         return StudioScreenConfig(
             selectedPreset = selectedPreset,
@@ -339,16 +491,34 @@ object ScreenModeResolver {
             useTwoColumnCards = useTwoColumnCards,
             gridColumns = gridColumns,
             uiScaleFactor = uiScaleFactor,
-            fontScaleFactor = fontScaleFactor.coerceIn(0.68f, 1.42f),
+            fontScaleFactor = fontScaleFactor,
+            landscapeDensityFactor = landscapeDensityFactor,
             contentPaddingDp = contentPaddingDp,
+            panelPaddingDp = panelPaddingDp,
             panelSpacingDp = panelSpacingDp,
+            controlSpacingDp = controlSpacingDp,
+            navRailWidthDp = navRailWidthDp,
+            toolbarHorizontalPaddingDp = toolbarHorizontalPaddingDp,
+            toolbarVerticalPaddingDp = toolbarVerticalPaddingDp,
+            chipHorizontalPaddingDp = chipHorizontalPaddingDp,
+            chipVerticalPaddingDp = chipVerticalPaddingDp,
+            iconSizeDp = iconSizeDp,
+            smallIconSizeDp = smallIconSizeDp,
             pianoRollKeyColumnWidthDp = pianoRollKeyColumnWidthDp,
             pianoRollRulerHeightDp = pianoRollRulerHeightDp,
+            pianoRollBaseStepWidthDp = pianoRollBaseStepWidthDp,
+            pianoRollBaseRowHeightDp = pianoRollBaseRowHeightDp,
             arrangementTrackHeaderWidthDp = arrangementTrackHeaderWidthDp,
             arrangementTrackHeightDp = arrangementTrackHeightDp,
+            arrangementTrackSpacingDp = arrangementTrackSpacingDp,
+            arrangementRulerHeightDp = arrangementRulerHeightDp,
+            arrangementClipHeaderHeightDp = arrangementClipHeaderHeightDp,
             midiKeyboardHeightDp = midiKeyboardHeightDp,
             instrumentKeyboardHeightDp = instrumentKeyboardHeightDp,
-            instrumentWheelHeightDp = instrumentWheelHeightDp
+            instrumentWheelHeightDp = instrumentWheelHeightDp,
+            mixerMasterKnobSizeDp = mixerMasterKnobSizeDp,
+            mixerCompactKnobSizeDp = mixerCompactKnobSizeDp,
+            mixerEqCanvasHeightDp = mixerEqCanvasHeightDp
         )
     }
 }

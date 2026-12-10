@@ -106,8 +106,8 @@ fun PianoRollView(
 ) {
     val density = LocalDensity.current
     val screenConfig = LocalStudioScreenConfig.current
-    val baseStepWidthPx = with(density) { PianoRollViewportMath.BASE_STEP_WIDTH_DP.dp.toPx() }
-    val baseRowHeightPx = with(density) { PianoRollViewportMath.BASE_ROW_HEIGHT_DP.dp.toPx() }
+    val baseStepWidthPx = with(density) { screenConfig.pianoRollBaseStepWidthDp.dp.toPx() }
+    val baseRowHeightPx = with(density) { screenConfig.pianoRollBaseRowHeightDp.dp.toPx() }
     val resizeHandleMinPx = with(density) { 14.dp.toPx() }
     val minAxisSpanPx = with(density) { 26.dp.toPx() }
     val pianoKeyColumnWidth = screenConfig.pianoRollKeyColumnWidth
@@ -134,8 +134,8 @@ fun PianoRollView(
     val gridWidthPx = gridSize.width.toFloat()
     val gridHeightPx = gridSize.height.toFloat()
 
-    // Initialize viewport centered on baseOctave once measured; preserve user zoom/scroll across layout changes
-    LaunchedEffect(gridSize) {
+    // Initialize viewport centered on baseOctave once measured; preserve user zoom/scroll across layout & density changes
+    LaunchedEffect(gridSize, baseStepWidthPx, baseRowHeightPx) {
         if (gridWidthPx > 0f && gridHeightPx > 0f) {
             viewport = if (!hasInitializedViewport) {
                 hasInitializedViewport = true
@@ -201,7 +201,7 @@ fun PianoRollView(
     val currentOnAuditionPitch by rememberUpdatedState(onAuditionPitch)
 
     val textMeasurer = rememberTextMeasurer()
-    val scaledLabelSp = (10f * screenConfig.fontScaleFactor).coerceIn(8.5f, 13.5f).sp
+    val scaledLabelSp = (9.5f * screenConfig.fontScaleFactor).coerceIn(7.5f, 13.5f).sp
     val rulerLabelStyle = remember(scaledLabelSp) {
         TextStyle(fontSize = scaledLabelSp, fontWeight = FontWeight.Medium)
     }
@@ -285,7 +285,7 @@ fun PianoRollView(
                     .height(timelineHeight)
                     .clipToBounds()
                     .background(StudioNavyDeep)
-                    .pointerInput(Unit) {
+                    .pointerInput(baseStepWidthPx, baseRowHeightPx) {
                         // Horizontal drag & horizontal pinch directly on the timeline ruler
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
@@ -475,7 +475,7 @@ fun PianoRollView(
                     .fillMaxHeight()
                     .clipToBounds()
                     .background(StudioNavyDeep)
-                    .pointerInput(Unit) {
+                    .pointerInput(baseStepWidthPx, baseRowHeightPx) {
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = false)
                             val downPos = firstDown.position
@@ -621,7 +621,7 @@ fun PianoRollView(
                         val measured = textMeasurer.measure(
                             text = MidiNoteUtils.noteName(midiNote),
                             style = keyLabelStyle.copy(
-                                fontSize = if (rowHeightDp < 14f) 8.5.sp else 10.sp,
+                                fontSize = if (rowHeightDp < 14f) (8f * screenConfig.fontScaleFactor).coerceIn(7f, 10.5f).sp else scaledLabelSp,
                                 color = labelColor
                             )
                         )
@@ -647,7 +647,7 @@ fun PianoRollView(
                     .fillMaxHeight()
                     .clipToBounds()
                     .onSizeChanged { gridSize = it }
-                    .pointerInput(Unit) {
+                    .pointerInput(baseStepWidthPx, baseRowHeightPx) {
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = false)
                             val downPos = firstDown.position

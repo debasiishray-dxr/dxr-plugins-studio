@@ -4,23 +4,19 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Process
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import studio.dxr.pluginstudio.arrangement.UnifiedTransportBridge
 import studio.dxr.pluginstudio.model.AdsrParameters
 import studio.dxr.pluginstudio.model.AudioEngineState
 import studio.dxr.pluginstudio.model.AudioEngineStatus
 import studio.dxr.pluginstudio.model.InstrumentEngineType
-import studio.dxr.pluginstudio.model.MidiNoteUtils
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.cos
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
-import kotlin.math.sqrt
-import kotlin.math.tanh
 
 enum class DspFocusEvent {
     GAINED,
@@ -29,49 +25,55 @@ enum class DspFocusEvent {
 }
 
 /**
- * Standalone real-time stereo polyphonic DSP & WAV sample playback engine using Android AudioTrack.
+ * Phase 4.1 Unified Real-Time Stereo Audio Engine using ONE shared Android [AudioTrack].
+ *
+ * Combines:
+ * - Real-time polyphonic MIDI synthesizer + WAV sampler + sample-accurate MIDI sequencer
+ *   ([MidiSynthPcmSource])
+ * - Sample-accurate Metronome click bus
+ * - Multi-track Arrangement WAV clips streamed off-thread via [UnifiedTransportBridge]
+ *
+ * All sources render pure float PCM blocks into [UnifiedAudioMixer] (per-channel smoothed gain,
+ * stereo pan, unified mute/solo, 3-band RBJ Parametric EQ, clipping detector, headroom soft limiter)
+ * and output through ONE synchronized stereo 16-bit PCM [AudioTrack].
  */
 class DspAudioEngine(context: Context) {
 
     @Volatile var onFocusEvent: ((DspFocusEvent) -> Unit)? = null
+    @Volatile var onSequencerStepUpdated: ((Int) -> Unit)? = null
 
     private val _engineState = MutableStateFlow(AudioEngineState())
     val engineState: StateFlow<AudioEngineState> = _engineState.asStateFlow()
 
-    private val mixerProcessor = AudioMixerProcessor()
+    private val unifiedMixer = UnifiedAudioMixer(maxBlockSizeFrames = UnifiedAudioMixer.DEFAULT_MAX_BLOCK_FRAMES)
+    val midiSynthSource = MidiSynthPcmSource(maxBlockSizeFrames = UnifiedAudioMixer.DEFAULT_MAX_BLOCK_FRAMES)
+
     private val _mixerConfig = MutableStateFlow(AudioMixerConfig())
     val mixerConfig: StateFlow<AudioMixerConfig> = _mixerConfig.asStateFlow()
+
+    private val audioTrackChannelsRef = AtomicReference<List<UnifiedMixerChannel>>(emptyList())
+
+    private val _unifiedMixerSnapshot = MutableStateFlow(UnifiedMixerSnapshot())
+    val unifiedMixerSnapshot: StateFlow<UnifiedMixerSnapshot> = _unifiedMixerSnapshot.asStateFlow()
 
     private val _mixerMeters = MutableStateFlow(MixerMeterSnapshot())
     val mixerMeters: StateFlow<MixerMeterSnapshot> = _mixerMeters.asStateFlow()
 
+    private val _unifiedMixerMeters = MutableStateFlow(UnifiedMixerMeterSnapshot())
+    val unifiedMixerMeters: StateFlow<UnifiedMixerMeterSnapshot> = _unifiedMixerMeters.asStateFlow()
+
+    @Volatile private var transportBridge: UnifiedTransportBridge? = null
     @Volatile private var running = false
     @Volatile private var paused = false
     @Volatile private var pausedByTransientFocusLoss = false
     @Volatile private var ducked = false
     @Volatile private var sampleRate = 44100
     @Volatile private var bufferFrames = 512
-
     @Volatile private var masterVolume = 0.85f
-    @Volatile private var instrumentVolume = 0.82f
-    @Volatile private var pan = 0f // -1.0 Left .. 0.0 Center .. +1.0 Right
-    @Volatile private var activeEngineType = InstrumentEngineType.ELECTRIC_PIANO
-    @Volatile private var adsr = AdsrParameters()
-    @Volatile private var pitchBend = 0f // -1.0 .. +1.0 (±2 semitones)
-    @Volatile private var modWheel = 0f  // 0.0 .. 1.0 (CC#1 vibrato / shimmer depth)
-    private var lfoPhase = 0.0
-
     @Volatile private var loadedSample: DecodedWavSample? = null
-    @Volatile private var previewSample: DecodedWavSample? = null
-    @Volatile private var previewPosition: Double = -1.0
-
-    private val voiceLock = Any()
-    private val maxVoices = 12
-    private val voices = ArrayList<SynthVoice>(maxVoices)
-    private val clickVoices = ArrayList<ClickVoice>(4)
 
     private var audioThread: Thread? = null
-    private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrack: AudioTrack? = null
 
     private val focusController = AudioFocusController(
         context = context.applicationContext,
@@ -100,75 +102,90 @@ class DspAudioEngine(context: Context) {
         }
     )
 
-    private enum class EnvStage { ATTACK, DECAY, SUSTAIN, RELEASE, DONE }
-
-    private class SynthVoice(
-        val midiNote: Int,
-        val velocity: Float,
-        val frequency: Double,
-        val engineType: InstrumentEngineType,
-        val adsr: AdsrParameters,
-        val sample: DecodedWavSample?
-    ) {
-        var phase: Double = 0.0
-        var phase2: Double = 0.0
-        var sampleIndex: Double = 0.0
-        var envStage: EnvStage = EnvStage.ATTACK
-        var envLevel: Float = 0f
-        var releaseStartLevel: Float = 0f
-        var stageElapsedSamples: Int = 0
-        var isHeld: Boolean = true
+    /**
+     * Attaches the Arrangement transport & off-thread WAV feeder bridge to this single shared
+     * `AudioTrack` render thread.
+     */
+    fun attachTransportBridge(bridge: UnifiedTransportBridge) {
+        transportBridge = bridge
+        bridge.onAudioOutputSampleRateChanged(sampleRate)
     }
 
-    private class ClickVoice(
-        val isAccent: Boolean,
-        val volume: Float
-    ) {
-        var elapsedSamples: Int = 0
-        var phase: Double = 0.0
+    /**
+     * Synchronizes dynamic Arrangement audio tracks (volume, gain dB, pan, mute, solo) into the
+     * live [UnifiedAudioMixer] atomically without restarting playback.
+     */
+    fun updateArrangementTrackChannels(trackChannels: List<UnifiedMixerChannel>) {
+        audioTrackChannelsRef.set(trackChannels)
+        publishUnifiedMixerSnapshot()
+    }
+
+    /**
+     * Publishes the latest MIDI sequence (notes, BPM, step count, loop, metronome) lock-free to
+     * the sample-accurate audio-thread MIDI sequencer.
+     */
+    fun updateMidiSequenceSnapshot(snapshot: MidiSequenceAudioSnapshot) {
+        midiSynthSource.updateSequenceSnapshot(snapshot)
+    }
+
+    fun notifyTransportSeekOrStop() {
+        midiSynthSource.notifyTransportSeekOrStop()
+    }
+
+    fun flushOutputBuffer() {
+        val track = audioTrack ?: return
+        runCatching {
+            if (track.state == AudioTrack.STATE_INITIALIZED && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                track.pause()
+                track.flush()
+                track.play()
+            }
+        }
     }
 
     @Synchronized
-    fun startEngine(requestedSampleRate: Int = sampleRate, requestedBufferFrames: Int = bufferFrames) {
-        sampleRate = requestedSampleRate.coerceIn(22050, 48000)
-        bufferFrames = requestedBufferFrames.coerceIn(256, 2048)
+    fun startEngine(requestedSampleRate: Int = 44100, requestedBufferFrames: Int = 512) {
+        if (running) return
 
-        if (running && !paused) return
+        val clampedRate = requestedSampleRate.coerceIn(22050, 48000)
+        val clampedBuf = requestedBufferFrames.coerceIn(256, UnifiedAudioMixer.DEFAULT_MAX_BLOCK_FRAMES)
+        sampleRate = clampedRate
+        bufferFrames = clampedBuf
+
+        // Ensure Arrangement WAV resampler matches the active shared AudioTrack sample rate
+        transportBridge?.onAudioOutputSampleRateChanged(sampleRate)
 
         val focusGranted = focusController.requestFocus()
         if (!focusGranted) {
             _engineState.update {
                 it.copy(
                     status = AudioEngineStatus.FOCUS_LOST,
-                    errorMessage = "Audio focus unavailable. Tap to retry."
+                    errorMessage = "Audio focus denied by Android system"
                 )
             }
             return
         }
 
-        stopInternal(abandonFocus = false)
-
         var createdTrack: AudioTrack? = null
         try {
-            val minBufBytes = AudioTrack.getMinBufferSize(
+            val minBytes = AudioTrack.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
-            if (minBufBytes == AudioTrack.ERROR || minBufBytes == AudioTrack.ERROR_BAD_VALUE) {
+            if (minBytes <= 0) {
                 focusController.abandonFocus()
-                running = false
                 _engineState.update {
                     it.copy(
                         status = AudioEngineStatus.ERROR,
-                        errorMessage = "Unsupported AudioTrack sample rate ($sampleRate Hz)"
+                        errorMessage = "Unsupported audio format ($sampleRate Hz stereo PCM16)"
                     )
                 }
                 return
             }
 
-            val targetBytes = max(minBufBytes, bufferFrames * 4 * 2)
-
+            // 4 bytes per stereo 16-bit frame; keep hardware buffer >= 2x block size for glitch-free mix
+            val targetBytes = max(minBytes, bufferFrames * 4 * 3)
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -208,8 +225,9 @@ class DspAudioEngine(context: Context) {
             paused = false
 
             val actualLatencyMs = (bufferFrames.toFloat() / sampleRate.toFloat()) * 1000f
-            mixerProcessor.updateConfig(_mixerConfig.value, sampleRate)
-            mixerProcessor.resetDspState()
+            publishUnifiedMixerSnapshot()
+            unifiedMixer.resetSmoothers()
+
             _engineState.update {
                 it.copy(
                     status = AudioEngineStatus.RUNNING,
@@ -221,7 +239,7 @@ class DspAudioEngine(context: Context) {
                 )
             }
 
-            audioThread = Thread({ renderLoop(track) }, "DXR-AudioEngine").apply {
+            audioThread = Thread({ renderLoop(track) }, "DXR-Unified-AudioEngine").apply {
                 priority = Thread.MAX_PRIORITY
                 start()
             }
@@ -252,20 +270,7 @@ class DspAudioEngine(context: Context) {
                 peakRight = 0f
             )
         }
-        _mixerMeters.update {
-            it.copy(
-                inputPeakLeft = 0f,
-                inputPeakRight = 0f,
-                outputPeakLeft = 0f,
-                outputPeakRight = 0f,
-                instrumentPeak = 0f,
-                metronomePeak = 0f,
-                inputDbLeft = -60f,
-                inputDbRight = -60f,
-                outputDbLeft = -60f,
-                outputDbRight = -60f
-            )
-        }
+        clearLiveMeters()
     }
 
     @Synchronized
@@ -283,6 +288,7 @@ class DspAudioEngine(context: Context) {
                 peakRight = 0f
             )
         }
+        clearLiveMeters()
     }
 
     @Synchronized
@@ -305,15 +311,42 @@ class DspAudioEngine(context: Context) {
         _engineState.update {
             it.copy(status = AudioEngineStatus.STANDBY, activeVoices = 0, peakLeft = 0f, peakRight = 0f)
         }
+        clearLiveMeters()
+    }
+
+    private fun clearLiveMeters() {
+        _mixerMeters.update {
+            it.copy(
+                inputPeakLeft = 0f,
+                inputPeakRight = 0f,
+                outputPeakLeft = 0f,
+                outputPeakRight = 0f,
+                instrumentPeak = 0f,
+                metronomePeak = 0f,
+                inputDbLeft = -60f,
+                inputDbRight = -60f,
+                outputDbLeft = -60f,
+                outputDbRight = -60f
+            )
+        }
+        _unifiedMixerMeters.update { snap ->
+            snap.copy(
+                masterMeters = _mixerMeters.value,
+                channelMeters = snap.channelMeters.mapValues { (_, m) ->
+                    m.copy(peakLeft = 0f, peakRight = 0f, peakDb = -60f)
+                }
+            )
+        }
     }
 
     private fun stopInternal(abandonFocus: Boolean) {
         running = false
+        midiSynthSource.allNotesOff()
         val thread = audioThread
         audioThread = null
         if (thread != null && thread !== Thread.currentThread()) {
             try {
-                thread.join(300)
+                thread.join(350)
             } catch (_: InterruptedException) {
             }
         }
@@ -326,11 +359,6 @@ class DspAudioEngine(context: Context) {
             }
         }
         audioTrack = null
-        synchronized(voiceLock) {
-            voices.clear()
-            clickVoices.clear()
-            previewPosition = -1.0
-        }
         if (abandonFocus) {
             focusController.abandonFocus()
         }
@@ -340,7 +368,7 @@ class DspAudioEngine(context: Context) {
         masterVolume = volume.coerceIn(0f, 1f)
         val updated = _mixerConfig.value.copy(masterVolume = masterVolume)
         _mixerConfig.value = updated
-        mixerProcessor.updateConfig(updated, sampleRate)
+        publishUnifiedMixerSnapshot()
         _engineState.update { it.copy(masterVolume = masterVolume) }
     }
 
@@ -363,12 +391,12 @@ class DspAudioEngine(context: Context) {
         )
         masterVolume = clamped.masterVolume
         _mixerConfig.value = clamped
-        mixerProcessor.updateConfig(clamped, sampleRate)
+        publishUnifiedMixerSnapshot()
         _engineState.update { it.copy(masterVolume = clamped.masterVolume) }
     }
 
     fun resetMixerClipIndicators() {
-        mixerProcessor.resetClipIndicators()
+        unifiedMixer.resetClipIndicators()
         _mixerMeters.update {
             it.copy(
                 clipLatchedLeft = false,
@@ -378,6 +406,16 @@ class DspAudioEngine(context: Context) {
                 maxHeldDbRight = -60f
             )
         }
+        _unifiedMixerMeters.update { it.copy(masterMeters = _mixerMeters.value) }
+    }
+
+    private fun publishUnifiedMixerSnapshot() {
+        val snap = UnifiedMixerSnapshot.fromLegacyAndTracks(
+            legacy = _mixerConfig.value,
+            audioTracks = audioTrackChannelsRef.get()
+        )
+        _unifiedMixerSnapshot.value = snap
+        unifiedMixer.updateSnapshot(snap, sampleRate)
     }
 
     fun getLoadedSamplerWav(): DecodedWavSample? = loadedSample
@@ -388,103 +426,48 @@ class DspAudioEngine(context: Context) {
         pan: Float,
         adsrParams: AdsrParameters
     ) {
-        activeEngineType = engineType
-        instrumentVolume = volume.coerceIn(0f, 1f)
-        this.pan = pan.coerceIn(-1f, 1f)
-        adsr = adsrParams
+        midiSynthSource.setInstrument(engineType, volume, pan, adsrParams)
     }
 
     fun setPitchBend(normalizedBend: Float) {
-        pitchBend = normalizedBend.coerceIn(-1f, 1f)
+        midiSynthSource.setPitchBend(normalizedBend)
     }
 
     fun setModWheel(normalizedMod: Float) {
-        modWheel = normalizedMod.coerceIn(0f, 1f)
+        midiSynthSource.setModWheel(normalizedMod)
     }
 
     fun loadSamplerWav(sample: DecodedWavSample) {
         loadedSample = sample
+        midiSynthSource.loadSamplerWav(sample)
         _engineState.update { it.copy(loadedSampleName = sample.name) }
     }
 
     fun previewWavSample(sample: DecodedWavSample) {
         ensureRunning()
-        synchronized(voiceLock) {
-            previewSample = sample
-            previewPosition = 0.0
-        }
+        midiSynthSource.playWavPreview(sample, volume = 0.85f)
     }
 
     fun stopWavPreview() {
-        synchronized(voiceLock) {
-            previewPosition = -1.0
-        }
+        midiSynthSource.stopWavPreview()
     }
 
     fun noteOn(midiNote: Int, velocity: Int = 100) {
         ensureRunning()
-        val velNorm = (velocity.coerceIn(1, 127) / 127f)
-        val freq = MidiNoteUtils.midiToFrequency(midiNote)
-        val currentSample = if (activeEngineType == InstrumentEngineType.WAV_SAMPLER) loadedSample else null
-
-        synchronized(voiceLock) {
-            // Release any existing identical held note to prevent phase buildup
-            voices.forEach {
-                if (it.midiNote == midiNote && it.isHeld) {
-                    it.isHeld = false
-                    it.envStage = EnvStage.RELEASE
-                    it.releaseStartLevel = it.envLevel
-                    it.stageElapsedSamples = 0
-                }
-            }
-            if (voices.size >= maxVoices) {
-                voices.removeAt(0)
-            }
-            voices.add(
-                SynthVoice(
-                    midiNote = midiNote,
-                    velocity = velNorm,
-                    frequency = freq,
-                    engineType = activeEngineType,
-                    adsr = adsr,
-                    sample = currentSample
-                )
-            )
-        }
+        midiSynthSource.noteOn(midiNote, velocity)
     }
 
     fun noteOff(midiNote: Int) {
-        synchronized(voiceLock) {
-            voices.forEach { voice ->
-                if (voice.midiNote == midiNote && voice.isHeld) {
-                    voice.isHeld = false
-                    if (voice.envStage != EnvStage.DONE) {
-                        voice.envStage = EnvStage.RELEASE
-                        voice.releaseStartLevel = voice.envLevel
-                        voice.stageElapsedSamples = 0
-                    }
-                }
-            }
-        }
+        midiSynthSource.noteOff(midiNote)
     }
 
     fun allNotesOff() {
-        synchronized(voiceLock) {
-            voices.forEach { voice ->
-                voice.isHeld = false
-                voice.envStage = EnvStage.RELEASE
-                voice.releaseStartLevel = voice.envLevel
-                voice.stageElapsedSamples = 0
-            }
-        }
+        midiSynthSource.allNotesOff()
     }
 
     fun triggerMetronomeClick(accent: Boolean, volume: Float = 0.65f) {
         ensureRunning()
-        synchronized(voiceLock) {
-            if (clickVoices.size >= 4) clickVoices.removeAt(0)
-            clickVoices.add(ClickVoice(isAccent = accent, volume = volume.coerceIn(0f, 1f)))
-        }
+        midiSynthSource.triggerMetronomeClick(accent, volume)
     }
 
     private fun ensureRunning() {
@@ -494,242 +477,109 @@ class DspAudioEngine(context: Context) {
     }
 
     private fun renderLoop(track: AudioTrack) {
-        val frames = bufferFrames
-        val pcmOut = ShortArray(frames * 2)
-        val outStereo = FloatArray(2)
-        val sr = sampleRate.toDouble()
-        var meterCounter = 0
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        } catch (_: Throwable) {
+            // Safe fallback
+        }
+
+        val blockFrames = bufferFrames.coerceIn(256, UnifiedAudioMixer.DEFAULT_MAX_BLOCK_FRAMES)
+        val pcmOut = ShortArray(blockFrames * 2)
+        val reusableSources = ArrayList<PcmAudioSource>(32)
+        var lastUiPublishNs = 0L
+        var lastPublishedStep = -2
 
         while (running) {
-            val duckFactor = if (ducked) 0.25f else 1f
-            val instVol = instrumentVolume
+            val bridge = transportBridge
+            val isPlaying = bridge?.isTransportPlaying == true
+            val currentFrame = bridge?.currentTransportFrame ?: 0L
+            val currentEpoch = bridge?.currentSeekEpoch ?: 0L
+            val totalFrames = bridge?.totalDurationFrames ?: Long.MAX_VALUE
 
-            // Constant-power instrument pan law
-            val panAngle = ((pan + 1f) * 0.25f * PI).toDouble()
-            val panLeft = cos(panAngle).toFloat()
-            val panRight = sin(panAngle).toFloat()
+            val framesToRender = if (isPlaying && totalFrames > 0L) {
+                val remaining = (totalFrames - currentFrame).coerceAtLeast(0L)
+                if (remaining == 0L) blockFrames else min(blockFrames.toLong(), remaining).toInt()
+            } else {
+                blockFrames
+            }
 
-            val currentBend = pitchBend
-            val currentMod = modWheel
-            val lfoInc = (2.0 * PI * 5.5) / sr
-
-            var activeCount: Int
-
-            synchronized(voiceLock) {
-                activeCount = voices.size
-                for (i in 0 until frames) {
-                    lfoPhase += lfoInc
-                    if (lfoPhase > 2.0 * PI) lfoPhase -= 2.0 * PI
-                    val lfoVal = sin(lfoPhase)
-                    // Pitch bend ±2 semitones + mod wheel vibrato up to ±0.45 semitones
-                    val semitoneOffset = (currentBend * 2.0) + (lfoVal * currentMod * 0.45)
-                    val pitchMultiplier = if (semitoneOffset == 0.0) 1.0 else Math.pow(2.0, semitoneOffset / 12.0)
-
-                    var mix = 0f
-
-                    // Render synth & sampler voices
-                    var vIdx = voices.size - 1
-                    while (vIdx >= 0) {
-                        val v = voices[vIdx]
-                        val env = stepAdsr(v, sr)
-                        if (v.envStage == EnvStage.DONE) {
-                            voices.removeAt(vIdx)
-                        } else {
-                            val osc = renderVoiceSample(v, sr, pitchMultiplier, currentMod)
-                            mix += osc * env * v.velocity * 0.34f
-                        }
-                        vIdx--
-                    }
-
-                    var instL = mix * instVol * panLeft
-                    var instR = mix * instVol * panRight
-
-                    // Render one-shot WAV preview onto Instrument Bus
-                    val pSample = previewSample
-                    if (pSample != null && previewPosition >= 0.0) {
-                        val idx = previewPosition.toInt()
-                        if (idx >= pSample.monoSamples.size - 1) {
-                            previewPosition = -1.0
-                        } else {
-                            val frac = (previewPosition - idx).toFloat()
-                            val s0 = pSample.monoSamples[idx]
-                            val s1 = pSample.monoSamples[idx + 1]
-                            val interpolated = s0 + (s1 - s0) * frac
-                            instL += interpolated * 0.8f
-                            instR += interpolated * 0.8f
-                            previewPosition += (pSample.sampleRate.toDouble() / sr)
-                        }
-                    }
-
-                    // Render metronome clicks onto dedicated Metronome Bus
-                    var metroSig = 0f
-                    var cIdx = clickVoices.size - 1
-                    while (cIdx >= 0) {
-                        val c = clickVoices[cIdx]
-                        val durationSamples = (0.032 * sr).toInt()
-                        if (c.elapsedSamples >= durationSamples) {
-                            clickVoices.removeAt(cIdx)
-                        } else {
-                            val clickFreq = if (c.isAccent) 1560.0 else 1040.0
-                            c.phase += (2.0 * PI * clickFreq) / sr
-                            val decay = kotlin.math.exp(-c.elapsedSamples / (0.006 * sr)).toFloat()
-                            metroSig += sin(c.phase).toFloat() * decay * c.volume * 0.65f
-                            c.elapsedSamples++
-                        }
-                        cIdx--
-                    }
-
-                    // Process stereo frame through real-time AudioMixerProcessor
-                    // (Channel Gain/Fader/Balance/Mute/Solo -> Master Gain -> 3-Band EQ -> Balance -> Master Vol -> Clipping Detector)
-                    mixerProcessor.processStereoFrame(
-                        instLeft = instL,
-                        instRight = instR,
-                        metroLeft = metroSig,
-                        metroRight = metroSig,
-                        duckFactor = duckFactor,
-                        outFrame = outStereo
-                    )
-
-                    pcmOut[i * 2] = (outStereo[0].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                    pcmOut[i * 2 + 1] = (outStereo[1].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            // Assemble zero-allocation source list for this block:
+            // [MIDI Synth/Sequencer, Metronome, ...Arrangement Audio Tracks]
+            reusableSources.clear()
+            reusableSources.add(midiSynthSource)
+            reusableSources.add(midiSynthSource.metronomeSource)
+            if (bridge != null) {
+                val trackSources = bridge.getTrackPcmSources()
+                for (tIdx in trackSources.indices) {
+                    reusableSources.add(trackSources[tIdx])
                 }
             }
 
-            try {
-                val written = track.write(pcmOut, 0, pcmOut.size, AudioTrack.WRITE_BLOCKING)
-                if (written < 0) break
-            } catch (_: Exception) {
-                break
+            val duckFactor = if (ducked) 0.25f else 1f
+            val summary = unifiedMixer.mixBlock(
+                sources = reusableSources,
+                frameCount = framesToRender,
+                sampleRate = sampleRate,
+                transportFrame = currentFrame,
+                isTransportPlaying = isPlaying,
+                duckFactor = duckFactor,
+                outPcm16Interleaved = pcmOut
+            )
+
+            // Write interleaved stereo 16-bit PCM to the ONE shared AudioTrack
+            val samplesToWrite = framesToRender * 2
+            var written = 0
+            while (written < samplesToWrite && running) {
+                val res = try {
+                    track.write(pcmOut, written, samplesToWrite - written, AudioTrack.WRITE_BLOCKING)
+                } catch (_: Exception) {
+                    -1
+                }
+                if (res < 0) {
+                    break
+                }
+                written += res
             }
 
-            meterCounter++
-            if (meterCounter >= 3) {
-                meterCounter = 0
-                val snapshot = mixerProcessor.drainMeterSnapshot()
-                _mixerMeters.value = snapshot
+            if (!running) break
+
+            // Advance unified transport clock sample-accurately
+            if (isPlaying && bridge != null) {
+                val activeWavClips = (summary.activeSourceCount - midiSynthSource.activeVoiceCount).coerceAtLeast(0)
+                val masterPeak = max(summary.masterPeakLeft, summary.masterPeakRight)
+                bridge.onAudioBlockRendered(
+                    renderedStartFrame = currentFrame,
+                    framesRendered = framesToRender,
+                    renderedEpoch = currentEpoch,
+                    activeAudioClips = activeWavClips,
+                    masterPeakLevel = masterPeak
+                )
+            }
+
+            // Publish meters & sequencer step to UI at throttled ~30 Hz cadence (never blocks audio math)
+            val nowNs = System.nanoTime()
+            if (nowNs - lastUiPublishNs >= UI_PUBLISH_INTERVAL_NS) {
+                lastUiPublishNs = nowNs
+                val drained = unifiedMixer.drainMeterSnapshot()
+                _unifiedMixerMeters.value = drained
+                _mixerMeters.value = drained.masterMeters
                 _engineState.update {
                     it.copy(
-                        activeVoices = activeCount,
-                        peakLeft = snapshot.outputPeakLeft,
-                        peakRight = snapshot.outputPeakRight
+                        activeVoices = midiSynthSource.activeVoiceCount,
+                        peakLeft = drained.masterMeters.outputPeakLeft,
+                        peakRight = drained.masterMeters.outputPeakRight
                     )
                 }
+                val step = if (isPlaying) midiSynthSource.currentSequencerStep else -1
+                if (step != lastPublishedStep) {
+                    lastPublishedStep = step
+                    onSequencerStepUpdated?.invoke(step)
+                }
             }
         }
     }
 
-    private fun stepAdsr(voice: SynthVoice, sampleRate: Double): Float {
-        val attackSamples = max(1, ((voice.adsr.attackMs / 1000.0) * sampleRate).toInt())
-        val decaySamples = max(1, ((voice.adsr.decayMs / 1000.0) * sampleRate).toInt())
-        val releaseSamples = max(1, ((voice.adsr.releaseMs / 1000.0) * sampleRate).toInt())
-        val sustain = voice.adsr.sustainLevel.coerceIn(0f, 1f)
-
-        when (voice.envStage) {
-            EnvStage.ATTACK -> {
-                voice.stageElapsedSamples++
-                voice.envLevel = (voice.stageElapsedSamples.toFloat() / attackSamples).coerceIn(0f, 1f)
-                if (voice.stageElapsedSamples >= attackSamples) {
-                    voice.envStage = EnvStage.DECAY
-                    voice.stageElapsedSamples = 0
-                }
-            }
-            EnvStage.DECAY -> {
-                voice.stageElapsedSamples++
-                val progress = (voice.stageElapsedSamples.toFloat() / decaySamples).coerceIn(0f, 1f)
-                voice.envLevel = 1f - (1f - sustain) * progress
-                if (voice.stageElapsedSamples >= decaySamples) {
-                    voice.envStage = EnvStage.SUSTAIN
-                    voice.stageElapsedSamples = 0
-                }
-            }
-            EnvStage.SUSTAIN -> {
-                voice.envLevel = sustain
-            }
-            EnvStage.RELEASE -> {
-                voice.stageElapsedSamples++
-                val progress = (voice.stageElapsedSamples.toFloat() / releaseSamples).coerceIn(0f, 1f)
-                voice.envLevel = voice.releaseStartLevel * (1f - progress)
-                if (voice.stageElapsedSamples >= releaseSamples || voice.envLevel <= 0.0005f) {
-                    voice.envLevel = 0f
-                    voice.envStage = EnvStage.DONE
-                }
-            }
-            EnvStage.DONE -> {
-                voice.envLevel = 0f
-            }
-        }
-        return voice.envLevel
-    }
-
-    private fun renderVoiceSample(
-        voice: SynthVoice,
-        sampleRate: Double,
-        pitchMultiplier: Double,
-        modDepth: Float
-    ): Float {
-        val modulatedFreq = voice.frequency * pitchMultiplier
-        val phaseInc = (2.0 * PI * modulatedFreq) / sampleRate
-        voice.phase += phaseInc
-        if (voice.phase > 2.0 * PI * 1000.0) voice.phase -= 2.0 * PI * 1000.0
-
-        return when (voice.engineType) {
-            InstrumentEngineType.ELECTRIC_PIANO -> {
-                // Warm Rhodes-like FM tine with optional mod shimmer
-                val mod = sin(voice.phase * 7.0) * (0.45 + modDepth * 0.35) * min(1.0, voice.envLevel.toDouble() + 0.15)
-                val body = sin(voice.phase + mod)
-                val second = 0.25 * sin(voice.phase * 2.0)
-                (body * 0.78 + second).toFloat()
-            }
-            InstrumentEngineType.ANALOG_SUB_BASS -> {
-                // Sub sine + warm soft-clipped sawtooth
-                val sub = sin(voice.phase * 0.5) * 0.65
-                val sawPos = ((voice.phase / (2.0 * PI)) % 1.0)
-                val saw = (2.0 * sawPos - 1.0) * (0.45 + modDepth * 0.25)
-                tanh((sub + saw) * 1.3).toFloat()
-            }
-            InstrumentEngineType.NOVA_POLY_PAD -> {
-                // Detuned dual oscillator lush pad
-                val detuneRatio = 1.0055 + modDepth * 0.008
-                voice.phase2 += (2.0 * PI * modulatedFreq * detuneRatio) / sampleRate
-                val s1 = sin(voice.phase)
-                val s2 = sin(voice.phase2)
-                val tri = (2.0 / PI) * kotlin.math.asin(sin(voice.phase * 0.5))
-                (s1 * 0.42 + s2 * 0.38 + tri * 0.30).toFloat()
-            }
-            InstrumentEngineType.PULSE_PLUCK -> {
-                val p = ((voice.phase / (2.0 * PI)) % 1.0)
-                val duty = (0.32 + modDepth * 0.16).coerceIn(0.15, 0.48)
-                val pulse = if (p < duty) 0.7 else -0.7
-                val warm = sin(voice.phase) * 0.45
-                val bright = (pulse * voice.envLevel + warm).toFloat()
-                bright * 0.75f
-            }
-            InstrumentEngineType.CRYSTAL_FM_BELL -> {
-                val modIndex = (2.4 + modDepth * 1.4) * voice.envLevel
-                val modulator = sin(voice.phase * 3.5) * modIndex
-                (sin(voice.phase + modulator) * 0.85 + 0.2 * sin(voice.phase * 2.0)).toFloat()
-            }
-            InstrumentEngineType.WAV_SAMPLER -> {
-                val sample = voice.sample
-                if (sample == null || sample.monoSamples.size < 2) {
-                    // Fallback sine if no WAV is loaded yet
-                    sin(voice.phase).toFloat() * 0.6f
-                } else {
-                    val pitchRatio = Math.pow(2.0, (voice.midiNote - 60) / 12.0) * pitchMultiplier
-                    val step = pitchRatio * (sample.sampleRate.toDouble() / sampleRate)
-                    val idx = voice.sampleIndex.toInt()
-                    if (idx >= sample.monoSamples.size - 1) {
-                        voice.envStage = EnvStage.DONE
-                        0f
-                    } else {
-                        val frac = (voice.sampleIndex - idx).toFloat()
-                        val s0 = sample.monoSamples[idx]
-                        val s1 = sample.monoSamples[idx + 1]
-                        voice.sampleIndex += step
-                        s0 + (s1 - s0) * frac
-                    }
-                }
-            }
-        }
+    companion object {
+        private const val UI_PUBLISH_INTERVAL_NS = 33_000_000L // ~30 fps
     }
 }

@@ -105,6 +105,39 @@ class ArrangementStateController(
         }
     }
 
+    fun setTrackVolume(trackId: String, volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        _state.update { st ->
+            st.copy(
+                tracks = st.tracks.map { t ->
+                    if (t.id == trackId) t.copy(volume = clamped) else t
+                }
+            )
+        }
+    }
+
+    fun setTrackGainDb(trackId: String, gainDb: Float) {
+        val clamped = gainDb.coerceIn(-24f, 12f)
+        _state.update { st ->
+            st.copy(
+                tracks = st.tracks.map { t ->
+                    if (t.id == trackId) t.copy(gainDb = clamped) else t
+                }
+            )
+        }
+    }
+
+    fun setTrackPan(trackId: String, pan: Float) {
+        val clamped = pan.coerceIn(-1f, 1f)
+        _state.update { st ->
+            st.copy(
+                tracks = st.tracks.map { t ->
+                    if (t.id == trackId) t.copy(pan = clamped) else t
+                }
+            )
+        }
+    }
+
     fun addClip(
         trackId: String? = null,
         name: String,

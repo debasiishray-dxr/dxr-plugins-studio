@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import studio.dxr.pluginstudio.model.MidiNoteUtils
 import studio.dxr.pluginstudio.model.VelocityMode
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
@@ -138,8 +139,14 @@ fun VirtualPianoKeyboard(
 
     val endOctave = baseOctave + clampedOctaves - 1
 
-    val outerPad = if (compactHeader) 4.dp else 8.dp
-    val cornerRadius = if (compactHeader) 10.dp else 14.dp
+    val screenConfig = LocalStudioScreenConfig.current
+    val outerPad = if (compactHeader || screenConfig.isCompactDensity) {
+        screenConfig.scaledDp(4f, minDp = 3f, maxDp = 8f)
+    } else {
+        screenConfig.scaledDp(7f, minDp = 4f, maxDp = 12f)
+    }
+    val cornerRadius = if (compactHeader || screenConfig.isUltraCompactDensity) 8.dp else 12.dp
+    val octaveBtnSize = screenConfig.scaledDp(28f, minDp = 24f, maxDp = 38f)
 
     Column(
         modifier = modifier
@@ -154,13 +161,13 @@ fun VirtualPianoKeyboard(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(bottom = if (compactHeader) 2.dp else 4.dp),
+                .padding(bottom = if (compactHeader || screenConfig.isCompactDensity) 2.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
             ) {
                 Text(
                     text = "C$baseOctave–B$endOctave",
@@ -184,7 +191,7 @@ fun VirtualPianoKeyboard(
                             text = "${clampedOctaves} OCT",
                             style = MaterialTheme.typography.labelSmall,
                             color = ElectricBlueBright,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)
                         )
                     }
                 }
@@ -212,7 +219,7 @@ fun VirtualPianoKeyboard(
                             text = if (velocityMode == VelocityMode.TOUCH_POSITION) "VEL:TOUCH" else "VEL:$fixedVelocity",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (velocityMode == VelocityMode.FIXED) VividVioletBright else StudioTextSecondary,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)
                         )
                     }
                 }
@@ -224,19 +231,20 @@ fun VirtualPianoKeyboard(
                         text = label,
                         style = MaterialTheme.typography.labelSmall,
                         color = VividVioletBright,
-                        modifier = Modifier.padding(end = 6.dp)
+                        modifier = Modifier.padding(end = 5.dp)
                     )
                 }
                 IconButton(
                     onClick = { onOctaveShift(-1) },
                     enabled = baseOctave > 1,
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(octaveBtnSize)
                         .testTag("keyboard_octave_down")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-                        contentDescription = "Octave down"
+                        contentDescription = "Octave down",
+                        modifier = Modifier.size(screenConfig.smallIconSize + 2.dp)
                     )
                 }
                 Text(
@@ -248,12 +256,13 @@ fun VirtualPianoKeyboard(
                     onClick = { onOctaveShift(1) },
                     enabled = (baseOctave + clampedOctaves) <= 7,
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(octaveBtnSize)
                         .testTag("keyboard_octave_up")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = "Octave up"
+                        contentDescription = "Octave up",
+                        modifier = Modifier.size(screenConfig.smallIconSize + 2.dp)
                     )
                 }
             }
@@ -264,14 +273,14 @@ fun VirtualPianoKeyboard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 4.dp),
+                    .padding(bottom = 3.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "FIXED VEL",
                     style = MaterialTheme.typography.labelSmall,
                     color = VividVioletBright,
-                    modifier = Modifier.width(66.dp)
+                    modifier = Modifier.width(screenConfig.scaledDp(62f, minDp = 48f, maxDp = 78f))
                 )
                 Slider(
                     value = fixedVelocity.toFloat(),
@@ -279,7 +288,7 @@ fun VirtualPianoKeyboard(
                     valueRange = 1f..127f,
                     modifier = Modifier
                         .weight(1f)
-                        .height(26.dp)
+                        .height(screenConfig.scaledDp(22f, minDp = 18f, maxDp = 30f))
                         .testTag("keyboard_fixed_velocity_slider"),
                     colors = SliderDefaults.colors(
                         thumbColor = VividVioletBright,
@@ -291,7 +300,7 @@ fun VirtualPianoKeyboard(
                     text = "$fixedVelocity",
                     style = MaterialTheme.typography.labelSmall,
                     color = ElectricBlueBright,
-                    modifier = Modifier.width(30.dp)
+                    modifier = Modifier.width(26.dp)
                 )
             }
         }

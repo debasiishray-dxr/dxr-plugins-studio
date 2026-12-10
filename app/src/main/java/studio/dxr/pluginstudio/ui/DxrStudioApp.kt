@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -115,6 +116,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     val engineState by viewModel.engineState.collectAsStateWithLifecycle()
     val mixerConfig by viewModel.mixerConfig.collectAsStateWithLifecycle()
     val mixerMeters by viewModel.mixerMeters.collectAsStateWithLifecycle()
+    val unifiedMixerMeters by viewModel.unifiedMixerMeters.collectAsStateWithLifecycle()
     val isExportingWav by viewModel.isExportingWav.collectAsStateWithLifecycle()
     val lastWavExportReport by viewModel.lastWavExportReport.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -368,7 +370,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = tab.label
+                                            contentDescription = tab.label,
+                                            modifier = Modifier.size(screenConfig.scaledDp(22f, minDp = 16f, maxDp = 26f))
                                         )
                                     },
                                     label = {
@@ -409,11 +412,13 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                                 Icon(
                                     imageVector = Icons.Filled.AspectRatio,
                                     contentDescription = "Screen Mode and UI Scaling",
-                                    tint = ElectricBlueBright
+                                    tint = ElectricBlueBright,
+                                    modifier = Modifier.size(screenConfig.iconSize)
                                 )
                             }
                         },
                         modifier = Modifier
+                            .width(screenConfig.navRailWidth)
                             .fillMaxHeight()
                             .windowInsetsPadding(WindowInsets(0))
                     ) {
@@ -431,15 +436,16 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = tab.label
+                                            contentDescription = tab.label,
+                                            modifier = Modifier.size(screenConfig.scaledDp(20f, minDp = 15f, maxDp = 24f))
                                         )
                                     },
-                                    label = if (!screenConfig.isCompactHeight) {
+                                    label = if (!screenConfig.isCompactHeight && !screenConfig.isUltraCompactDensity) {
                                         { Text(tab.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                                     } else {
                                         null
                                     },
-                                    alwaysShowLabel = !screenConfig.isCompactHeight,
+                                    alwaysShowLabel = !screenConfig.isCompactHeight && !screenConfig.isUltraCompactDensity,
                                     modifier = Modifier.testTag("nav_rail_${tab.destination.route}"),
                                     colors = NavigationRailItemDefaults.colors(
                                         selectedIconColor = ElectricBlueBright,
@@ -705,14 +711,14 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             activeInstrumentName = instrumentState.selectedInstrument.name,
                             activeSequenceName = midiState.projectName,
                             activeSequenceNoteCount = midiState.notes.size,
-                            activeSequenceBpm = midiState.bpm,
-                            isSequencePlaying = midiState.isPlaying,
+                            activeSequenceBpm = arrangementState.bpm,
+                            isSequencePlaying = arrangementPlaybackState.isPlaying || midiState.isPlaying,
                             playableWavs = playableWavs,
                             isExportingWav = isExportingWav,
                             lastExportReport = lastWavExportReport,
                             onBackClick = { currentDestination = previousNonMixerDestination },
                             onToggleAudioEngine = { viewModel.toggleAudioEngine() },
-                            onToggleSequencePlay = { viewModel.togglePlayback() },
+                            onToggleSequencePlay = { viewModel.toggleGlobalTransportPlayPause() },
                             onUpdateMixer = { viewModel.updateMixerConfig(it) },
                             onMasterVolumeChange = { viewModel.updateMasterVolume(it) },
                             onResetClipIndicators = { viewModel.resetMixerClipIndicators() },
@@ -725,7 +731,15 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                                 val base = wav.name.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9_-]"), "_")
                                 wavProcessedExportLauncher.launch("${base}_mixed.wav")
                             },
-                            onOpenScreenMode = { showScreenModeDialog = true }
+                            onOpenScreenMode = { showScreenModeDialog = true },
+                            unifiedMeters = unifiedMixerMeters,
+                            arrangementTracks = arrangementState.tracks,
+                            arrangementClips = arrangementState.clips,
+                            onTrackVolumeChange = { id, v -> viewModel.updateArrangementTrackVolume(id, v) },
+                            onTrackGainDbChange = { id, db -> viewModel.updateArrangementTrackGainDb(id, db) },
+                            onTrackPanChange = { id, pan -> viewModel.updateArrangementTrackPan(id, pan) },
+                            onToggleTrackMute = { id -> viewModel.toggleArrangementTrackMute(id) },
+                            onToggleTrackSolo = { id -> viewModel.toggleArrangementTrackSolo(id) }
                         )
 
                         AppDestination.SETTINGS -> SettingsScreen(

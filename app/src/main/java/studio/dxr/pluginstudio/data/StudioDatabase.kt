@@ -127,9 +127,10 @@ interface MidiProjectDao {
         MidiProjectEntity::class,
         ProjectEntity::class,
         AudioTrackEntity::class,
-        AudioClipEntity::class
+        AudioClipEntity::class,
+        ProjectMixerSettingsEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class StudioDatabase : RoomDatabase() {
@@ -139,6 +140,7 @@ abstract class StudioDatabase : RoomDatabase() {
     abstract fun projectDao(): ProjectDao
     abstract fun audioTrackDao(): AudioTrackDao
     abstract fun audioClipDao(): AudioClipDao
+    abstract fun projectMixerSettingsDao(): ProjectMixerSettingsDao
 
     companion object {
         @Volatile private var INSTANCE: StudioDatabase? = null
@@ -238,6 +240,48 @@ abstract class StudioDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Explicit non-destructive migration from schema v3 -> v4 (Phase 4.1 Unified Mixer).
+         * Adds per-track trim gain (`gainDb`) to `audio_tracks` and creates the
+         * `project_mixer_settings` table while preserving all existing projects, tracks, and clips.
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE audio_tracks ADD COLUMN gainDb REAL NOT NULL DEFAULT 0.0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `project_mixer_settings` (
+                        `projectId` TEXT NOT NULL,
+                        `midiVolume` REAL NOT NULL,
+                        `midiGainDb` REAL NOT NULL,
+                        `midiPan` REAL NOT NULL,
+                        `midiMuted` INTEGER NOT NULL,
+                        `midiSoloed` INTEGER NOT NULL,
+                        `metronomeVolume` REAL NOT NULL,
+                        `metronomeGainDb` REAL NOT NULL,
+                        `metronomePan` REAL NOT NULL,
+                        `metronomeMuted` INTEGER NOT NULL,
+                        `metronomeSoloed` INTEGER NOT NULL,
+                        `masterVolume` REAL NOT NULL,
+                        `masterGainDb` REAL NOT NULL,
+                        `masterPan` REAL NOT NULL,
+                        `masterMuted` INTEGER NOT NULL,
+                        `eqEnabled` INTEGER NOT NULL,
+                        `eqLowFreq` REAL NOT NULL,
+                        `eqLowGainDb` REAL NOT NULL,
+                        `eqMidFreq` REAL NOT NULL,
+                        `eqMidGainDb` REAL NOT NULL,
+                        `eqMidQ` REAL NOT NULL,
+                        `eqHighFreq` REAL NOT NULL,
+                        `eqHighGainDb` REAL NOT NULL,
+                        PRIMARY KEY(`projectId`),
+                        FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): StudioDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -245,7 +289,7 @@ abstract class StudioDatabase : RoomDatabase() {
                     StudioDatabase::class.java,
                     "dxr_plugin_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

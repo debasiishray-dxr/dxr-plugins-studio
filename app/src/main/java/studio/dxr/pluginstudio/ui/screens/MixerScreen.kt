@@ -28,8 +28,8 @@ import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,12 +56,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.Color
 import studio.dxr.pluginstudio.audio.AudioMixerConfig
 import studio.dxr.pluginstudio.audio.MixerChannelConfig
 import studio.dxr.pluginstudio.audio.MixerMeterSnapshot
 import studio.dxr.pluginstudio.audio.ParametricEqConfig
+import studio.dxr.pluginstudio.audio.UnifiedMixerMeterSnapshot
+import studio.dxr.pluginstudio.audio.UnifiedMixerSnapshot
 import studio.dxr.pluginstudio.audio.WavExportReport
 import studio.dxr.pluginstudio.data.PluginEntity
+import studio.dxr.pluginstudio.model.ArrangementClip
+import studio.dxr.pluginstudio.model.ArrangementTrack
+import studio.dxr.pluginstudio.model.ArrangementTrackColor
 import studio.dxr.pluginstudio.model.AudioEngineState
 import studio.dxr.pluginstudio.model.AudioEngineStatus
 import studio.dxr.pluginstudio.model.MidiNoteUtils
@@ -115,11 +121,29 @@ fun MixerScreen(
     onExportSequenceWavClick: () -> Unit,
     onExportProcessedWavClick: (PluginEntity) -> Unit,
     onOpenScreenMode: () -> Unit = {},
+    unifiedMeters: UnifiedMixerMeterSnapshot = UnifiedMixerMeterSnapshot(),
+    arrangementTracks: List<ArrangementTrack> = emptyList(),
+    arrangementClips: List<ArrangementClip> = emptyList(),
+    onTrackVolumeChange: (String, Float) -> Unit = { _, _ -> },
+    onTrackGainDbChange: (String, Float) -> Unit = { _, _ -> },
+    onTrackPanChange: (String, Float) -> Unit = { _, _ -> },
+    onToggleTrackMute: (String) -> Unit = {},
+    onToggleTrackSolo: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val screenConfig = LocalStudioScreenConfig.current
     val isEngineRunning = engineState.status == AudioEngineStatus.RUNNING
-    val anySoloActive = mixerConfig.instrumentChannel.soloed || mixerConfig.metronomeChannel.soloed
+    val anySoloActive = mixerConfig.instrumentChannel.soloed ||
+        mixerConfig.metronomeChannel.soloed ||
+        arrangementTracks.any { it.isSoloed }
+    val activeSoloCount = listOf(
+        mixerConfig.instrumentChannel.soloed,
+        mixerConfig.metronomeChannel.soloed
+    ).count { it } + arrangementTracks.count { it.isSoloed }
+
+    val clipCountByTrack = remember(arrangementClips) {
+        arrangementClips.groupingBy { it.trackId }.eachCount()
+    }
 
     var selectedWavId by remember(playableWavs) {
         mutableStateOf(playableWavs.firstOrNull()?.id)
@@ -128,21 +152,8 @@ fun MixerScreen(
         playableWavs.firstOrNull { it.id == selectedWavId } ?: playableWavs.firstOrNull()
     }
 
-    val unconnectedAuxChannel = remember {
-        MixerChannelConfig(
-            id = "ext_aux_bus",
-            name = "External Input / Plugin Aux",
-            volume = 0.75f,
-            gainDb = 0f,
-            balance = 0f,
-            muted = false,
-            soloed = false,
-            isConnectedToDsp = false
-        )
-    }
-
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val isWide = screenConfig.useMultiPanelLayout || maxWidth >= 820.dp
+        val isWide = screenConfig.useMultiPanelLayout || maxWidth >= 760.dp
 
         Column(modifier = Modifier.fillMaxSize()) {
             // Standalone Header when navigated to AppDestination.MIXER
@@ -152,10 +163,11 @@ fun MixerScreen(
                     color = StudioNavyDeep,
                     border = BorderStroke(1.dp, StudioBorderSubtle)
                 ) {
+                    val headerBtnSize = screenConfig.scaledDp(36f, minDp = 30f, maxDp = 46f)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -165,27 +177,30 @@ fun MixerScreen(
                         ) {
                             IconButton(
                                 onClick = onBackClick,
-                                modifier = Modifier.testTag("mixer_back_button")
+                                modifier = Modifier.size(headerBtnSize).testTag("mixer_back_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                     contentDescription = "Back",
-                                    tint = ElectricBlueBright
+                                    tint = ElectricBlueBright,
+                                    modifier = Modifier.size(screenConfig.iconSize)
                                 )
                             }
                             Icon(
                                 imageVector = Icons.Filled.Equalizer,
                                 contentDescription = null,
                                 tint = VividVioletBright,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(screenConfig.iconSize)
                             )
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(screenConfig.controlSpacing))
                             Column {
-                                Text("Audio Mixer", style = MaterialTheme.typography.titleMedium)
+                                Text("Unified Audio Mixer", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    text = "${engineState.sampleRate / 1000.0} kHz · Real-Time Stereo DSP",
+                                    text = "${engineState.sampleRate / 1000.0} kHz · MIDI + ${arrangementTracks.size} Audio Track${if (arrangementTracks.size == 1) "" else "s"} · 1 Shared AudioTrack",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = StudioTextSecondary
+                                    color = StudioTextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -208,7 +223,7 @@ fun MixerScreen(
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    text = if (isSequencePlaying) "Stop Seq" else "Play Seq",
+                                    text = if (isSequencePlaying) "Pause Mix" else "Play Mix",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = ElectricBlueBright
                                 )
@@ -305,7 +320,7 @@ fun MixerScreen(
                     )
                 }
 
-                // 3. Active Bus Channel Strips (Instrument, Metronome) + Unconnected Aux Strip
+                // 3. MIDI & Click Bus Channel Strips (Unified Mixer)
                 item(key = "mixer_channels_header") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -313,13 +328,13 @@ fun MixerScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "MIXER BUS CHANNELS",
+                            text = "MIDI & CLICK CHANNELS",
                             style = MaterialTheme.typography.labelMedium,
                             color = ElectricBlueBright
                         )
                         if (anySoloActive) {
                             Text(
-                                text = "SOLO ACTIVE",
+                                text = "SOLO ACTIVE ($activeSoloCount)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = VividVioletBright
                             )
@@ -327,14 +342,20 @@ fun MixerScreen(
                     }
                 }
 
-                item(key = "mixer_channel_strips") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item(key = "mixer_midi_click_strips") {
+                    val midiMeter = unifiedMeters.channelMeters[UnifiedMixerSnapshot.CHANNEL_ID_MIDI]
+                    val metroMeter = unifiedMeters.channelMeters[UnifiedMixerSnapshot.CHANNEL_ID_METRONOME]
+
+                    val midiStrip: @Composable (Modifier) -> Unit = { mod ->
                         MixerChannelStripCard(
                             channel = mixerConfig.instrumentChannel,
-                            peakLevel = meters.instrumentPeak,
+                            peakLevel = midiMeter?.peakLeft ?: meters.instrumentPeak,
+                            peakRightLevel = midiMeter?.peakRight ?: meters.instrumentPeak,
                             anySoloActive = anySoloActive,
                             isEngineRunning = isEngineRunning,
-                            subtitle = "Active Synth / Sampler · $activeInstrumentName",
+                            subtitle = "MIDI Synth / Sampler · $activeInstrumentName ($activeSequenceNoteCount notes)",
+                            sourceBadge = "MIDI",
+                            accentColor = ElectricBlueBright,
                             onVolumeChange = { v ->
                                 onUpdateMixer { it.copy(instrumentChannel = it.instrumentChannel.copy(volume = v)) }
                             },
@@ -349,15 +370,21 @@ fun MixerScreen(
                             },
                             onToggleSolo = {
                                 onUpdateMixer { it.copy(instrumentChannel = it.instrumentChannel.copy(soloed = !it.instrumentChannel.soloed)) }
-                            }
+                            },
+                            modifier = mod
                         )
+                    }
 
+                    val metroStrip: @Composable (Modifier) -> Unit = { mod ->
                         MixerChannelStripCard(
                             channel = mixerConfig.metronomeChannel,
-                            peakLevel = meters.metronomePeak,
+                            peakLevel = metroMeter?.peakLeft ?: meters.metronomePeak,
+                            peakRightLevel = metroMeter?.peakRight ?: meters.metronomePeak,
                             anySoloActive = anySoloActive,
                             isEngineRunning = isEngineRunning,
-                            subtitle = "Sequencer Click Track · MIDI Studio",
+                            subtitle = "Unified Transport Click · $activeSequenceBpm BPM",
+                            sourceBadge = "CLICK",
+                            accentColor = VividVioletBright,
                             onVolumeChange = { v ->
                                 onUpdateMixer { it.copy(metronomeChannel = it.metronomeChannel.copy(volume = v)) }
                             },
@@ -372,21 +399,97 @@ fun MixerScreen(
                             },
                             onToggleSolo = {
                                 onUpdateMixer { it.copy(metronomeChannel = it.metronomeChannel.copy(soloed = !it.metronomeChannel.soloed)) }
-                            }
+                            },
+                            modifier = mod
                         )
+                    }
 
-                        // Clearly distinguished unconnected hardware/plugin aux channel
-                        MixerChannelStripCard(
-                            channel = unconnectedAuxChannel,
-                            peakLevel = 0f,
-                            anySoloActive = false,
-                            isEngineRunning = false,
-                            subtitle = "Not connected to live audio input or plugin host",
-                            onVolumeChange = {},
-                            onGainDbChange = {},
-                            onBalanceChange = {},
-                            onToggleMute = {},
-                            onToggleSolo = {}
+                    if (isWide) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
+                        ) {
+                            midiStrip(Modifier.weight(1f))
+                            metroStrip(Modifier.weight(1f))
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)) {
+                            midiStrip(Modifier)
+                            metroStrip(Modifier)
+                        }
+                    }
+                }
+
+                // 4. Dynamic Arrangement Audio Track Channels (Live Multi-Track WAV Mixer)
+                item(key = "mixer_audio_tracks_header") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "ARRANGEMENT AUDIO TRACKS (${arrangementTracks.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VividVioletBright
+                        )
+                        Text(
+                            text = "${arrangementClips.size} WAV clip${if (arrangementClips.size == 1) "" else "s"} routed to Master",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextSecondary
+                        )
+                    }
+                }
+
+                if (arrangementTracks.isEmpty()) {
+                    item(key = "mixer_audio_tracks_empty") {
+                        StudioPanel(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "Add tracks and import WAV clips in the Arrangement timeline to mix audio tracks here alongside MIDI.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StudioTextSecondary
+                            )
+                        }
+                    }
+                } else if (isWide) {
+                    val trackPairs = arrangementTracks.chunked(2)
+                    items(trackPairs, key = { pair -> pair.joinToString("_") { it.id } }) { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
+                        ) {
+                            pair.forEach { track ->
+                                ArrangementTrackMixerStrip(
+                                    track = track,
+                                    clipCount = clipCountByTrack[track.id] ?: 0,
+                                    meter = unifiedMeters.channelMeters[track.id],
+                                    anySoloActive = anySoloActive,
+                                    isEngineRunning = isEngineRunning,
+                                    onVolumeChange = { v -> onTrackVolumeChange(track.id, v) },
+                                    onGainDbChange = { db -> onTrackGainDbChange(track.id, db) },
+                                    onPanChange = { p -> onTrackPanChange(track.id, p) },
+                                    onToggleMute = { onToggleTrackMute(track.id) },
+                                    onToggleSolo = { onToggleTrackSolo(track.id) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (pair.size == 1) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                } else {
+                    items(arrangementTracks, key = { it.id }) { track ->
+                        ArrangementTrackMixerStrip(
+                            track = track,
+                            clipCount = clipCountByTrack[track.id] ?: 0,
+                            meter = unifiedMeters.channelMeters[track.id],
+                            anySoloActive = anySoloActive,
+                            isEngineRunning = isEngineRunning,
+                            onVolumeChange = { v -> onTrackVolumeChange(track.id, v) },
+                            onGainDbChange = { db -> onTrackGainDbChange(track.id, db) },
+                            onPanChange = { p -> onTrackPanChange(track.id, p) },
+                            onToggleMute = { onToggleTrackMute(track.id) },
+                            onToggleSolo = { onToggleTrackSolo(track.id) }
                         )
                     }
                 }
@@ -427,6 +530,7 @@ private fun MasterBusControlCard(
     onToggleMasterMute: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     StudioPanel(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -439,7 +543,7 @@ private fun MasterBusControlCard(
                 color = VividVioletBright
             )
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 ModuleLinkBadge(
@@ -447,10 +551,10 @@ private fun MasterBusControlCard(
                 )
                 Surface(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable(onClick = onToggleMasterMute)
                         .testTag("mixer_master_mute_button"),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(7.dp),
                     color = if (config.masterMuted) StatusUnsupportedBg else StudioNavyContainer,
                     border = BorderStroke(
                         1.dp,
@@ -458,15 +562,15 @@ private fun MasterBusControlCard(
                     )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Icon(
-                            imageVector = if (config.masterMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                            imageVector = if (config.masterMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                             contentDescription = "Master mute",
                             tint = if (config.masterMuted) StatusUnsupported else ElectricBlueBright,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(screenConfig.smallIconSize)
                         )
                         Text(
                             text = if (config.masterMuted) "MUTED" else "MUTE",
@@ -478,7 +582,7 @@ private fun MasterBusControlCard(
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(screenConfig.controlSpacing))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -494,7 +598,7 @@ private fun MasterBusControlCard(
                 accentColor = ElectricBlueBright,
                 onValueChange = onMasterVolumeChange,
                 enabled = true,
-                knobSize = 58.dp,
+                knobSize = screenConfig.mixerMasterKnobSize,
                 testTag = "mixer_master_volume_knob"
             )
             StudioRotaryKnob(
@@ -507,7 +611,7 @@ private fun MasterBusControlCard(
                 onValueChange = onMasterGainDbChange,
                 bipolar = true,
                 enabled = true,
-                knobSize = 58.dp,
+                knobSize = screenConfig.mixerMasterKnobSize,
                 testTag = "mixer_master_gain_knob"
             )
             val balText = when {
@@ -525,7 +629,7 @@ private fun MasterBusControlCard(
                 onValueChange = onMasterBalanceChange,
                 bipolar = true,
                 enabled = true,
-                knobSize = 58.dp,
+                knobSize = screenConfig.mixerMasterKnobSize,
                 testTag = "mixer_master_balance_knob"
             )
         }
@@ -546,6 +650,7 @@ private fun ParametricEqCard(
     isEngineRunning: Boolean,
     onUpdateEq: ((ParametricEqConfig) -> ParametricEqConfig) -> Unit
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     StudioPanel(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -571,14 +676,14 @@ private fun ParametricEqCard(
                 IconButton(
                     onClick = { onUpdateEq { ParametricEqConfig(enabled = it.enabled) } },
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(screenConfig.scaledDp(34f, minDp = 28f, maxDp = 42f))
                         .testTag("mixer_eq_reset_button")
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
                         contentDescription = "Reset EQ flat",
                         tint = StudioTextSecondary,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(screenConfig.iconSize)
                     )
                 }
                 Switch(
@@ -593,9 +698,9 @@ private fun ParametricEqCard(
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(screenConfig.controlSpacing))
         ParametricEqResponseCanvas(config = eq, sampleRate = sampleRate)
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(screenConfig.controlSpacing + 2.dp))
 
         // 3 Band Controls: Low, Mid (with Q), High
         Row(
@@ -612,7 +717,7 @@ private fun ParametricEqCard(
                 onValueChange = { g -> onUpdateEq { it.copy(lowBand = it.lowBand.copy(gainDb = g)) } },
                 bipolar = true,
                 enabled = eq.enabled && isEngineRunning,
-                knobSize = 48.dp,
+                knobSize = screenConfig.mixerCompactKnobSize,
                 testTag = "mixer_eq_low_gain"
             )
             StudioRotaryKnob(
@@ -625,7 +730,7 @@ private fun ParametricEqCard(
                 onValueChange = { g -> onUpdateEq { it.copy(midBand = it.midBand.copy(gainDb = g)) } },
                 bipolar = true,
                 enabled = eq.enabled && isEngineRunning,
-                knobSize = 48.dp,
+                knobSize = screenConfig.mixerCompactKnobSize,
                 testTag = "mixer_eq_mid_gain"
             )
             StudioRotaryKnob(
@@ -637,7 +742,7 @@ private fun ParametricEqCard(
                 accentColor = VividViolet,
                 onValueChange = { q -> onUpdateEq { it.copy(midBand = it.midBand.copy(q = q)) } },
                 enabled = eq.enabled && isEngineRunning,
-                knobSize = 48.dp,
+                knobSize = screenConfig.mixerCompactKnobSize,
                 testTag = "mixer_eq_mid_q"
             )
             StudioRotaryKnob(
@@ -650,7 +755,7 @@ private fun ParametricEqCard(
                 onValueChange = { g -> onUpdateEq { it.copy(highBand = it.highBand.copy(gainDb = g)) } },
                 bipolar = true,
                 enabled = eq.enabled && isEngineRunning,
-                knobSize = 48.dp,
+                knobSize = screenConfig.mixerCompactKnobSize,
                 testTag = "mixer_eq_high_gain"
             )
         }
@@ -693,6 +798,7 @@ private fun EqFreqSliderRow(
     accent: androidx.compose.ui.graphics.Color,
     onChange: (Float) -> Unit
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     val freqLabel = if (freqHz >= 1000f) {
         String.format(Locale.US, "%.1f kHz", freqHz / 1000f)
     } else {
@@ -706,14 +812,16 @@ private fun EqFreqSliderRow(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = StudioTextSecondary,
-            modifier = Modifier.width(66.dp)
+            modifier = Modifier.width(screenConfig.scaledDp(60f, minDp = 46f, maxDp = 76f))
         )
         Slider(
             value = freqHz,
             onValueChange = onChange,
             valueRange = range,
             enabled = enabled,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .height(screenConfig.scaledDp(28f, minDp = 22f, maxDp = 38f)),
             colors = SliderDefaults.colors(
                 thumbColor = accent,
                 activeTrackColor = accent,
@@ -724,7 +832,7 @@ private fun EqFreqSliderRow(
             text = freqLabel,
             style = MaterialTheme.typography.labelSmall,
             color = if (enabled) accent else StudioTextMuted,
-            modifier = Modifier.width(58.dp),
+            modifier = Modifier.width(screenConfig.scaledDp(52f, minDp = 42f, maxDp = 66f)),
             maxLines = 1
         )
     }
@@ -951,4 +1059,62 @@ private fun UnconnectedPipelineRow(title: String, detail: String) {
             Text(text = detail, style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
         }
     }
+}
+
+@Composable
+private fun ArrangementTrackMixerStrip(
+    track: ArrangementTrack,
+    clipCount: Int,
+    meter: studio.dxr.pluginstudio.audio.UnifiedChannelMeter?,
+    anySoloActive: Boolean,
+    isEngineRunning: Boolean,
+    onVolumeChange: (Float) -> Unit,
+    onGainDbChange: (Float) -> Unit,
+    onPanChange: (Float) -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSolo: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = remember(track.color) { arrangementTrackAccentColor(track.color) }
+    val channelConfig = remember(track) {
+        MixerChannelConfig(
+            id = track.id,
+            name = "${track.number}. ${track.name}",
+            volume = track.volume,
+            gainDb = track.gainDb,
+            balance = track.pan,
+            muted = track.isMuted,
+            soloed = track.isSoloed,
+            isConnectedToDsp = true
+        )
+    }
+    MixerChannelStripCard(
+        channel = channelConfig,
+        peakLevel = meter?.peakLeft ?: 0f,
+        peakRightLevel = meter?.peakRight ?: 0f,
+        anySoloActive = anySoloActive,
+        isEngineRunning = isEngineRunning,
+        subtitle = if (clipCount == 0) {
+            "Audio Track · No clips placed · Master Bus"
+        } else {
+            "Audio Track · $clipCount WAV clip${if (clipCount == 1) "" else "s"} · Master Bus"
+        },
+        sourceBadge = "AUDIO",
+        accentColor = accent,
+        onVolumeChange = onVolumeChange,
+        onGainDbChange = onGainDbChange,
+        onBalanceChange = onPanChange,
+        onToggleMute = onToggleMute,
+        onToggleSolo = onToggleSolo,
+        modifier = modifier
+    )
+}
+
+private fun arrangementTrackAccentColor(color: ArrangementTrackColor): Color = when (color) {
+    ArrangementTrackColor.ELECTRIC_BLUE -> ElectricBlueBright
+    ArrangementTrackColor.VIVID_VIOLET -> VividVioletBright
+    ArrangementTrackColor.CYAN -> Color(0xFF22D3EE)
+    ArrangementTrackColor.EMERALD -> Color(0xFF34D399)
+    ArrangementTrackColor.AMBER -> Color(0xFFFBBF24)
+    ArrangementTrackColor.ROSE -> Color(0xFFFB7185)
 }

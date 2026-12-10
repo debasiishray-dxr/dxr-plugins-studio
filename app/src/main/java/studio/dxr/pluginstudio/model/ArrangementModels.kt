@@ -24,8 +24,8 @@ enum class ArrangementTrackColor(val label: String) {
 }
 
 /**
- * Arrangement track model with stable identity.
- * Strictly UI/arrangement state in Phase 3.1; ready for future multi-track audio routing.
+ * Arrangement track model with stable identity and per-track mixer channel controls
+ * (volume fader, trim gain dB, stereo pan, mute, and solo).
  */
 data class ArrangementTrack(
     val id: String,
@@ -33,6 +33,9 @@ data class ArrangementTrack(
     val name: String,
     val isMuted: Boolean = false,
     val isSoloed: Boolean = false,
+    val volume: Float = 1.0f,
+    val gainDb: Float = 0f,
+    val pan: Float = 0f,
     val color: ArrangementTrackColor = ArrangementTrackColor.ELECTRIC_BLUE
 )
 

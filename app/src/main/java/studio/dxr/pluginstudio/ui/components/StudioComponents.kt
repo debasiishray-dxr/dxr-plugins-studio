@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import studio.dxr.pluginstudio.model.AdsrParameters
 import studio.dxr.pluginstudio.model.AudioEngineStatus
 import studio.dxr.pluginstudio.model.CompatibilityStatus
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.StatusSupported
@@ -57,6 +58,7 @@ fun StudioPanel(
     borderColor: Color = StudioBorderSubtle,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.medium,
@@ -65,7 +67,7 @@ fun StudioPanel(
         tonalElevation = 2.dp
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(screenConfig.panelPadding),
             content = content
         )
     }
@@ -73,6 +75,7 @@ fun StudioPanel(
 
 @Composable
 fun CompatibilityBadge(status: CompatibilityStatus, modifier: Modifier = Modifier) {
+    val screenConfig = LocalStudioScreenConfig.current
     val (bg, fg) = when (status) {
         CompatibilityStatus.SUPPORTED -> StatusSupportedBg to StatusSupported
         CompatibilityStatus.RECOGNIZED -> StatusUnverifiedBg to StatusUnverified
@@ -81,29 +84,34 @@ fun CompatibilityBadge(status: CompatibilityStatus, modifier: Modifier = Modifie
     }
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(6.dp))
             .background(bg)
-            .border(1.dp, fg.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .border(1.dp, fg.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+            .padding(
+                horizontal = screenConfig.chipHorizontalPadding,
+                vertical = screenConfig.chipVerticalPadding
+            ),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(6.dp)
+                .size(screenConfig.scaledDp(6f, minDp = 4f, maxDp = 8f))
                 .clip(CircleShape)
                 .background(fg)
         )
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(screenConfig.scaledDp(5f, minDp = 3f, maxDp = 8f)))
         Text(
             text = status.label.uppercase(),
             style = MaterialTheme.typography.labelSmall,
-            color = fg
+            color = fg,
+            maxLines = 1
         )
     }
 }
 
 @Composable
 fun EngineStatusPill(status: AudioEngineStatus, modifier: Modifier = Modifier) {
+    val screenConfig = LocalStudioScreenConfig.current
     val (bg, fg) = when (status) {
         AudioEngineStatus.RUNNING -> StatusSupportedBg to StatusSupported
         AudioEngineStatus.STANDBY, AudioEngineStatus.PAUSED -> StatusUnverifiedBg to StatusUnverified
@@ -114,20 +122,24 @@ fun EngineStatusPill(status: AudioEngineStatus, modifier: Modifier = Modifier) {
             .clip(RoundedCornerShape(50))
             .background(bg)
             .border(1.dp, fg.copy(alpha = 0.4f), RoundedCornerShape(50))
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .padding(
+                horizontal = screenConfig.chipHorizontalPadding + 1.dp,
+                vertical = screenConfig.chipVerticalPadding
+            ),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(7.dp)
+                .size(screenConfig.scaledDp(6.5f, minDp = 4.5f, maxDp = 9f))
                 .clip(CircleShape)
                 .background(fg)
         )
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(screenConfig.scaledDp(5f, minDp = 3f, maxDp = 8f)))
         Text(
             text = status.displayName.uppercase(),
             style = MaterialTheme.typography.labelSmall,
-            color = fg
+            color = fg,
+            maxLines = 1
         )
     }
 }
@@ -193,14 +205,15 @@ fun AdsrEnvelopeVisualizer(
     adsr: AdsrParameters,
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(74.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .height(screenConfig.scaledDp(68f, minDp = 42f, maxDp = 96f))
+            .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(10.dp))
-            .padding(10.dp)
+            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(8.dp))
+            .padding(screenConfig.scaledDp(8f, minDp = 5f, maxDp = 12f))
     ) {
         val w = size.width
         val h = size.height

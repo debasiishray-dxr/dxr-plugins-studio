@@ -3,6 +3,11 @@ package studio.dxr.pluginstudio.data
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import studio.dxr.pluginstudio.audio.AudioMixerConfig
+import studio.dxr.pluginstudio.audio.BiquadFilterType
+import studio.dxr.pluginstudio.audio.EqBandConfig
+import studio.dxr.pluginstudio.audio.MixerChannelConfig
+import studio.dxr.pluginstudio.audio.ParametricEqConfig
 import studio.dxr.pluginstudio.model.ArrangementClip
 import studio.dxr.pluginstudio.model.ArrangementSnapMode
 import studio.dxr.pluginstudio.model.ArrangementState
@@ -13,6 +18,11 @@ import studio.dxr.pluginstudio.model.ArrangementViewport
 import studio.dxr.pluginstudio.playback.GlobalTransportMath
 import java.util.UUID
 import kotlin.math.ceil
+
+data class LoadedProjectBundle(
+    val arrangementState: ArrangementState,
+    val mixerConfig: AudioMixerConfig?
+)
 
 enum class ProjectSaveStatus {
     IDLE,
@@ -45,10 +55,93 @@ object ProjectPersistenceMapper {
         return "$uri|${clip.durationMs}|${clip.sampleRate ?: 0}|${clip.channels ?: 0}|${clip.bitDepth ?: 0}"
     }
 
+    fun toMixerSettingsEntity(
+        projectId: String,
+        config: AudioMixerConfig
+    ): ProjectMixerSettingsEntity {
+        return ProjectMixerSettingsEntity(
+            projectId = projectId,
+            midiVolume = config.instrumentChannel.volume.coerceIn(0f, 1f),
+            midiGainDb = config.instrumentChannel.gainDb.coerceIn(-24f, 12f),
+            midiPan = config.instrumentChannel.balance.coerceIn(-1f, 1f),
+            midiMuted = config.instrumentChannel.muted,
+            midiSoloed = config.instrumentChannel.soloed,
+            metronomeVolume = config.metronomeChannel.volume.coerceIn(0f, 1f),
+            metronomeGainDb = config.metronomeChannel.gainDb.coerceIn(-24f, 12f),
+            metronomePan = config.metronomeChannel.balance.coerceIn(-1f, 1f),
+            metronomeMuted = config.metronomeChannel.muted,
+            metronomeSoloed = config.metronomeChannel.soloed,
+            masterVolume = config.masterVolume.coerceIn(0f, 1f),
+            masterGainDb = config.masterGainDb.coerceIn(-18f, 18f),
+            masterPan = config.masterBalance.coerceIn(-1f, 1f),
+            masterMuted = config.masterMuted,
+            eqEnabled = config.eq.enabled,
+            eqLowFreq = config.eq.lowBand.frequencyHz.coerceIn(30f, 400f),
+            eqLowGainDb = config.eq.lowBand.gainDb.coerceIn(-15f, 15f),
+            eqMidFreq = config.eq.midBand.frequencyHz.coerceIn(250f, 6000f),
+            eqMidGainDb = config.eq.midBand.gainDb.coerceIn(-15f, 15f),
+            eqMidQ = config.eq.midBand.q.coerceIn(0.4f, 5.0f),
+            eqHighFreq = config.eq.highBand.frequencyHz.coerceIn(2000f, 16000f),
+            eqHighGainDb = config.eq.highBand.gainDb.coerceIn(-15f, 15f)
+        )
+    }
+
+    fun toMixerConfig(entity: ProjectMixerSettingsEntity?): AudioMixerConfig {
+        if (entity == null) return AudioMixerConfig()
+        return AudioMixerConfig(
+            instrumentChannel = MixerChannelConfig(
+                id = "inst_bus",
+                name = "Instrument",
+                volume = entity.midiVolume.coerceIn(0f, 1f),
+                gainDb = entity.midiGainDb.coerceIn(-24f, 12f),
+                balance = entity.midiPan.coerceIn(-1f, 1f),
+                muted = entity.midiMuted,
+                soloed = entity.midiSoloed,
+                isConnectedToDsp = true
+            ),
+            metronomeChannel = MixerChannelConfig(
+                id = "metro_bus",
+                name = "Metronome",
+                volume = entity.metronomeVolume.coerceIn(0f, 1f),
+                gainDb = entity.metronomeGainDb.coerceIn(-24f, 12f),
+                balance = entity.metronomePan.coerceIn(-1f, 1f),
+                muted = entity.metronomeMuted,
+                soloed = entity.metronomeSoloed,
+                isConnectedToDsp = true
+            ),
+            masterVolume = entity.masterVolume.coerceIn(0f, 1f),
+            masterGainDb = entity.masterGainDb.coerceIn(-18f, 18f),
+            masterBalance = entity.masterPan.coerceIn(-1f, 1f),
+            masterMuted = entity.masterMuted,
+            eq = ParametricEqConfig(
+                enabled = entity.eqEnabled,
+                lowBand = EqBandConfig(
+                    type = BiquadFilterType.LOW_SHELF,
+                    frequencyHz = entity.eqLowFreq.coerceIn(30f, 400f),
+                    gainDb = entity.eqLowGainDb.coerceIn(-15f, 15f),
+                    q = 0.707f
+                ),
+                midBand = EqBandConfig(
+                    type = BiquadFilterType.PEAKING,
+                    frequencyHz = entity.eqMidFreq.coerceIn(250f, 6000f),
+                    gainDb = entity.eqMidGainDb.coerceIn(-15f, 15f),
+                    q = entity.eqMidQ.coerceIn(0.4f, 5.0f)
+                ),
+                highBand = EqBandConfig(
+                    type = BiquadFilterType.HIGH_SHELF,
+                    frequencyHz = entity.eqHighFreq.coerceIn(2000f, 16000f),
+                    gainDb = entity.eqHighGainDb.coerceIn(-15f, 15f),
+                    q = 0.707f
+                )
+            )
+        )
+    }
+
     fun toEntities(
         state: ArrangementState,
         sampleRate: Int = 44_100,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        mixerConfig: AudioMixerConfig? = null
     ): ProjectWithArrangement {
         val resolvedProjectId = state.projectId?.takeIf { it.isNotBlank() }
             ?: "proj_${UUID.randomUUID()}"
@@ -85,8 +178,9 @@ object ProjectPersistenceMapper {
                 trackOrder = index,
                 isMuted = track.isMuted,
                 isSoloed = track.isSoloed,
-                volume = 1.0f,
-                pan = 0.0f,
+                volume = track.volume.coerceIn(0f, 1f),
+                gainDb = track.gainDb.coerceIn(-24f, 12f),
+                pan = track.pan.coerceIn(-1f, 1f),
                 colorName = track.color.name
             )
         }
@@ -133,10 +227,13 @@ object ProjectPersistenceMapper {
             schemaVersion = ProjectEntity.CURRENT_PROJECT_SCHEMA_VERSION
         )
 
+        val mixerSettingsEntity = mixerConfig?.let { toMixerSettingsEntity(resolvedProjectId, it) }
+
         return ProjectWithArrangement(
             project = projectEntity,
             tracks = trackEntities,
-            clips = clipEntities
+            clips = clipEntities,
+            mixerSettings = mixerSettingsEntity
         )
     }
 
@@ -157,6 +254,9 @@ object ProjectPersistenceMapper {
                     name = entity.name,
                     isMuted = entity.isMuted,
                     isSoloed = entity.isSoloed,
+                    volume = entity.volume.coerceIn(0f, 1f),
+                    gainDb = entity.gainDb.coerceIn(-24f, 12f),
+                    pan = entity.pan.coerceIn(-1f, 1f),
                     color = color
                 )
             }
@@ -288,7 +388,8 @@ object ProjectPersistenceMapper {
         return ProjectWithArrangement(
             project = duplicatedProject,
             tracks = duplicatedTracks,
-            clips = duplicatedClips
+            clips = duplicatedClips,
+            mixerSettings = source.mixerSettings?.copy(projectId = newProjectId)
         )
     }
 
@@ -358,6 +459,7 @@ class ProjectRepository(
     private val projectDao: ProjectDao = database.projectDao()
     private val trackDao: AudioTrackDao = database.audioTrackDao()
     private val clipDao: AudioClipDao = database.audioClipDao()
+    private val mixerSettingsDao: ProjectMixerSettingsDao = database.projectMixerSettingsDao()
 
     val projectSummaries: Flow<List<ProjectSummaryRow>> = projectDao.observeProjectSummaries()
 
@@ -383,7 +485,11 @@ class ProjectRepository(
             projectDao.saveFullProjectTransaction(
                 project = bundle.project,
                 tracks = bundle.tracks,
-                clips = bundle.clips
+                clips = bundle.clips,
+                mixerSettings = ProjectPersistenceMapper.toMixerSettingsEntity(
+                    bundle.project.id,
+                    AudioMixerConfig()
+                )
             )
             ProjectPersistenceMapper.toArrangementState(bundle)
         }
@@ -391,17 +497,20 @@ class ProjectRepository(
 
     suspend fun saveArrangementProject(
         state: ArrangementState,
-        sampleRate: Int = 44_100
+        sampleRate: Int = 44_100,
+        mixerConfig: AudioMixerConfig? = null
     ): Result<ArrangementState> = withContext(Dispatchers.IO) {
         runCatching {
             val bundle = ProjectPersistenceMapper.toEntities(
                 state = state,
-                sampleRate = sampleRate
+                sampleRate = sampleRate,
+                mixerConfig = mixerConfig
             )
             projectDao.saveFullProjectTransaction(
                 project = bundle.project,
                 tracks = bundle.tracks,
-                clips = bundle.clips
+                clips = bundle.clips,
+                mixerSettings = bundle.mixerSettings
             )
             state.copy(
                 projectId = bundle.project.id,
@@ -412,31 +521,55 @@ class ProjectRepository(
         }
     }
 
-    suspend fun loadProject(projectId: String): Result<ArrangementState> = withContext(Dispatchers.IO) {
-        runCatching {
-            val project = projectDao.getProjectById(projectId)
-                ?: throw IllegalStateException("Project not found in database.")
-            val tracks = trackDao.getTracksForProject(projectId)
-            val clips = clipDao.getClipsForProject(projectId)
-            ProjectPersistenceMapper.toArrangementState(
-                ProjectWithArrangement(project = project, tracks = tracks, clips = clips)
-            )
-        }
-    }
+    suspend fun loadProject(projectId: String): Result<ArrangementState> =
+        loadProjectWithMixer(projectId).map { it.arrangementState }
 
-    suspend fun loadLastOrMostRecentProject(preferredProjectId: String?): Result<ArrangementState?> =
+    suspend fun loadProjectWithMixer(projectId: String): Result<LoadedProjectBundle> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val targetProject = preferredProjectId?.let { projectDao.getProjectById(it) }
-                    ?: projectDao.getMostRecentProject()
-                    ?: return@runCatching null
-                val tracks = trackDao.getTracksForProject(targetProject.id)
-                val clips = clipDao.getClipsForProject(targetProject.id)
-                ProjectPersistenceMapper.toArrangementState(
-                    ProjectWithArrangement(project = targetProject, tracks = tracks, clips = clips)
+                val project = projectDao.getProjectById(projectId)
+                    ?: throw IllegalStateException("Project not found in database.")
+                val tracks = trackDao.getTracksForProject(projectId)
+                val clips = clipDao.getClipsForProject(projectId)
+                val mixerEntity = mixerSettingsDao.getForProject(projectId)
+                val bundle = ProjectWithArrangement(
+                    project = project,
+                    tracks = tracks,
+                    clips = clips,
+                    mixerSettings = mixerEntity
+                )
+                LoadedProjectBundle(
+                    arrangementState = ProjectPersistenceMapper.toArrangementState(bundle),
+                    mixerConfig = mixerEntity?.let { ProjectPersistenceMapper.toMixerConfig(it) }
                 )
             }
         }
+
+    suspend fun loadLastOrMostRecentProject(preferredProjectId: String?): Result<ArrangementState?> =
+        loadLastOrMostRecentProjectWithMixer(preferredProjectId).map { it?.arrangementState }
+
+    suspend fun loadLastOrMostRecentProjectWithMixer(
+        preferredProjectId: String?
+    ): Result<LoadedProjectBundle?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targetProject = preferredProjectId?.let { projectDao.getProjectById(it) }
+                ?: projectDao.getMostRecentProject()
+                ?: return@runCatching null
+            val tracks = trackDao.getTracksForProject(targetProject.id)
+            val clips = clipDao.getClipsForProject(targetProject.id)
+            val mixerEntity = mixerSettingsDao.getForProject(targetProject.id)
+            val bundle = ProjectWithArrangement(
+                project = targetProject,
+                tracks = tracks,
+                clips = clips,
+                mixerSettings = mixerEntity
+            )
+            LoadedProjectBundle(
+                arrangementState = ProjectPersistenceMapper.toArrangementState(bundle),
+                mixerConfig = mixerEntity?.let { ProjectPersistenceMapper.toMixerConfig(it) }
+            )
+        }
+    }
 
     suspend fun renameProject(projectId: String, newName: String): Result<Long> =
         withContext(Dispatchers.IO) {
@@ -459,14 +592,16 @@ class ProjectRepository(
                 ?: throw IllegalStateException("Source project not found.")
             val sourceTracks = trackDao.getTracksForProject(sourceProjectId)
             val sourceClips = clipDao.getClipsForProject(sourceProjectId)
+            val sourceMixer = mixerSettingsDao.getForProject(sourceProjectId)
             val copyBundle = ProjectPersistenceMapper.duplicateProjectBundle(
-                source = ProjectWithArrangement(sourceProject, sourceTracks, sourceClips),
+                source = ProjectWithArrangement(sourceProject, sourceTracks, sourceClips, sourceMixer),
                 newName = customName
             )
             projectDao.saveFullProjectTransaction(
                 project = copyBundle.project,
                 tracks = copyBundle.tracks,
-                clips = copyBundle.clips
+                clips = copyBundle.clips,
+                mixerSettings = copyBundle.mixerSettings
             )
             copyBundle.project
         }

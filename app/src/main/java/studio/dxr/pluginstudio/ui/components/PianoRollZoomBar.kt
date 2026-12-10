@@ -66,7 +66,8 @@ fun PianoRollZoomBar(
 ) {
     val barsCount = (stepCount / 16).coerceAtLeast(1)
     val screenConfig = LocalStudioScreenConfig.current
-    val vPad = if (screenConfig.isCompactHeight) 2.dp else 4.dp
+    val vPad = (screenConfig.toolbarVerticalPadding - 1.dp).coerceAtLeast(1.dp)
+    val buttonVisualHeight = screenConfig.scaledDp(28f, minDp = 22f, maxDp = 38f)
 
     Row(
         modifier = modifier
@@ -74,10 +75,10 @@ fun PianoRollZoomBar(
             .background(StudioNavyDeep)
             .border(0.5.dp, StudioBorderSubtle)
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = screenConfig.scaledDp(8f, minDp = 6f, maxDp = 14f), vertical = vPad)
+            .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = vPad)
             .testTag("piano_roll_zoom_bar"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(screenConfig.scaledDp(6f, minDp = 4f, maxDp = 10f))
+        horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
     ) {
         // Horizontal Zoom Group (Time / Bars)
         ZoomAxisStepper(
@@ -125,17 +126,17 @@ fun PianoRollZoomBar(
         ) {
             Row(
                 modifier = Modifier
-                    .heightIn(min = 32.dp)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .heightIn(min = buttonVisualHeight)
+                    .padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Filled.FitScreen,
                     contentDescription = "Fit pattern to viewport",
                     tint = ElectricBlueBright,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(screenConfig.smallIconSize)
                 )
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(3.dp))
                 Text(
                     text = "Fit",
                     style = MaterialTheme.typography.labelSmall,
@@ -156,15 +157,15 @@ fun PianoRollZoomBar(
         ) {
             Row(
                 modifier = Modifier
-                    .heightIn(min = 32.dp)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .heightIn(min = buttonVisualHeight)
+                    .padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Filled.RestartAlt,
                     contentDescription = "Reset piano roll zoom",
                     tint = StudioTextSecondary,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(screenConfig.smallIconSize)
                 )
                 Spacer(Modifier.width(3.dp))
                 Text(
@@ -201,6 +202,10 @@ private fun ZoomAxisStepper(
     outDescription: String,
     inDescription: String
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
+    val stepperSize = screenConfig.scaledDp(28f, minDp = 24f, maxDp = 38f)
+    val iconSize = screenConfig.smallIconSize
+
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(7.dp))
@@ -211,8 +216,8 @@ private fun ZoomAxisStepper(
         Box(
             modifier = Modifier
                 .background(accentContainer.copy(alpha = 0.65f))
-                .heightIn(min = 32.dp)
-                .padding(horizontal = 6.dp),
+                .heightIn(min = stepperSize)
+                .padding(horizontal = screenConfig.scaledDp(5f, minDp = 4f, maxDp = 8f)),
             contentAlignment = Alignment.Center
         ) {
             Text(
@@ -223,7 +228,7 @@ private fun ZoomAxisStepper(
         }
         Box(
             modifier = Modifier
-                .size(32.dp)
+                .size(stepperSize)
                 .clickable(enabled = canZoomOut, role = Role.Button, onClick = onZoomOut)
                 .semantics { contentDescription = outDescription }
                 .testTag(outTestTag),
@@ -233,7 +238,7 @@ private fun ZoomAxisStepper(
                 imageVector = Icons.Filled.Remove,
                 contentDescription = null,
                 tint = if (canZoomOut) accentColor else StudioTextSecondary.copy(alpha = 0.35f),
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(iconSize)
             )
         }
         Text(
@@ -241,12 +246,12 @@ private fun ZoomAxisStepper(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier
-                .padding(horizontal = 3.dp)
+                .padding(horizontal = 2.dp)
                 .testTag(labelTestTag)
         )
         Box(
             modifier = Modifier
-                .size(32.dp)
+                .size(stepperSize)
                 .clickable(enabled = canZoomIn, role = Role.Button, onClick = onZoomIn)
                 .semantics { contentDescription = inDescription }
                 .testTag(inTestTag),
@@ -256,7 +261,7 @@ private fun ZoomAxisStepper(
                 imageVector = Icons.Filled.Add,
                 contentDescription = null,
                 tint = if (canZoomIn) accentColor else StudioTextSecondary.copy(alpha = 0.35f),
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(iconSize)
             )
         }
     }

@@ -48,6 +48,7 @@ import studio.dxr.pluginstudio.audio.MixerChannelConfig
 import studio.dxr.pluginstudio.audio.MixerMeterSnapshot
 import studio.dxr.pluginstudio.audio.ParametricEqConfig
 import studio.dxr.pluginstudio.audio.ThreeBandParametricEq
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
 import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
 import studio.dxr.pluginstudio.ui.theme.StatusSupported
@@ -268,6 +269,7 @@ fun ParametricEqResponseCanvas(
     sampleRate: Int,
     modifier: Modifier = Modifier
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     // Precompute 64 log-spaced points from 20 Hz to 20 kHz using exact biquad magnitude response
     val curveDb = remember(config, sampleRate) {
         val points = 64
@@ -283,11 +285,11 @@ fun ParametricEqResponseCanvas(
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(96.dp)
+            .height(screenConfig.mixerEqCanvasHeight)
             .clip(RoundedCornerShape(10.dp))
             .background(StudioObsidian)
             .border(1.dp, if (config.enabled) ElectricBlue.copy(alpha = 0.45f) else StudioBorderSubtle, RoundedCornerShape(10.dp))
-            .padding(horizontal = 8.dp, vertical = 8.dp)
+            .padding(horizontal = screenConfig.scaledDp(8f, minDp = 4f, maxDp = 12f), vertical = screenConfig.scaledDp(6f, minDp = 3f, maxDp = 10f))
             .testTag("mixer_eq_curve_canvas")
     ) {
         val w = size.width
@@ -381,8 +383,8 @@ fun ParametricEqResponseCanvas(
 }
 
 /**
- * Reusable Mixer Channel Strip supporting Volume, Digital Gain (dB), Stereo Balance, Mute, Solo,
- * live channel peak meter, and clear DSP connection state.
+ * Reusable Mixer Channel Strip supporting Volume, Digital Gain (dB), Stereo Pan/Balance, Mute, Solo,
+ * live stereo L/R peak meter, source classification badge (MIDI / AUDIO / CLICK), and clear DSP state.
  */
 @Composable
 fun MixerChannelStripCard(
@@ -396,9 +398,14 @@ fun MixerChannelStripCard(
     onBalanceChange: (Float) -> Unit,
     onToggleMute: () -> Unit,
     onToggleSolo: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    peakRightLevel: Float = peakLevel,
+    sourceBadge: String? = null,
+    accentColor: Color = ElectricBlueBright
 ) {
-    val functional = channel.isConnectedToDsp && isEngineRunning
+    val screenConfig = LocalStudioScreenConfig.current
+    val editable = channel.isConnectedToDsp
+    val meterActive = channel.isConnectedToDsp && isEngineRunning
     val isSilencedByOtherSolo = anySoloActive && !channel.soloed
 
     Surface(
@@ -406,44 +413,80 @@ fun MixerChannelStripCard(
             .fillMaxWidth()
             .alpha(if (channel.isConnectedToDsp) 1f else 0.62f)
             .testTag("mixer_strip_${channel.id}"),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = StudioNavyContainer,
         border = BorderStroke(
             1.dp,
             when {
                 !channel.isConnectedToDsp -> StudioBorderSubtle
-                channel.soloed -> StatusUnverified.copy(alpha = 0.8f)
-                channel.muted -> StatusUnsupported.copy(alpha = 0.6f)
-                else -> StudioBorderStrong.copy(alpha = 0.7f)
+                channel.soloed -> StatusUnverified.copy(alpha = 0.85f)
+                channel.muted -> StatusUnsupported.copy(alpha = 0.65f)
+                else -> accentColor.copy(alpha = 0.42f)
             }
         )
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(screenConfig.panelPadding),
+            verticalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = channel.name,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = StudioTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
+                ) {
+                    // Track / Source color indicator strip
+                    Box(
+                        modifier = Modifier
+                            .width(4.dp)
+                            .height(screenConfig.scaledDp(28f, minDp = 18f, maxDp = 36f))
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (channel.muted) StatusUnsupported.copy(alpha = 0.6f) else accentColor)
                     )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = StudioTextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = channel.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = StudioTextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (sourceBadge != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = accentColor.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f))
+                                ) {
+                                    Text(
+                                        text = sourceBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = accentColor,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
+                Spacer(Modifier.width(6.dp))
                 ModuleLinkBadge(
                     state = when {
                         !channel.isConnectedToDsp -> ControlEngineLinkState.AWAITING_ENGINE
@@ -453,27 +496,47 @@ fun MixerChannelStripCard(
                 )
             }
 
-            // Channel Meter + Mute / Solo Hardware Buttons
+            // Live Stereo L/R Channel Meter + Mute / Solo Hardware Buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Live channel level bar
-                Canvas(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(StudioObsidian)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    val litW = size.width * (if (functional) peakLevel.coerceIn(0f, 1f) else 0f)
-                    if (litW > 1f) {
-                        drawRoundRect(
-                            brush = Brush.horizontalGradient(listOf(ElectricBlue, ElectricBlueBright, VividVioletBright)),
-                            size = Size(litW, size.height),
-                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                        )
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(StudioObsidian)
+                    ) {
+                        val litW = size.width * (if (meterActive) peakLevel.coerceIn(0f, 1f) else 0f)
+                        if (litW > 1f) {
+                            drawRoundRect(
+                                brush = Brush.horizontalGradient(listOf(accentColor, ElectricBlueBright, VividVioletBright)),
+                                size = Size(litW, size.height),
+                                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                            )
+                        }
+                    }
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(StudioObsidian)
+                    ) {
+                        val litW = size.width * (if (meterActive) peakRightLevel.coerceIn(0f, 1f) else 0f)
+                        if (litW > 1f) {
+                            drawRoundRect(
+                                brush = Brush.horizontalGradient(listOf(accentColor, ElectricBlueBright, VividVioletBright)),
+                                size = Size(litW, size.height),
+                                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                            )
+                        }
                     }
                 }
 
@@ -481,7 +544,7 @@ fun MixerChannelStripCard(
                 ChannelToggleButton(
                     label = "M",
                     active = channel.muted,
-                    enabled = channel.isConnectedToDsp,
+                    enabled = editable,
                     activeBg = StatusUnsupportedBg,
                     activeFg = StatusUnsupported,
                     onClick = onToggleMute,
@@ -492,7 +555,7 @@ fun MixerChannelStripCard(
                 ChannelToggleButton(
                     label = "S",
                     active = channel.soloed,
-                    enabled = channel.isConnectedToDsp,
+                    enabled = editable,
                     activeBg = StatusUnverifiedBg,
                     activeFg = StatusUnverified,
                     onClick = onToggleSolo,
@@ -502,17 +565,17 @@ fun MixerChannelStripCard(
 
             if (channel.isConnectedToDsp && (channel.muted || isSilencedByOtherSolo)) {
                 Text(
-                    text = if (channel.muted) "Muted in DSP bus" else "Silenced by Solo on another bus",
+                    text = if (channel.muted) "Muted in Unified Mixer" else "Silenced by Solo on another channel",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (channel.muted) StatusUnsupported else StatusUnverified
                 )
             }
 
-            // Digital Trim Gain + Stereo Balance + Fader
+            // Digital Trim Gain + Stereo Pan + Volume Fader
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing + 2.dp)
             ) {
                 StudioRotaryKnob(
                     label = "Gain",
@@ -523,8 +586,8 @@ fun MixerChannelStripCard(
                     accentColor = VividVioletBright,
                     onValueChange = onGainDbChange,
                     bipolar = true,
-                    enabled = functional,
-                    knobSize = 46.dp,
+                    enabled = editable,
+                    knobSize = screenConfig.mixerCompactKnobSize,
                     testTag = "mixer_gain_${channel.id}"
                 )
                 val balText = when {
@@ -533,16 +596,16 @@ fun MixerChannelStripCard(
                     else -> "C"
                 }
                 StudioRotaryKnob(
-                    label = "Balance",
+                    label = "Pan",
                     valueText = balText,
                     value = channel.balance,
                     valueRange = -1f..1f,
                     defaultValue = 0f,
-                    accentColor = ElectricBlueBright,
+                    accentColor = accentColor,
                     onValueChange = onBalanceChange,
                     bipolar = true,
-                    enabled = functional,
-                    knobSize = 46.dp,
+                    enabled = editable,
+                    knobSize = screenConfig.mixerCompactKnobSize,
                     testTag = "mixer_balance_${channel.id}"
                 )
                 Column(modifier = Modifier.weight(1f)) {
@@ -554,18 +617,18 @@ fun MixerChannelStripCard(
                         Text(
                             text = "${(channel.volume * 100).toInt()}%",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (functional) ElectricBlueBright else StudioTextMuted
+                            color = if (editable) accentColor else StudioTextMuted
                         )
                     }
                     Slider(
                         value = channel.volume,
                         onValueChange = onVolumeChange,
-                        enabled = functional,
+                        enabled = editable,
                         valueRange = 0f..1f,
                         modifier = Modifier.testTag("mixer_fader_${channel.id}"),
                         colors = SliderDefaults.colors(
-                            thumbColor = ElectricBlueBright,
-                            activeTrackColor = ElectricBlue,
+                            thumbColor = accentColor,
+                            activeTrackColor = accentColor,
                             inactiveTrackColor = StudioBorderSubtle
                         )
                     )
@@ -585,20 +648,21 @@ private fun ChannelToggleButton(
     onClick: () -> Unit,
     testTag: String
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     Surface(
         modifier = Modifier
-            .size(34.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .size(screenConfig.scaledDp(32f, minDp = 26f, maxDp = 42f))
+            .clip(RoundedCornerShape(7.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .testTag(testTag),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(7.dp),
         color = if (active) activeBg else StudioNavySurface,
         border = BorderStroke(1.dp, if (active) activeFg else StudioBorderSubtle)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 color = if (active) activeFg else StudioTextSecondary,
                 fontWeight = FontWeight.Bold
             )

@@ -64,7 +64,8 @@ data class ArrangementPlaybackSnapshot(
     val outputSampleRate: Int = ArrangementTimelineScheduler.DEFAULT_OUTPUT_SAMPLE_RATE,
     val totalDurationFrames: Long = 0L,
     val totalDurationMs: Long = 0L,
-    val clips: List<ScheduledClipSnapshot> = emptyList()
+    val clips: List<ScheduledClipSnapshot> = emptyList(),
+    val trackIds: List<String> = emptyList()
 )
 
 /**
@@ -156,7 +157,8 @@ object ArrangementTimelineScheduler {
             outputSampleRate = safeRate,
             totalDurationFrames = totalFrames,
             totalDurationMs = totalMs,
-            clips = scheduledClips
+            clips = scheduledClips,
+            trackIds = state.tracks.map { it.id }
         )
     }
 }

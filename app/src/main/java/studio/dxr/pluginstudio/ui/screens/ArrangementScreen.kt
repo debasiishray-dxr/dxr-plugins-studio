@@ -179,14 +179,17 @@ fun ArrangementScreen(
     val density = LocalDensity.current
     val screenConfig = LocalStudioScreenConfig.current
     val trackHeaderWidthDp = screenConfig.arrangementTrackHeaderWidth
+    val trackHeightDp = screenConfig.arrangementTrackHeight
+    val trackSpacingDp = screenConfig.arrangementTrackSpacing
+    val rulerHeightDp = screenConfig.arrangementRulerHeight
     val baseBeatWidthPx = remember(density) {
         with(density) { ArrangementTimelineMath.BASE_BEAT_WIDTH_DP.dp.toPx() }
     }
-    val trackHeightPx = remember(density) {
-        with(density) { ArrangementTimelineMath.TRACK_HEIGHT_DP.dp.toPx() }
+    val trackHeightPx = remember(density, trackHeightDp) {
+        with(density) { trackHeightDp.toPx() }
     }
-    val trackSpacingPx = remember(density) {
-        with(density) { ArrangementTimelineMath.TRACK_SPACING_DP.dp.toPx() }
+    val trackSpacingPx = remember(density, trackSpacingDp) {
+        with(density) { trackSpacingDp.toPx() }
     }
     val trackPitchPx = trackHeightPx + trackSpacingPx
 
@@ -271,11 +274,12 @@ fun ArrangementScreen(
             .background(StudioObsidian)
     ) {
         // Top Header Bar
+        val headerBackBtnSize = screenConfig.scaledDp(36f, minDp = 30f, maxDp = 46f)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(StudioNavySurface)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -285,21 +289,22 @@ fun ArrangementScreen(
             ) {
                 IconButton(
                     onClick = onBackClick,
-                    modifier = Modifier.testTag("arrangement_back_button")
+                    modifier = Modifier.size(headerBackBtnSize).testTag("arrangement_back_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Back to previous screen",
-                        tint = StudioTextPrimary
+                        tint = StudioTextPrimary,
+                        modifier = Modifier.size(screenConfig.iconSize)
                     )
                 }
                 Icon(
                     imageVector = Icons.Filled.ViewTimeline,
                     contentDescription = null,
                     tint = ElectricBlueBright,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(screenConfig.iconSize)
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(screenConfig.controlSpacing))
                 Column {
                     Text(
                         text = state.projectName,
@@ -321,24 +326,24 @@ fun ArrangementScreen(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
             ) {
                 // Quick Screen Mode & UI Scaling Trigger
                 Surface(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable(onClick = onOpenScreenMode)
                         .testTag("arrangement_screen_mode_button"),
                     color = StudioNavyContainer,
                     border = BorderStroke(1.dp, StudioBorderStrong),
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(7.dp)
                 ) {
-                    Box(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                    Box(modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)) {
                         Icon(
                             imageVector = Icons.Filled.AspectRatio,
                             contentDescription = "Screen Mode & UI Scaling",
                             tint = VividVioletBright,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(screenConfig.smallIconSize)
                         )
                     }
                 }
@@ -346,23 +351,23 @@ fun ArrangementScreen(
                 // Projects Browser Trigger
                 Surface(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable(onClick = onOpenProjectsBrowser)
                         .testTag("arrangement_projects_button"),
                     color = StudioNavyContainer,
                     border = BorderStroke(1.dp, StudioBorderStrong),
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(7.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.FolderOpen,
                             contentDescription = "Open Projects Browser",
                             tint = ElectricBlueBright,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(screenConfig.smallIconSize)
                         )
                         Text(
                             text = "Projects",
@@ -443,11 +448,11 @@ fun ArrangementScreen(
             }
         }
 
-        // Phase 3.4 & 3.5 Shared Multi-Clip Global Transport Strip (compact single row in short landscape)
+        // Phase 3.4 & 3.5 Shared Multi-Clip Global Transport Strip (compact single row in short landscape or ultra-compact density)
         ArrangementTransportBar(
             playbackState = playbackState,
             playheadBeat = state.playheadBeat,
-            compactSingleRow = screenConfig.isCompactHeight,
+            compactSingleRow = screenConfig.isCompactHeight || screenConfig.isUltraCompactDensity,
             onTogglePlayPause = onTogglePlayPause,
             onStopPlayback = onStopPlayback,
             onRestartPlayback = {
@@ -616,7 +621,7 @@ fun ArrangementScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(ArrangementTimelineMath.RULER_HEIGHT_DP.dp)
+                .height(rulerHeightDp)
                 .background(StudioNavyDeep)
         ) {
             Box(
@@ -625,14 +630,16 @@ fun ArrangementScreen(
                     .fillMaxHeight()
                     .background(StudioNavyDeep)
                     .border(0.5.dp, StudioBorderSubtle)
-                    .padding(horizontal = 8.dp),
+                    .padding(horizontal = screenConfig.chipHorizontalPadding),
                 contentAlignment = Alignment.CenterStart
             ) {
                 Text(
                     text = "TRACKS (${state.tracks.size})",
                     style = MaterialTheme.typography.labelSmall,
                     color = StudioTextSecondary,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Box(
@@ -658,10 +665,9 @@ fun ArrangementScreen(
 
         // Main Vertically Synchronized Track Headers + Timeline Lanes
         val trackCount = state.tracks.size
-        val contentHeightDp = remember(trackCount) {
-            val totalHeight = trackCount * ArrangementTimelineMath.TRACK_HEIGHT_DP +
-                (trackCount - 1).coerceAtLeast(0) * ArrangementTimelineMath.TRACK_SPACING_DP + 16f
-            totalHeight.dp
+        val contentHeightDp = remember(trackCount, trackHeightDp, trackSpacingDp) {
+            trackHeightDp * trackCount +
+                trackSpacingDp * (trackCount - 1).coerceAtLeast(0) + 12.dp
         }
         val trackIndexById = remember(state.tracks) {
             state.tracks.mapIndexed { idx, tr -> tr.id to idx }.toMap()
@@ -682,14 +688,14 @@ fun ArrangementScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(verticalScrollState)
-                    .padding(top = 4.dp, bottom = 8.dp)
+                    .padding(top = 3.dp, bottom = 6.dp)
             ) {
                 // Left Track Header Column
                 Column(
                     modifier = Modifier
                         .width(trackHeaderWidthDp)
-                        .padding(horizontal = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(ArrangementTimelineMath.TRACK_SPACING_DP.dp)
+                        .padding(horizontal = 3.dp),
+                    verticalArrangement = Arrangement.spacedBy(trackSpacingDp)
                 ) {
                     state.tracks.forEach { track ->
                         ArrangementTrackHeader(
@@ -701,7 +707,9 @@ fun ArrangementScreen(
                             onSelectTrack = { onSelectTrack(track.id) },
                             onToggleMute = { onToggleTrackMute(track.id) },
                             onToggleSolo = { onToggleTrackSolo(track.id) },
-                            onRemoveEmptyTrack = { onRemoveEmptyTrack(track.id) }
+                            onRemoveEmptyTrack = { onRemoveEmptyTrack(track.id) },
+                            trackHeaderWidthDp = (trackHeaderWidthDp - 6.dp).coerceAtLeast(60.dp),
+                            trackHeightDp = trackHeightDp
                         )
                     }
                 }
@@ -1042,6 +1050,7 @@ fun ArrangementScreen(
                                     isDragging = false,
                                     isGhostOrigin = isBeingDragged,
                                     beatsPerBar = safeBpb,
+                                    trackHeightDp = trackHeightDp,
                                     modifier = Modifier
                                         .offset { IntOffset(originSlice.screenLeftPx.roundToInt(), originY.roundToInt()) }
                                         .zIndex(if (isSelected && !isBeingDragged) 2f else 1f)
@@ -1075,6 +1084,7 @@ fun ArrangementScreen(
                                         isDragging = true,
                                         isGhostOrigin = false,
                                         beatsPerBar = safeBpb,
+                                        trackHeightDp = trackHeightDp,
                                         modifier = Modifier
                                             .offset {
                                                 IntOffset(
@@ -1206,6 +1216,7 @@ private fun ArrangementTransportBar(
     onRestartPlayback: () -> Unit,
     onSeekToMs: (Long) -> Unit
 ) {
+    val screenConfig = LocalStudioScreenConfig.current
     val isPlaying = playbackState.isPlaying
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
@@ -1229,28 +1240,28 @@ private fun ArrangementTransportBar(
                 .fillMaxWidth()
                 .background(StudioNavyDeep)
                 .border(0.5.dp, StudioBorderSubtle)
-                .padding(horizontal = 8.dp, vertical = 3.dp),
+                .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(screenConfig.controlSpacing)
         ) {
             Surface(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(7.dp))
                     .clickable(onClick = onTogglePlayPause)
                     .testTag("arrangement_play_pause_button"),
                 color = if (isPlaying) StatusSupported else ElectricBlue,
-                shape = RoundedCornerShape(8.dp)
+                shape = RoundedCornerShape(7.dp)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding + 1.dp, vertical = screenConfig.chipVerticalPadding),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Icon(
                         imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                         contentDescription = if (isPlaying) "Pause arrangement playback" else "Play arrangement",
                         tint = StudioObsidian,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(screenConfig.smallIconSize + 1.dp)
                     )
                     Text(
                         text = if (isPlaying) "Pause" else "Play",
@@ -1262,28 +1273,28 @@ private fun ArrangementTransportBar(
             }
             Surface(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(7.dp))
                     .clickable(onClick = onStopPlayback)
                     .testTag("arrangement_stop_button"),
                 color = StudioNavyContainer,
                 border = BorderStroke(1.dp, StudioBorderStrong),
-                shape = RoundedCornerShape(8.dp)
+                shape = RoundedCornerShape(7.dp)
             ) {
-                Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
-                    Icon(Icons.Filled.Stop, contentDescription = "Stop arrangement playback", tint = StudioTextPrimary, modifier = Modifier.size(16.dp))
+                Box(modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)) {
+                    Icon(Icons.Filled.Stop, contentDescription = "Stop arrangement playback", tint = StudioTextPrimary, modifier = Modifier.size(screenConfig.smallIconSize + 1.dp))
                 }
             }
             Surface(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(7.dp))
                     .clickable(onClick = onRestartPlayback)
                     .testTag("arrangement_restart_button"),
                 color = StudioNavyContainer,
                 border = BorderStroke(1.dp, StudioBorderStrong),
-                shape = RoundedCornerShape(8.dp)
+                shape = RoundedCornerShape(7.dp)
             ) {
-                Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
-                    Icon(Icons.Filled.Replay, contentDescription = "Restart arrangement from beginning", tint = ElectricBlueBright, modifier = Modifier.size(16.dp))
+                Box(modifier = Modifier.padding(horizontal = screenConfig.chipHorizontalPadding, vertical = screenConfig.chipVerticalPadding)) {
+                    Icon(Icons.Filled.Replay, contentDescription = "Restart arrangement from beginning", tint = ElectricBlueBright, modifier = Modifier.size(screenConfig.smallIconSize + 1.dp))
                 }
             }
             if (durationMs > 0L) {
@@ -1300,7 +1311,7 @@ private fun ArrangementTransportBar(
                     },
                     modifier = Modifier
                         .weight(1f)
-                        .height(22.dp)
+                        .height(screenConfig.scaledDp(20f, minDp = 16f, maxDp = 28f))
                         .testTag("arrangement_seek_slider"),
                     colors = SliderDefaults.colors(
                         thumbColor = if (isPlaying) StatusSupported else ElectricBlueBright,
@@ -1327,7 +1338,7 @@ private fun ArrangementTransportBar(
             .fillMaxWidth()
             .background(StudioNavyDeep)
             .border(0.5.dp, StudioBorderSubtle)
-            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .padding(horizontal = screenConfig.toolbarHorizontalPadding, vertical = screenConfig.toolbarVerticalPadding + 1.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),

@@ -830,6 +830,97 @@ class ArrangementMixKernel(
     }
 
     /**
+     * Phase 4.1 Real-Time Per-Track PCM Render Entry Point.
+     *
+     * Mixes all active WAV clips belonging to [trackId] overlapping
+     * `[transportFrame, transportFrame + frameCount)` into caller-provided pre-allocated
+     * stereo float buffers [outLeft] and [outRight] without any file I/O, blocking locks,
+     * or heap allocations.
+     *
+     * Always advances stream cursors regardless of mute/solo state (mute/solo/volume/pan are
+     * applied smoothly downstream by [studio.dxr.pluginstudio.audio.UnifiedAudioMixer]) so
+     * live mute/solo toggling stays sample-accurate with zero drift or restarts.
+     *
+     * Returns the count of active clips rendered on [trackId] during this block.
+     */
+    fun renderTrackPcm(
+        trackId: String,
+        transportFrame: Long,
+        frameCount: Int,
+        snapshot: ArrangementPlaybackSnapshot,
+        seekEpoch: Long,
+        outLeft: FloatArray,
+        outRight: FloatArray
+    ): Int {
+        val frames = frameCount.coerceIn(0, min(maxBlockSizeFrames, min(outLeft.size, outRight.size)))
+        if (frames == 0) return 0
+
+        val blockEnd = transportFrame + frames.toLong()
+        var activeTrackClips = 0
+        var blockUnderrunFrames = 0
+
+        val clips = snapshot.clips
+        for (c in clips.indices) {
+            val clip = clips[c]
+            if (clip.trackId != trackId) continue
+            if (clip.endOutputFrame <= transportFrame || clip.startOutputFrame >= blockEnd) {
+                continue
+            }
+
+            val overlapStart = max(transportFrame, clip.startOutputFrame)
+            val overlapEnd = min(blockEnd, clip.endOutputFrame)
+            val framesToMix = (overlapEnd - overlapStart).toInt()
+            if (framesToMix <= 0) continue
+
+            val blockOffset = (overlapStart - transportFrame).toInt()
+            val key = StreamKey(clip.clipId, clip.sourceUri, clip.startOutputFrame)
+            val slot = activeStreams[key]
+
+            if (slot == null || slot.seekEpoch != seekEpoch || !slot.isOpened) {
+                activeTrackClips++
+                blockUnderrunFrames += framesToMix
+                continue
+            }
+
+            val streamFrame = slot.nextExpectedOutputFrame
+            if (streamFrame < overlapStart) {
+                val behind = (overlapStart - streamFrame).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val discarded = slot.ring.discardFrames(behind)
+                slot.nextExpectedOutputFrame = streamFrame + discarded.toLong()
+                if (discarded < behind && !slot.ring.endOfStream) {
+                    activeTrackClips++
+                    blockUnderrunFrames += framesToMix
+                    continue
+                }
+            }
+
+            val effectiveStartOffset = (slot.nextExpectedOutputFrame - overlapStart)
+                .coerceIn(0L, framesToMix.toLong()).toInt()
+            val neededFromRing = framesToMix - effectiveStartOffset
+            if (neededFromRing <= 0) continue
+
+            val readFrames = slot.ring.readFrames(clipScratchLeft, clipScratchRight, neededFromRing)
+            slot.nextExpectedOutputFrame += readFrames.toLong()
+
+            if (readFrames < neededFromRing && !slot.ring.endOfStream) {
+                blockUnderrunFrames += (neededFromRing - readFrames)
+            }
+
+            activeTrackClips++
+            val destStart = blockOffset + effectiveStartOffset
+            for (i in 0 until readFrames) {
+                outLeft[destStart + i] += clipScratchLeft[i]
+                outRight[destStart + i] += clipScratchRight[i]
+            }
+        }
+
+        if (blockUnderrunFrames > 0) {
+            _underrunCount.incrementAndGet()
+        }
+        return activeTrackClips
+    }
+
+    /**
      * Releases and closes all open clip file streams safely.
      */
     fun closeAllStreams() {

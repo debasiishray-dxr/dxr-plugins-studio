@@ -32,6 +32,8 @@ import studio.dxr.pluginstudio.audio.AudioMixerConfig
 import studio.dxr.pluginstudio.audio.AudioWavExporter
 import studio.dxr.pluginstudio.audio.DspAudioEngine
 import studio.dxr.pluginstudio.audio.MixerMeterSnapshot
+import studio.dxr.pluginstudio.audio.UnifiedMixerMeterSnapshot
+import studio.dxr.pluginstudio.audio.UnifiedMixerSnapshot
 import studio.dxr.pluginstudio.audio.WavAudioPlayerController
 import studio.dxr.pluginstudio.audio.WavDecoder
 import studio.dxr.pluginstudio.audio.WavExportReport
@@ -140,6 +142,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val engineState: StateFlow<AudioEngineState> = audioEngine.engineState
     val mixerConfig: StateFlow<AudioMixerConfig> = audioEngine.mixerConfig
     val mixerMeters: StateFlow<MixerMeterSnapshot> = audioEngine.mixerMeters
+    val unifiedMixerSnapshot: StateFlow<UnifiedMixerSnapshot> = audioEngine.unifiedMixerSnapshot
+    val unifiedMixerMeters: StateFlow<UnifiedMixerMeterSnapshot> = audioEngine.unifiedMixerMeters
     val midiState: StateFlow<MidiWorkspaceState> = midiWorkspaceEngine.state
     val activePressedNotes: StateFlow<Set<Int>> = midiWorkspaceEngine.activeNotes
 
@@ -277,10 +281,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
+        var lastAppliedSettingsMasterVolume: Float? = null
         viewModelScope.launch {
             settings.collect { s ->
-                audioEngine.setMasterVolume(s.masterVolume)
-                playbackHost.arrangementPlaybackEngine.setMasterVolume(s.masterVolume)
+                if (lastAppliedSettingsMasterVolume != null && lastAppliedSettingsMasterVolume != s.masterVolume) {
+                    audioEngine.setMasterVolume(s.masterVolume)
+                    playbackHost.arrangementPlaybackEngine.setMasterVolume(s.masterVolume)
+                } else if (lastAppliedSettingsMasterVolume == null && arrangementState.value.projectId == null) {
+                    audioEngine.setMasterVolume(s.masterVolume)
+                    playbackHost.arrangementPlaybackEngine.setMasterVolume(s.masterVolume)
+                }
+                lastAppliedSettingsMasterVolume = s.masterVolume
                 midiWorkspaceEngine.setMetronomeEnabled(s.metronomeEnabled)
                 playbackHost.updateBackgroundPolicy(s.pauseAudioInBackground)
                 playbackHost.updateEngineSettings(s.sampleRate, s.bufferFrames, s.metronomeVolume)
@@ -302,7 +313,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Phase 3.6: Restore last opened Arrangement project from Room once per app process
+        // Phase 3.6 & 4.1: Restore last opened Arrangement project + Unified Mixer state from Room once per app process
         viewModelScope.launch {
             if (!playbackHost.hasInitializedArrangementProject) {
                 playbackHost.hasInitializedArrangementProject = true
@@ -315,11 +326,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Phase 3.6: Debounced autosave observer for structural arrangement changes
-        // (ignores playhead ticks, waveform decode updates, and transient import banners)
+        // Phase 3.6 & 4.1: Debounced autosave observer for structural arrangement + unified mixer changes
+        // (ignores playhead ticks, waveform decode updates, meter refreshes, and transient import banners)
         viewModelScope.launch {
-            arrangementState
-                .map { it.toPersistenceFingerprint() }
+            combine(
+                arrangementState.map { it.toPersistenceFingerprint() }.distinctUntilChanged(),
+                mixerConfig
+            ) { arrFp, mixCfg ->
+                arrFp to mixCfg
+            }
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { _ ->
@@ -1041,6 +1056,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun selectArrangementTrack(trackId: String) = arrangementController.selectTrack(trackId)
     fun toggleArrangementTrackMute(trackId: String) = arrangementController.toggleTrackMute(trackId)
     fun toggleArrangementTrackSolo(trackId: String) = arrangementController.toggleTrackSolo(trackId)
+    fun updateArrangementTrackVolume(trackId: String, volume: Float) =
+        arrangementController.setTrackVolume(trackId, volume)
+    fun updateArrangementTrackGainDb(trackId: String, gainDb: Float) =
+        arrangementController.setTrackGainDb(trackId, gainDb)
+    fun updateArrangementTrackPan(trackId: String, pan: Float) =
+        arrangementController.setTrackPan(trackId, pan)
 
     /**
      * Imports one or multiple SAF WAV URIs into the Audio Arrangement timeline using
@@ -1374,7 +1395,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             val result = projectRepository.saveArrangementProject(
                 state = snapshot,
-                sampleRate = settings.value.sampleRate
+                sampleRate = settings.value.sampleRate,
+                mixerConfig = mixerConfig.value
             )
             result.fold(
                 onSuccess = { saved ->
@@ -1414,10 +1436,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun restoreLastOpenedArrangementProject() {
         val preferredId = runCatching { preferences.lastOpenedProjectIdFlow.first() }.getOrNull()
-        val result = projectRepository.loadLastOrMostRecentProject(preferredId)
+        val result = projectRepository.loadLastOrMostRecentProjectWithMixer(preferredId)
         result.onSuccess { restored ->
             if (restored != null) {
-                applyRestoredProjectState(restored)
+                applyRestoredProjectState(restored.arrangementState, restored.mixerConfig)
             }
         }.onFailure { err ->
             _projectSaveState.update {
@@ -1429,7 +1451,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private suspend fun applyRestoredProjectState(restored: ArrangementState) {
+    private suspend fun applyRestoredProjectState(
+        restored: ArrangementState,
+        restoredMixerConfig: AudioMixerConfig? = null
+    ) {
         // Always stop playback safely when restoring or switching projects (never auto-play on open)
         playbackHost.stopArrangementFromUi()
         waveformJobs.values.forEach { it.cancel() }
@@ -1439,6 +1464,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         try {
             arrangementController.loadProjectState(restored)
             midiWorkspaceEngine.setBpm(restored.bpm)
+            if (restoredMixerConfig != null) {
+                audioEngine.updateMixerConfig { restoredMixerConfig }
+            }
             playbackHost.arrangementPlaybackEngine.updateSnapshot(arrangementController.state.value)
         } finally {
             suppressAutosave.set(false)
@@ -1477,7 +1505,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 sampleRate = settings.value.sampleRate
             )
             result.onSuccess { created ->
-                applyRestoredProjectState(created)
+                applyRestoredProjectState(created, AudioMixerConfig())
                 postStatus("Created project \"${created.projectName}\"")
                 onCreated()
             }.onFailure { err ->
@@ -1495,10 +1523,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 autosaveJob?.cancel()
                 persistCurrentArrangementInternal(showSuccessBanner = false)
             }
-            val result = projectRepository.loadProject(projectId)
+            val result = projectRepository.loadProjectWithMixer(projectId)
             result.onSuccess { restored ->
-                applyRestoredProjectState(restored)
-                postStatus("Opened \"${restored.projectName}\"")
+                applyRestoredProjectState(restored.arrangementState, restored.mixerConfig)
+                postStatus("Opened \"${restored.arrangementState.projectName}\"")
                 onOpened()
             }.onFailure { err ->
                 postStatus("Unable to open project: ${err.message ?: "Database error"}")
@@ -1565,9 +1593,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val result = projectRepository.deleteProject(projectId)
             result.onSuccess {
                 if (deletingActive) {
-                    val next = projectRepository.loadLastOrMostRecentProject(preferredProjectId = null).getOrNull()
+                    val next = projectRepository.loadLastOrMostRecentProjectWithMixer(preferredProjectId = null).getOrNull()
                     if (next != null) {
-                        applyRestoredProjectState(next)
+                        applyRestoredProjectState(next.arrangementState, next.mixerConfig)
                     } else {
                         val blank = ProjectPersistenceMapper.toArrangementState(
                             ProjectPersistenceMapper.createEmptyProjectBundle(

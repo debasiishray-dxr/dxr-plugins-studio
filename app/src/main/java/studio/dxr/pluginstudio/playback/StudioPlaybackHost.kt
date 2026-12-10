@@ -19,6 +19,10 @@ import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackStatus
 import studio.dxr.pluginstudio.arrangement.ArrangementStateController
 import studio.dxr.pluginstudio.audio.DspAudioEngine
 import studio.dxr.pluginstudio.audio.DspFocusEvent
+import studio.dxr.pluginstudio.audio.MidiSequenceAudioSnapshot
+import studio.dxr.pluginstudio.audio.MixerOutputBus
+import studio.dxr.pluginstudio.audio.MixerSourceType
+import studio.dxr.pluginstudio.audio.UnifiedMixerChannel
 import studio.dxr.pluginstudio.audio.WavAudioPlayerController
 import studio.dxr.pluginstudio.audio.WavPlaybackState
 import studio.dxr.pluginstudio.audio.WavPlaybackStatus
@@ -85,9 +89,12 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     @Volatile var metronomeVolume: Float = 0.65f
     @Volatile var pauseAudioInBackground: Boolean = false
 
+    private val _metronomeVolumeFlow = MutableStateFlow(0.65f)
+
     @Volatile private var explicitlyStoppedOrPausedByUser: Boolean = false
     @Volatile private var pausedByLifecycleBackground: Boolean = false
     @Volatile private var midiPausedByFocusLoss: Boolean = false
+    @Volatile private var arrangementPausedByFocusLoss: Boolean = false
     @Volatile private var instrumentSessionRequested: Boolean = false
 
     private val touchNotesLock = Any()
@@ -242,8 +249,17 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         midiController.start()
         syncInstrumentToEngine()
 
-        // Continuously publish atomic Arrangement snapshots (clips, track mute/solo, BPM, bars)
-        // to the multi-clip engine, deduplicating high-frequency playhead-only UI updates.
+        // Phase 4.1: Bind ArrangementPlaybackEngine into DspAudioEngine's ONE shared AudioTrack.
+        audioEngine.attachTransportBridge(arrangementPlaybackEngine)
+        arrangementPlaybackEngine.onEnsureSharedAudioReady = { ensureSharedAudioEngineRunning() }
+        arrangementPlaybackEngine.onTransportSeekOrStop = { audioEngine.notifyTransportSeekOrStop() }
+        arrangementPlaybackEngine.onFlushSharedAudioOutput = { audioEngine.flushOutputBuffer() }
+        audioEngine.onSequencerStepUpdated = { step ->
+            midiWorkspaceEngine.syncExternalStep(step)
+        }
+
+        // Continuously publish atomic Arrangement snapshots (clips, track mute/solo/gain/pan, BPM, bars)
+        // to both the arrangement WAV pipeline AND the UnifiedAudioMixer channel strip table.
         hostScope.launch {
             arrangementController.state
                 .distinctUntilChanged { old, new ->
@@ -255,19 +271,71 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                 }
                 .collect { arrState ->
                     arrangementPlaybackEngine.updateSnapshot(arrState)
+                    syncArrangementTracksToMixer(arrState.tracks)
                 }
         }
 
-        // Sync authoritative audio playback clock back to the Arrangement timeline playhead
-        // across all engine transitions (playing, paused, stopped, completed, external seek)
+        // Continuously publish atomic MIDI sequence snapshots (notes, BPM, stepCount, loop, metronome)
+        // lock-free into DspAudioEngine's sample-accurate audio-thread MIDI sequencer.
+        hostScope.launch {
+            combine(
+                midiWorkspaceEngine.state.distinctUntilChanged { old, new ->
+                    old.notes == new.notes &&
+                        old.bpm == new.bpm &&
+                        old.stepCount == new.stepCount &&
+                        old.isLooping == new.isLooping &&
+                        old.metronomeEnabled == new.metronomeEnabled
+                },
+                arrangementController.state.distinctUntilChanged { old, new -> old.bpm == new.bpm },
+                _metronomeVolumeFlow
+            ) { midi, arr, metroVol ->
+                MidiSequenceAudioSnapshot(
+                    notes = midi.notes,
+                    bpm = arr.bpm.coerceIn(40, 240),
+                    stepCount = midi.stepCount.coerceAtLeast(16),
+                    isLooping = midi.isLooping,
+                    metronomeEnabled = midi.metronomeEnabled,
+                    metronomeVolume = metroVol
+                )
+            }.collect { seqSnapshot ->
+                audioEngine.updateMidiSequenceSnapshot(seqSnapshot)
+            }
+        }
+
+        // Sync authoritative unified audio playback clock back to BOTH the Arrangement timeline
+        // playhead AND the MIDI Workspace Piano Roll playhead step.
         hostScope.launch {
             arrangementPlaybackEngine.playbackState.collect { st ->
+                val midiSt = midiWorkspaceEngine.state.value
+                val stepCount = midiSt.stepCount.coerceAtLeast(16)
+                val rawStep = (st.positionBeat * 4.0).toInt().coerceAtLeast(0)
+                val wrappedStep = if (midiSt.isLooping) rawStep % stepCount else rawStep.coerceAtMost(stepCount - 1)
+
                 when (st.status) {
-                    ArrangementPlaybackStatus.PLAYING,
-                    ArrangementPlaybackStatus.PAUSED,
+                    ArrangementPlaybackStatus.PLAYING -> {
+                        arrangementController.setPlayheadBeat(st.positionBeat, applySnap = false)
+                        midiWorkspaceEngine.syncExternalTransportState(
+                            isPlaying = true,
+                            isPaused = false,
+                            currentStep = wrappedStep
+                        )
+                    }
+                    ArrangementPlaybackStatus.PAUSED -> {
+                        arrangementController.setPlayheadBeat(st.positionBeat, applySnap = false)
+                        midiWorkspaceEngine.syncExternalTransportState(
+                            isPlaying = false,
+                            isPaused = true,
+                            currentStep = wrappedStep
+                        )
+                    }
                     ArrangementPlaybackStatus.STOPPED,
                     ArrangementPlaybackStatus.COMPLETED -> {
                         arrangementController.setPlayheadBeat(st.positionBeat, applySnap = false)
+                        midiWorkspaceEngine.syncExternalTransportState(
+                            isPlaying = false,
+                            isPaused = false,
+                            currentStep = -1
+                        )
                     }
                     ArrangementPlaybackStatus.IDLE,
                     ArrangementPlaybackStatus.ERROR -> Unit
@@ -279,26 +347,78 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
             when (event) {
                 DspFocusEvent.LOST -> {
                     midiPausedByFocusLoss = false
-                    if (midiWorkspaceEngine.state.value.isPlaying) {
+                    arrangementPausedByFocusLoss = false
+                    if (arrangementPlaybackEngine.playbackState.value.isPlaying) {
+                        arrangementPlaybackEngine.pause("Paused: audio focus lost")
+                        emitControlMessage("Paused: audio focus lost")
+                    } else if (midiWorkspaceEngine.state.value.isPlaying) {
                         midiWorkspaceEngine.pausePlayback()
                         emitControlMessage("Paused: audio focus lost")
                     }
                 }
                 DspFocusEvent.LOST_TRANSIENT -> {
-                    if (midiWorkspaceEngine.state.value.isPlaying) {
+                    if (arrangementPlaybackEngine.playbackState.value.isPlaying) {
+                        arrangementPausedByFocusLoss = true
+                        arrangementPlaybackEngine.pause("Paused: temporary audio interruption")
+                        emitControlMessage("Paused: temporary audio interruption")
+                    } else if (midiWorkspaceEngine.state.value.isPlaying) {
                         midiPausedByFocusLoss = true
                         midiWorkspaceEngine.pausePlayback()
                         emitControlMessage("Paused: temporary audio interruption")
                     }
                 }
                 DspFocusEvent.GAINED -> {
-                    if (midiPausedByFocusLoss) {
+                    if (arrangementPausedByFocusLoss) {
+                        arrangementPausedByFocusLoss = false
+                        arrangementPlaybackEngine.resume()
+                    } else if (midiPausedByFocusLoss) {
                         midiPausedByFocusLoss = false
                         midiWorkspaceEngine.resumePlayback()
                     }
                 }
             }
         }
+    }
+
+    private fun ensureSharedAudioEngineRunning(): Boolean {
+        if (audioEngine.engineState.value.status != AudioEngineStatus.RUNNING) {
+            audioEngine.startEngine(sampleRate, bufferFrames)
+            syncInstrumentToEngine()
+        }
+        return audioEngine.engineState.value.status == AudioEngineStatus.RUNNING
+    }
+
+    private fun syncArrangementTracksToMixer(tracks: List<studio.dxr.pluginstudio.model.ArrangementTrack>) {
+        val channels = tracks.map { track ->
+            UnifiedMixerChannel(
+                id = track.id,
+                name = "${track.number}. ${track.name}",
+                sourceType = MixerSourceType.AUDIO_TRACK,
+                volume = track.volume.coerceIn(0f, 1f),
+                gainDb = track.gainDb.coerceIn(-24f, 12f),
+                pan = track.pan.coerceIn(-1f, 1f),
+                muted = track.isMuted,
+                soloed = track.isSoloed,
+                outputBus = MixerOutputBus.MASTER,
+                isConnectedToDsp = true
+            )
+        }
+        audioEngine.updateArrangementTrackChannels(channels)
+    }
+
+    private fun pushLatestMidiSequenceSnapshot() {
+        val midi = midiWorkspaceEngine.state.value
+        val arrBpm = arrangementController.state.value.bpm
+        audioEngine.updateMidiSequenceSnapshot(
+            MidiSequenceAudioSnapshot(
+                notes = midi.notes,
+                bpm = arrBpm.coerceIn(40, 240),
+                stepCount = midi.stepCount.coerceAtLeast(16),
+                isLooping = midi.isLooping,
+                metronomeEnabled = midi.metronomeEnabled,
+                metronomeVolume = metronomeVolume
+            )
+        )
     }
 
     fun updateBackgroundPolicy(pauseInBackground: Boolean) {
@@ -310,6 +430,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         this.sampleRate = sampleRate
         this.bufferFrames = bufferFrames
         this.metronomeVolume = metronomeVol
+        _metronomeVolumeFlow.value = metronomeVol
     }
 
     fun setForegroundServiceRunning(running: Boolean) {
@@ -520,20 +641,22 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         }
     }
 
-    // --- Phase 3.4 Multi-Clip Arrangement Transport Controls ---
+    // --- Phase 3.4 & 4.1 Unified Simultaneous Multi-Clip WAV + MIDI Transport Controls ---
 
     fun playArrangementFromUi() {
         explicitlyStoppedOrPausedByUser = false
         pausedByLifecycleBackground = false
+        arrangementPausedByFocusLoss = false
+        // Pause standalone Plugin Manager WAV preview if playing; MIDI & Arrangement WAV now play simultaneously!
         if (wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING) {
-            wavPlayer.pause(reason = "Paused for Arrangement playback")
+            wavPlayer.pause(reason = "Paused for Studio playback")
         }
-        if (midiWorkspaceEngine.state.value.isPlaying) {
-            midiWorkspaceEngine.pausePlayback()
-        }
-        // Sync latest state & start from current timeline playhead if idle/stopped
         val currentArr = arrangementController.state.value
         arrangementPlaybackEngine.updateSnapshot(currentArr)
+        syncArrangementTracksToMixer(currentArr.tracks)
+        pushLatestMidiSequenceSnapshot()
+        ensureSharedAudioEngineRunning()
+
         val status = arrangementPlaybackEngine.playbackState.value.status
         if (status == ArrangementPlaybackStatus.IDLE || status == ArrangementPlaybackStatus.STOPPED) {
             arrangementPlaybackEngine.seekToBeat(currentArr.playheadBeat)
@@ -564,8 +687,8 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     fun stopArrangementFromUi() {
         arrangementPlaybackEngine.stop()
         arrangementController.setPlayheadBeat(0.0, applySnap = false)
+        midiWorkspaceEngine.syncExternalTransportState(isPlaying = false, isPaused = false, currentStep = -1)
         if (wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING &&
-            !midiWorkspaceEngine.state.value.isPlaying &&
             !instrumentSessionRequested
         ) {
             _controlFlags.update { it.copy(lastActiveSource = PlaybackSource.NONE) }
@@ -576,13 +699,15 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     fun restartArrangementFromUi() {
         explicitlyStoppedOrPausedByUser = false
         pausedByLifecycleBackground = false
+        arrangementPausedByFocusLoss = false
         if (wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING) {
-            wavPlayer.pause(reason = "Paused for Arrangement playback")
+            wavPlayer.pause(reason = "Paused for Studio playback")
         }
-        if (midiWorkspaceEngine.state.value.isPlaying) {
-            midiWorkspaceEngine.pausePlayback()
-        }
-        arrangementPlaybackEngine.updateSnapshot(arrangementController.state.value)
+        val currentArr = arrangementController.state.value
+        arrangementPlaybackEngine.updateSnapshot(currentArr)
+        syncArrangementTracksToMixer(currentArr.tracks)
+        pushLatestMidiSequenceSnapshot()
+        ensureSharedAudioEngineRunning()
         arrangementController.setPlayheadBeat(0.0, applySnap = false)
         _controlFlags.update {
             it.copy(
@@ -715,38 +840,9 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
     }
 
     fun toggleMidiPlaybackFromUi() {
-        if (midiWorkspaceEngine.state.value.isPlaying) {
-            midiWorkspaceEngine.stopPlayback()
-            if (wavPlayer.playbackState.value.status != WavPlaybackStatus.PLAYING &&
-                !arrangementPlaybackEngine.playbackState.value.isPlaying &&
-                !instrumentSessionRequested
-            ) {
-                DxrPlaybackService.stopIfIdle(appContext)
-            }
-        } else {
-            explicitlyStoppedOrPausedByUser = false
-            pausedByLifecycleBackground = false
-            // Pause WAV streaming player & Arrangement mix if playing so MIDI synth owns focus cleanly
-            if (wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING) {
-                wavPlayer.pause(reason = "Paused for MIDI playback")
-            }
-            if (arrangementPlaybackEngine.playbackState.value.isPlaying) {
-                arrangementPlaybackEngine.pause("Paused for MIDI playback")
-            }
-            if (audioEngine.engineState.value.status != AudioEngineStatus.RUNNING) {
-                audioEngine.startEngine(sampleRate, bufferFrames)
-                syncInstrumentToEngine()
-            }
-            _controlFlags.update {
-                it.copy(
-                    lastActiveSource = PlaybackSource.MIDI_SEQUENCER,
-                    explicitlyStopped = false,
-                    lastControlMessage = null
-                )
-            }
-            DxrPlaybackService.startForPlayback(appContext)
-            midiWorkspaceEngine.togglePlayback()
-        }
+        // Phase 4.1: Unified real-time transport plays MIDI sequence + Arrangement WAV clips
+        // simultaneously through the single shared AudioTrack.
+        toggleArrangementPlayPauseFromUi()
     }
 
     // --- MediaSession, Notification & Headphone Disconnect Controls ---
@@ -755,22 +851,26 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         explicitlyStoppedOrPausedByUser = false
         pausedByLifecycleBackground = false
         midiPausedByFocusLoss = false
+        arrangementPausedByFocusLoss = false
 
         val wav = wavPlayer.playbackState.value
-        val midi = midiWorkspaceEngine.state.value
         val arr = arrangementPlaybackEngine.playbackState.value
         val preferred = _controlFlags.value.lastActiveSource
 
         when {
-            arr.status == ArrangementPlaybackStatus.PAUSED ||
-                (preferred == PlaybackSource.ARRANGEMENT &&
-                    arr.status in setOf(
-                        ArrangementPlaybackStatus.STOPPED,
-                        ArrangementPlaybackStatus.COMPLETED,
-                        ArrangementPlaybackStatus.IDLE
-                    )) -> {
-                if (wav.status == WavPlaybackStatus.PLAYING) wavPlayer.pause("Paused for Arrangement playback")
-                if (midi.isPlaying) midiWorkspaceEngine.pausePlayback()
+            wav.status == WavPlaybackStatus.PAUSED ||
+                (preferred == PlaybackSource.WAV && wav.uriString != null &&
+                    wav.status in setOf(WavPlaybackStatus.STOPPED, WavPlaybackStatus.COMPLETED)) -> {
+                if (arr.isPlaying) arrangementPlaybackEngine.pause("Paused for WAV preview")
+                _controlFlags.update {
+                    it.copy(lastActiveSource = PlaybackSource.WAV, explicitlyStopped = false, lastControlMessage = null)
+                }
+                wavPlayer.resume()
+            }
+            arr.status == ArrangementPlaybackStatus.PAUSED -> {
+                if (wav.status == WavPlaybackStatus.PLAYING) wavPlayer.pause("Paused for Studio playback")
+                pushLatestMidiSequenceSnapshot()
+                ensureSharedAudioEngineRunning()
                 _controlFlags.update {
                     it.copy(
                         lastActiveSource = PlaybackSource.ARRANGEMENT,
@@ -780,50 +880,8 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                 }
                 arrangementPlaybackEngine.resume()
             }
-            wav.status == WavPlaybackStatus.PAUSED ||
-                (preferred == PlaybackSource.WAV && wav.uriString != null &&
-                    wav.status in setOf(WavPlaybackStatus.STOPPED, WavPlaybackStatus.COMPLETED)) -> {
-                if (midi.isPlaying) midiWorkspaceEngine.pausePlayback()
-                if (arr.isPlaying) arrangementPlaybackEngine.pause("Paused for WAV preview")
-                _controlFlags.update {
-                    it.copy(lastActiveSource = PlaybackSource.WAV, explicitlyStopped = false, lastControlMessage = null)
-                }
-                wavPlayer.resume()
-            }
-            midi.isPaused || preferred == PlaybackSource.MIDI_SEQUENCER || midi.notes.isNotEmpty() -> {
-                if (wav.status == WavPlaybackStatus.PLAYING) {
-                    wavPlayer.pause(reason = "Paused for MIDI playback")
-                }
-                if (arr.isPlaying) {
-                    arrangementPlaybackEngine.pause("Paused for MIDI playback")
-                }
-                if (audioEngine.engineState.value.status != AudioEngineStatus.RUNNING) {
-                    audioEngine.startEngine(sampleRate, bufferFrames)
-                    syncInstrumentToEngine()
-                }
-                _controlFlags.update {
-                    it.copy(
-                        lastActiveSource = PlaybackSource.MIDI_SEQUENCER,
-                        explicitlyStopped = false,
-                        lastControlMessage = null
-                    )
-                }
-                midiWorkspaceEngine.resumePlayback()
-            }
             else -> {
-                if (audioEngine.engineState.value.status != AudioEngineStatus.RUNNING) {
-                    audioEngine.startEngine(sampleRate, bufferFrames)
-                    syncInstrumentToEngine()
-                }
-                instrumentSessionRequested = true
-                _controlFlags.update {
-                    it.copy(
-                        lastActiveSource = PlaybackSource.INSTRUMENT_ENGINE,
-                        instrumentSessionRequested = true,
-                        explicitlyStopped = false,
-                        lastControlMessage = null
-                    )
-                }
+                playArrangementFromUi()
             }
         }
     }
