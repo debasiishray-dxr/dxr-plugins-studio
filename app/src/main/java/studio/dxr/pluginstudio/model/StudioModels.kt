@@ -11,6 +11,7 @@ enum class AppDestination(val route: String, val label: String) {
     MIDI_STUDIO("midi_studio", "MIDI Studio"),
     ARRANGEMENT("arrangement", "Arrangement"),
     MIXER("mixer", "Mixer"),
+    AUTOTUNE_TUNER("autotune_tuner", "AutoTune Tuner"),
     SETTINGS("settings", "Settings")
 }
 

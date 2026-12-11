@@ -45,6 +45,12 @@ import studio.dxr.pluginstudio.audio.WavDecoder
 import studio.dxr.pluginstudio.audio.WavExportReport
 import studio.dxr.pluginstudio.audio.WavPlaybackState
 import studio.dxr.pluginstudio.audio.WavPlaybackStatus
+import studio.dxr.pluginstudio.autotune.AutoTuneFileUiState
+import studio.dxr.pluginstudio.autotune.AutoTuneInputMode
+import studio.dxr.pluginstudio.autotune.AutoTuneQuickPickFile
+import studio.dxr.pluginstudio.autotune.AutoTuneTunerUiState
+import studio.dxr.pluginstudio.autotune.DxrAutoTuneFileController
+import studio.dxr.pluginstudio.autotune.DxrAutoTuneTunerController
 import studio.dxr.pluginstudio.data.MidiProjectEntity
 import studio.dxr.pluginstudio.data.PluginEntity
 import studio.dxr.pluginstudio.data.PresetEntity
@@ -162,6 +168,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val waveformRepository = ArrangementWaveformRepository(appContext)
     private val waveformJobs = mutableMapOf<String, Job>()
 
+    // DXR Custom AutoTune (Stage 1) — Dual-Mode (Live Microphone + Audio File) Native Pitch Analysis
+    private val _autoTuneInputMode = MutableStateFlow(AutoTuneInputMode.MICROPHONE)
+    val autoTuneInputMode: StateFlow<AutoTuneInputMode> = _autoTuneInputMode.asStateFlow()
+
+    private val autoTuneTunerController = DxrAutoTuneTunerController(appContext)
+    val autoTuneTunerState: StateFlow<AutoTuneTunerUiState> = autoTuneTunerController.uiState
+
+    private val autoTuneFileController = DxrAutoTuneFileController(appContext, playbackHost)
+    val autoTuneFileState: StateFlow<AutoTuneFileUiState> = autoTuneFileController.uiState
+
     val arrangementProjects: StateFlow<List<ProjectSummaryRow>> = projectRepository.projectSummaries.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
     )
@@ -187,6 +203,46 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val playableWavs: StateFlow<List<PluginEntity>> = repository.playableWavs.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
     )
+
+    val autoTuneQuickPickFiles: StateFlow<List<AutoTuneQuickPickFile>> = combine(
+        arrangementState,
+        playableWavs
+    ) { arr, wavs ->
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<AutoTuneQuickPickFile>()
+        for (clip in arr.clips) {
+            val uri = clip.sourceUri ?: continue
+            if (seen.add(uri)) {
+                result.add(
+                    AutoTuneQuickPickFile(
+                        sourceUri = uri,
+                        displayName = clip.name,
+                        originLabel = "Project Clip",
+                        durationMs = clip.durationMs,
+                        sampleRate = clip.sampleRate,
+                        channels = clip.channels,
+                        bitDepth = clip.bitDepth
+                    )
+                )
+            }
+        }
+        for (wav in wavs) {
+            if (seen.add(wav.uriString)) {
+                result.add(
+                    AutoTuneQuickPickFile(
+                        sourceUri = wav.uriString,
+                        displayName = wav.name,
+                        originLabel = if (wav.isBundled) "Factory WAV" else "Library WAV",
+                        durationMs = wav.durationMs,
+                        sampleRate = wav.sampleRate,
+                        channels = wav.channels,
+                        bitDepth = wav.bitDepth
+                    )
+                )
+            }
+        }
+        result
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allPresets: StateFlow<List<PresetEntity>> = repository.allPresets.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
@@ -274,6 +330,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     playbackHost.clearControlNotification()
                 }
             }
+        }
+
+        viewModelScope.launch {
+            arrangementState
+                .map { it.projectId to it.projectName }
+                .distinctUntilChanged()
+                .collect { (projectId, projectName) ->
+                    autoTuneFileController.syncActiveProject(projectId, projectName)
+                }
         }
 
         viewModelScope.launch {
@@ -1983,6 +2048,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             preferences.updateSampleRate(rate)
             audioEngine.restartEngine(rate, settings.value.bufferFrames)
+            autoTuneTunerController.updatePreferredSampleRate(rate)
             postStatus("Audio sample rate set to $rate Hz")
         }
     }
@@ -2031,8 +2097,71 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { preferences.updateUiScalePercent(UiScaleOptions.DEFAULT_PERCENT) }
     }
 
+    // ---- DXR Custom AutoTune (Stage 1) Dual-Mode (Microphone + Audio File) ----
+
+    fun selectAutoTuneInputMode(mode: AutoTuneInputMode) {
+        if (_autoTuneInputMode.value == mode) return
+        if (mode == AutoTuneInputMode.AUDIO_FILE) {
+            autoTuneTunerController.stopTuner()
+        } else {
+            autoTuneFileController.pausePreviewIfActive()
+        }
+        _autoTuneInputMode.value = mode
+    }
+
+    fun hasAutoTuneMicPermission(): Boolean = autoTuneTunerController.hasRecordAudioPermission()
+
+    fun startAutoTuneTuner() {
+        autoTuneFileController.pausePreviewIfActive()
+        autoTuneTunerController.startTuner(preferredSampleRate = settings.value.sampleRate)
+    }
+
+    fun stopAutoTuneTuner() {
+        autoTuneTunerController.stopTuner()
+    }
+
+    fun notifyAutoTuneMicPermissionDenied() {
+        autoTuneTunerController.notifyPermissionDenied()
+        postStatus("Microphone permission is required for live microphone pitch analysis.")
+    }
+
+    fun importAutoTuneAudioFile(uri: Uri) {
+        _autoTuneInputMode.value = AutoTuneInputMode.AUDIO_FILE
+        autoTuneTunerController.stopTuner()
+        autoTuneFileController.importSafDocumentAndAnalyze(uri)
+    }
+
+    fun selectExistingAutoTuneAudioFile(sourceUri: String, displayName: String) {
+        _autoTuneInputMode.value = AutoTuneInputMode.AUDIO_FILE
+        autoTuneTunerController.stopTuner()
+        autoTuneFileController.selectExistingSourceAndAnalyze(sourceUri, displayName)
+    }
+
+    fun reanalyzeAutoTuneAudioFile() {
+        autoTuneFileController.reanalyzeCurrentFile()
+    }
+
+    fun cancelAutoTuneFileAnalysis() {
+        autoTuneFileController.cancelAnalysis()
+    }
+
+    fun toggleAutoTuneFilePreviewPlayPause() {
+        autoTuneTunerController.stopTuner()
+        autoTuneFileController.togglePreviewPlayPause()
+    }
+
+    fun stopAutoTuneFilePreview() {
+        autoTuneFileController.stopPreview()
+    }
+
+    fun seekAutoTuneFilePreviewTo(positionMs: Long) {
+        autoTuneFileController.seekPreviewTo(positionMs)
+    }
+
     override fun onCleared() {
         super.onCleared()
+        autoTuneTunerController.release()
+        autoTuneFileController.release()
         waveformJobs.values.forEach { it.cancel() }
         waveformJobs.clear()
         // Active audio engines, MIDI sequencer, and WAV playback are owned by StudioPlaybackHost

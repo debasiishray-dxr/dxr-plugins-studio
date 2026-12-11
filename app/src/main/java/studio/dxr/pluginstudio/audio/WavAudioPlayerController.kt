@@ -71,9 +71,11 @@ data class WavPlaybackState(
 }
 
 private data class ValidatedPcm16WavHeader(
+    val audioFormat: Int,
     val sampleRate: Int,
     val channels: Int,
     val bitDepth: Int,
+    val bytesPerSample: Int,
     val dataOffsetBytes: Long,
     val dataSizeBytes: Long,
     val bytesPerFrame: Int,
@@ -560,7 +562,8 @@ class WavAudioPlayerController(context: Context) {
             return
         }
 
-        val bufferSizeBytes = max(minBufferBytes * 2, header.bytesPerFrame * 2048)
+        val outputBytesPerFrame = header.channels * 2 // AudioTrack always renders PCM16
+        val bufferSizeBytes = max(minBufferBytes * 2, outputBytesPerFrame * 2048)
 
         val track = try {
             AudioTrack.Builder()
@@ -692,7 +695,15 @@ class WavAudioPlayerController(context: Context) {
             try {
                 openStream(uriString).use { input ->
                     skipToByteOffset(input, totalStartOffsetBytes)
-                    val chunkBytes = ByteArray(max(4096, header.bytesPerFrame * 1024))
+                    val framesPerChunk = 1024
+                    val chunkBytes = ByteArray(max(4096, header.bytesPerFrame * framesPerChunk))
+                    val isNativePcm16 = header.audioFormat == 1 && header.bitDepth == 16
+                    val maxFramesInChunk = chunkBytes.size / header.bytesPerFrame
+                    val pcm16OutBytes = if (isNativePcm16) {
+                        chunkBytes
+                    } else {
+                        ByteArray(maxFramesInChunk * header.channels * 2)
+                    }
                     var remainingData = remainingBytesToStream
 
                     while (isActive && remainingData > 0L) {
@@ -702,15 +713,27 @@ class WavAudioPlayerController(context: Context) {
                         if (!isActive) break
 
                         val maxRead = min(chunkBytes.size.toLong(), remainingData).toInt()
-                        // Align reads strictly to PCM frame boundary
+                        // Align reads strictly to source PCM frame boundary
                         val alignedMaxRead = (maxRead / header.bytesPerFrame) * header.bytesPerFrame
                         if (alignedMaxRead <= 0) break
 
                         val bytesRead = readAligned(input, chunkBytes, alignedMaxRead, header.bytesPerFrame)
                         if (bytesRead <= 0) break
 
+                        val writeBytesLength = if (isNativePcm16) {
+                            bytesRead
+                        } else {
+                            transcodeChunkToPcm16Bytes(
+                                sourceBytes = chunkBytes,
+                                sourceByteCount = bytesRead,
+                                audioFormat = header.audioFormat,
+                                bitDepth = header.bitDepth,
+                                outPcm16Bytes = pcm16OutBytes
+                            )
+                        }
+
                         var offset = 0
-                        while (isActive && offset < bytesRead) {
+                        while (isActive && offset < writeBytesLength) {
                             while (isActive && isPausedFlag) {
                                 delay(25L)
                             }
@@ -720,9 +743,9 @@ class WavAudioPlayerController(context: Context) {
                             if (activeTrack == null || activeTrack !== track) break
 
                             val written = activeTrack.write(
-                                chunkBytes,
+                                pcm16OutBytes,
                                 offset,
-                                bytesRead - offset,
+                                writeBytesLength - offset,
                                 AudioTrack.WRITE_NON_BLOCKING
                             )
                             if (written < 0) {
@@ -953,12 +976,18 @@ class WavAudioPlayerController(context: Context) {
                     val fmt = ByteArray(toRead)
                     if (readExact(input, fmt, toRead) < 16) error("Truncated WAV fmt chunk.")
                     val bb = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
-                    audioFormat = bb.short.toInt() and 0xFFFF
+                    var formatTag = bb.short.toInt() and 0xFFFF
                     channels = bb.short.toInt() and 0xFFFF
                     sampleRate = bb.int
                     bb.int // byteRate
                     bb.short // blockAlign
                     bitDepth = bb.short.toInt() and 0xFFFF
+                    // Resolve WAVE_FORMAT_EXTENSIBLE (0xFFFE) subformat tag when present
+                    if (formatTag == 0xFFFE && fmt.size >= 26) {
+                        formatTag = ByteBuffer.wrap(fmt, 24, 2)
+                            .order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+                    }
+                    audioFormat = formatTag
 
                     val remainingFmt = (chunkSize - toRead) + (chunkSize and 1L)
                     if (remainingFmt > 0) skipExact(input, remainingFmt)
@@ -981,11 +1010,13 @@ class WavAudioPlayerController(context: Context) {
         if (!foundFmt || dataOffset < 0L || dataSize <= 0L) {
             error("Invalid WAV structure: missing fmt or audio data chunk.")
         }
-        if (audioFormat != 1) {
-            error("Unsupported WAV codec (format tag $audioFormat). Only uncompressed 16-bit PCM WAV is supported.")
+        val supportedEncoding = when (audioFormat) {
+            1 -> bitDepth in setOf(8, 16, 24, 32)
+            3 -> bitDepth == 32
+            else -> false
         }
-        if (bitDepth != 16) {
-            error("Unsupported WAV bit depth (${bitDepth}-bit). Currently only 16-bit PCM WAV files are supported.")
+        if (!supportedEncoding) {
+            error("Unsupported WAV codec (format tag $audioFormat, ${bitDepth}-bit). Supported: PCM 8/16/24/32-bit and 32-bit Float WAV.")
         }
         if (channels != 1 && channels != 2) {
             error("Unsupported channel layout (${channels}ch). Only Mono (1ch) and Stereo (2ch) WAV files are supported.")
@@ -994,7 +1025,8 @@ class WavAudioPlayerController(context: Context) {
             error("Unsupported WAV sample rate ($sampleRate Hz).")
         }
 
-        val bytesPerFrame = channels * 2 // 16-bit = 2 bytes per sample
+        val bytesPerSample = bitDepth / 8
+        val bytesPerFrame = channels * bytesPerSample
         val totalFrames = dataSize / bytesPerFrame
         if (totalFrames <= 0L) {
             error("WAV file contains no audio frames.")
@@ -1002,9 +1034,11 @@ class WavAudioPlayerController(context: Context) {
         val durationMs = framesToMs(totalFrames, sampleRate)
 
         return ValidatedPcm16WavHeader(
+            audioFormat = audioFormat,
             sampleRate = sampleRate,
             channels = channels,
             bitDepth = bitDepth,
+            bytesPerSample = bytesPerSample,
             dataOffsetBytes = dataOffset,
             dataSizeBytes = totalFrames * bytesPerFrame,
             bytesPerFrame = bytesPerFrame,
@@ -1097,6 +1131,68 @@ class WavAudioPlayerController(context: Context) {
         ): Long {
             val delta = (currentHeadFrames - headBaselineFrames).coerceAtLeast(0L)
             return (seekBaseFrames + delta).coerceIn(0L, totalFrames.coerceAtLeast(0L))
+        }
+
+        /**
+         * Streaming, zero-allocation PCM chunk transcoder converting 8/16/24/32-bit PCM or
+         * 32-bit IEEE Float little-endian WAV chunks into signed 16-bit LE PCM bytes for
+         * [AudioTrack] playback. Returns total bytes written into [outPcm16Bytes].
+         */
+        internal fun transcodeChunkToPcm16Bytes(
+            sourceBytes: ByteArray,
+            sourceByteCount: Int,
+            audioFormat: Int,
+            bitDepth: Int,
+            outPcm16Bytes: ByteArray
+        ): Int {
+            val bytesPerSample = (bitDepth / 8).coerceAtLeast(1)
+            val sampleCount = (sourceByteCount / bytesPerSample).coerceAtMost(outPcm16Bytes.size / 2)
+            if (sampleCount <= 0) return 0
+
+            if (audioFormat == 1 && bitDepth == 16) {
+                val copyLen = sampleCount * 2
+                if (sourceBytes !== outPcm16Bytes) {
+                    System.arraycopy(sourceBytes, 0, outPcm16Bytes, 0, copyLen)
+                }
+                return copyLen
+            }
+
+            var srcOff = 0
+            var dstOff = 0
+            for (i in 0 until sampleCount) {
+                val pcm16: Int = when {
+                    audioFormat == 3 && bitDepth == 32 -> {
+                        val bits = (sourceBytes[srcOff].toInt() and 0xFF) or
+                            ((sourceBytes[srcOff + 1].toInt() and 0xFF) shl 8) or
+                            ((sourceBytes[srcOff + 2].toInt() and 0xFF) shl 16) or
+                            ((sourceBytes[srcOff + 3].toInt() and 0xFF) shl 24)
+                        val f = Float.fromBits(bits)
+                        if (f.isFinite()) (f.coerceIn(-1f, 1f) * 32767f).toInt() else 0
+                    }
+                    bitDepth == 8 -> {
+                        // Unsigned 8-bit PCM [0..255] -> signed 16-bit [-32768..32512]
+                        ((sourceBytes[srcOff].toInt() and 0xFF) - 128) shl 8
+                    }
+                    bitDepth == 24 -> {
+                        // Signed 24-bit LE: take upper 16 bits (bytes 1 and 2)
+                        val mid = sourceBytes[srcOff + 1].toInt() and 0xFF
+                        val hi = sourceBytes[srcOff + 2].toInt()
+                        (hi shl 8) or mid
+                    }
+                    bitDepth == 32 -> {
+                        // Signed 32-bit LE: take upper 16 bits (bytes 2 and 3)
+                        val b2 = sourceBytes[srcOff + 2].toInt() and 0xFF
+                        val b3 = sourceBytes[srcOff + 3].toInt()
+                        (b3 shl 8) or b2
+                    }
+                    else -> 0
+                }.coerceIn(-32768, 32767)
+
+                outPcm16Bytes[dstOff++] = (pcm16 and 0xFF).toByte()
+                outPcm16Bytes[dstOff++] = ((pcm16 shr 8) and 0xFF).toByte()
+                srcOff += bytesPerSample
+            }
+            return dstOff
         }
     }
 }

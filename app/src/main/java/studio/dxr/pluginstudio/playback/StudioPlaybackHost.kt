@@ -575,7 +575,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
         midiWorkspaceEngine.processNoteOff(midiNote, source = "Touch Keyboard")
     }
 
-    fun playWavFromUi(uriString: String, displayName: String) {
+    fun playWavFromUi(uriString: String, displayName: String, startPositionMs: Long = 0L) {
         explicitlyStoppedOrPausedByUser = false
         pausedByLifecycleBackground = false
         // Pause MIDI sequencer & Arrangement mix if running so WAV playback owns focus cleanly
@@ -593,7 +593,7 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
             )
         }
         DxrPlaybackService.startForPlayback(appContext)
-        wavPlayer.play(uriString, displayName)
+        wavPlayer.play(uriString, displayName, startPositionMs = startPositionMs)
     }
 
     fun pauseWavFromUi() {

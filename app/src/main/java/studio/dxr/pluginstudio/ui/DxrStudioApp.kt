@@ -73,6 +73,7 @@ import studio.dxr.pluginstudio.ui.components.ScreenModeQuickDialog
 import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.responsive.ScreenModeResolver
 import studio.dxr.pluginstudio.ui.screens.ArrangementScreen
+import studio.dxr.pluginstudio.ui.screens.AutoTuneTunerScreen
 import studio.dxr.pluginstudio.ui.screens.HomeScreen
 import studio.dxr.pluginstudio.ui.screens.InstrumentsScreen
 import studio.dxr.pluginstudio.ui.screens.MidiStudioScreen
@@ -146,7 +147,31 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     val playbackSessionState by viewModel.playbackSessionState.collectAsStateWithLifecycle()
     val globalTransportState by viewModel.globalTransportState.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val autoTuneInputMode by viewModel.autoTuneInputMode.collectAsStateWithLifecycle()
+    val autoTuneTunerState by viewModel.autoTuneTunerState.collectAsStateWithLifecycle()
+    val autoTuneFileState by viewModel.autoTuneFileState.collectAsStateWithLifecycle()
+    val autoTuneQuickPickFiles by viewModel.autoTuneQuickPickFiles.collectAsStateWithLifecycle()
     var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+
+    // Runtime RECORD_AUDIO permission launcher for DXR Custom AutoTune Stage 1 (Live Microphone mode only)
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.startAutoTuneTuner()
+        } else {
+            viewModel.notifyAutoTuneMicPermissionDenied()
+        }
+    }
+
+    // SAF OpenDocument launcher for DXR Custom AutoTune Stage 1 (Audio File mode — zero mic permission needed)
+    val autoTuneAudioFileSafLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importAutoTuneAudioFile(uri)
+        }
+    }
 
     // Android 13+ runtime POST_NOTIFICATIONS permission for persistent media controls
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -180,15 +205,19 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
         }
     }
 
-    // Back press on Mixer/Arrangement/Projects returns to previous primary tab; on other tabs returns to Home
+    // Back press on Mixer/Arrangement/Projects/AutoTune returns to previous primary tab; on other tabs returns to Home
     BackHandler(enabled = currentDestination != AppDestination.HOME) {
         if (currentDestination == AppDestination.ARRANGEMENT) {
             viewModel.flushPendingArrangementSave()
         }
+        if (currentDestination == AppDestination.AUTOTUNE_TUNER) {
+            viewModel.stopAutoTuneTuner()
+        }
         currentDestination = if (
             currentDestination == AppDestination.MIXER ||
             currentDestination == AppDestination.ARRANGEMENT ||
-            currentDestination == AppDestination.PROJECTS
+            currentDestination == AppDestination.PROJECTS ||
+            currentDestination == AppDestination.AUTOTUNE_TUNER
         ) {
             previousNonMixerDestination
         } else {
@@ -200,6 +229,9 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
         if (currentDestination == AppDestination.ARRANGEMENT && destination != AppDestination.ARRANGEMENT) {
             viewModel.flushPendingArrangementSave()
         }
+        if (currentDestination == AppDestination.AUTOTUNE_TUNER && destination != AppDestination.AUTOTUNE_TUNER) {
+            viewModel.stopAutoTuneTuner()
+        }
         currentDestination = destination
     }
 
@@ -209,17 +241,33 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
         }
         if (currentDestination != AppDestination.MIXER &&
             currentDestination != AppDestination.ARRANGEMENT &&
-            currentDestination != AppDestination.PROJECTS
+            currentDestination != AppDestination.PROJECTS &&
+            currentDestination != AppDestination.AUTOTUNE_TUNER
         ) {
             previousNonMixerDestination = currentDestination
         }
         currentDestination = AppDestination.MIXER
     }
 
+    fun openAutoTuneTuner() {
+        if (currentDestination == AppDestination.ARRANGEMENT) {
+            viewModel.flushPendingArrangementSave()
+        }
+        if (currentDestination != AppDestination.MIXER &&
+            currentDestination != AppDestination.ARRANGEMENT &&
+            currentDestination != AppDestination.PROJECTS &&
+            currentDestination != AppDestination.AUTOTUNE_TUNER
+        ) {
+            previousNonMixerDestination = currentDestination
+        }
+        currentDestination = AppDestination.AUTOTUNE_TUNER
+    }
+
     fun openArrangement() {
         if (currentDestination != AppDestination.ARRANGEMENT &&
             currentDestination != AppDestination.MIXER &&
-            currentDestination != AppDestination.PROJECTS
+            currentDestination != AppDestination.PROJECTS &&
+            currentDestination != AppDestination.AUTOTUNE_TUNER
         ) {
             previousNonMixerDestination = currentDestination
         }
@@ -510,6 +558,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onWavVolumeChange = { viewModel.setWavPlayerVolume(it) },
                             arrangementProjectCount = arrangementProjects.size,
                             onOpenProjects = { openProjects() },
+                            onOpenAutoTuneTuner = { openAutoTuneTuner() },
                             onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
@@ -758,6 +807,40 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onToggleAuxSendTapMode = { sendId -> viewModel.toggleAuxSendTapMode(sendId) },
                             onToggleAuxSendEnabled = { sendId -> viewModel.toggleAuxSendEnabled(sendId) },
                             onRemoveAuxSend = { sendId -> viewModel.removeAuxSend(sendId) }
+                        )
+
+                        AppDestination.AUTOTUNE_TUNER -> AutoTuneTunerScreen(
+                            inputMode = autoTuneInputMode,
+                            state = autoTuneTunerState,
+                            fileState = autoTuneFileState,
+                            quickPickFiles = autoTuneQuickPickFiles,
+                            onSelectInputMode = { viewModel.selectAutoTuneInputMode(it) },
+                            onBackClick = {
+                                viewModel.stopAutoTuneTuner()
+                                currentDestination = previousNonMixerDestination
+                            },
+                            onStartClick = {
+                                if (viewModel.hasAutoTuneMicPermission()) {
+                                    viewModel.startAutoTuneTuner()
+                                } else {
+                                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            onStopClick = { viewModel.stopAutoTuneTuner() },
+                            onImportFileClick = {
+                                autoTuneAudioFileSafLauncher.launch(
+                                    arrayOf("audio/wav", "audio/x-wav", "audio/wave", "audio/*", "*/*")
+                                )
+                            },
+                            onSelectQuickPickFile = { file ->
+                                viewModel.selectExistingAutoTuneAudioFile(file.sourceUri, file.displayName)
+                            },
+                            onReanalyzeFileClick = { viewModel.reanalyzeAutoTuneAudioFile() },
+                            onCancelFileAnalysisClick = { viewModel.cancelAutoTuneFileAnalysis() },
+                            onToggleFilePreviewPlayPause = { viewModel.toggleAutoTuneFilePreviewPlayPause() },
+                            onStopFilePreview = { viewModel.stopAutoTuneFilePreview() },
+                            onSeekFilePreviewToMs = { viewModel.seekAutoTuneFilePreviewTo(it) },
+                            onOpenScreenMode = { showScreenModeDialog = true }
                         )
 
                         AppDestination.SETTINGS -> SettingsScreen(

@@ -1,0 +1,1038 @@
+package studio.dxr.pluginstudio.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import studio.dxr.pluginstudio.autotune.AudioFilePitchAnalysis
+import studio.dxr.pluginstudio.autotune.AutoTuneFileAnalysisStatus
+import studio.dxr.pluginstudio.autotune.AutoTuneFileUiState
+import studio.dxr.pluginstudio.autotune.AutoTuneQuickPickFile
+import studio.dxr.pluginstudio.autotune.DetectedNoteSegment
+import studio.dxr.pluginstudio.autotune.PitchDetectionResult
+import studio.dxr.pluginstudio.autotune.PitchTimelinePoint
+import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
+import studio.dxr.pluginstudio.ui.theme.ElectricBlue
+import studio.dxr.pluginstudio.ui.theme.ElectricBlueBright
+import studio.dxr.pluginstudio.ui.theme.ElectricBlueContainer
+import studio.dxr.pluginstudio.ui.theme.StatusSupported
+import studio.dxr.pluginstudio.ui.theme.StatusSupportedBg
+import studio.dxr.pluginstudio.ui.theme.StatusUnsupported
+import studio.dxr.pluginstudio.ui.theme.StatusUnsupportedBg
+import studio.dxr.pluginstudio.ui.theme.StudioBorderStrong
+import studio.dxr.pluginstudio.ui.theme.StudioBorderSubtle
+import studio.dxr.pluginstudio.ui.theme.StudioNavyContainer
+import studio.dxr.pluginstudio.ui.theme.StudioNavyDeep
+import studio.dxr.pluginstudio.ui.theme.StudioTextMuted
+import studio.dxr.pluginstudio.ui.theme.StudioTextSecondary
+import studio.dxr.pluginstudio.ui.theme.VividViolet
+import studio.dxr.pluginstudio.ui.theme.VividVioletBright
+import studio.dxr.pluginstudio.ui.theme.VividVioletContainer
+import java.util.Locale
+import kotlin.math.abs
+
+/**
+ * Audio File Mode workspace for DXR Custom AutoTune (Stage 1).
+ *
+ * Provides:
+ * - SAF WAV file import & quick-pick from existing project/library WAVs (zero mic permission needed)
+ * - Progressive analysis progress bar & cooperative cancellation
+ * - Interactive synchronized PCM Waveform (mono/stereo) + Native Pitch Contour Timeline with tap/drag seek
+ * - Play / Pause / Stop / Restart preview playback routed through the existing StudioPlaybackHost.wavPlayer
+ * - Detected note transition chips (tap to seek) & Stage 2 processing/export preparation readout
+ */
+@Composable
+fun AutoTuneFileWorkspaceSection(
+    state: AutoTuneFileUiState,
+    quickPickFiles: List<AutoTuneQuickPickFile>,
+    onImportFileClick: () -> Unit,
+    onSelectQuickPick: (AutoTuneQuickPickFile) -> Unit,
+    onReanalyzeClick: () -> Unit,
+    onCancelAnalysisClick: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onStopPlayback: () -> Unit,
+    onSeekToMs: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val screenConfig = LocalStudioScreenConfig.current
+    val analysis = state.analysis
+    val isBusy = state.status == AutoTuneFileAnalysisStatus.VALIDATING ||
+        state.status == AutoTuneFileAnalysisStatus.ANALYZING
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("autotune_file_workspace"),
+        verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
+    ) {
+        // 1. Import & Source Selection Panel
+        StudioPanel(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AudioFile,
+                        contentDescription = null,
+                        tint = ElectricBlueBright,
+                        modifier = Modifier.size(screenConfig.scaledDp(18f, minDp = 14f, maxDp = 22f))
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = state.selectedFileName ?: "AUDIO FILE PITCH ANALYZER",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("autotune_selected_file_name")
+                        )
+                        Text(
+                            text = analysis?.formatMetadataSummary()
+                                ?: "SAF WAV/PCM · Mono & Stereo · No microphone required",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                FileStatusChip(status = state.status)
+            }
+
+            Spacer(Modifier.height(screenConfig.scaledDp(10f, minDp = 6f, maxDp = 14f)))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = onImportFileClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("autotune_import_file_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                ) {
+                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Import WAV File", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                if (isBusy) {
+                    OutlinedButton(
+                        onClick = onCancelAnalysisClick,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("autotune_cancel_analysis_button"),
+                        border = BorderStroke(1.dp, StatusUnsupported.copy(alpha = 0.7f))
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "Cancel Analysis",
+                            tint = StatusUnsupported,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Cancel", color = StatusUnsupported, maxLines = 1)
+                    }
+                } else if (state.selectedSourceUri != null) {
+                    OutlinedButton(
+                        onClick = onReanalyzeClick,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("autotune_reanalyze_button"),
+                        border = BorderStroke(1.dp, StudioBorderStrong)
+                    ) {
+                        Icon(
+                            Icons.Filled.Refresh,
+                            contentDescription = "Re-Analyze",
+                            tint = ElectricBlueBright,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Re-Analyze", color = ElectricBlueBright, maxLines = 1)
+                    }
+                }
+            }
+
+            // Progressive analysis progress bar
+            if (isBusy) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = state.statusMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricBlueBright,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    val liveNote = state.liveDetectedPitch?.takeIf { it.isVoiced }?.noteWithOctave ?: "--"
+                    Text(
+                        text = "${(state.progress * 100f).toInt()}% · $liveNote",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StatusSupported
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                LinearProgressIndicator(
+                    progress = { state.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .testTag("autotune_file_progress_bar"),
+                    color = ElectricBlueBright,
+                    trackColor = StudioNavyDeep
+                )
+            }
+
+            // Error display
+            if (state.status == AutoTuneFileAnalysisStatus.ERROR && !state.errorMessage.isNullOrBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("autotune_file_error_banner"),
+                    color = StatusUnsupportedBg,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, StatusUnsupported.copy(alpha = 0.55f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = "Error",
+                            tint = StatusUnsupported,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = state.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            // Quick-pick existing project clips & library WAVs
+            if (quickPickFiles.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "PROJECT & LIBRARY WAVS",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioTextMuted
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .testTag("autotune_quickpick_row"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    quickPickFiles.take(10).forEach { file ->
+                        val isSelected = file.sourceUri == state.selectedSourceUri
+                        Surface(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onSelectQuickPick(file) },
+                            color = if (isSelected) ElectricBlueContainer else StudioNavyDeep,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSelected) ElectricBlueBright else StudioBorderSubtle
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = file.displayName,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = buildString {
+                                        append(file.originLabel)
+                                        file.durationMs?.takeIf { it > 0L }?.let {
+                                            append(" · ${formatTimeMs(it)}")
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isSelected) ElectricBlueBright else StudioTextMuted,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Empty state when no analysis is loaded yet
+        if (analysis == null && !isBusy) {
+            StudioPanel(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.GraphicEq,
+                        contentDescription = null,
+                        tint = VividVioletBright,
+                        modifier = Modifier.size(32.dp)
+                    )
+                    Text(
+                        text = "Import or select a WAV file to inspect its pitch timeline",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "Supports mono & stereo PCM (8/16/24/32-bit) and 32-bit IEEE Float WAVs. Files are streamed incrementally through the native C++ FFT-YIN engine without modifying the original source.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioTextSecondary
+                    )
+                }
+            }
+            return
+        }
+
+        // 3. Synchronized Waveform + Pitch-Analysis Timeline Canvas + Controls
+        if (analysis != null) {
+            val activePoint = remember(analysis, state.previewPositionMs) {
+                analysis.findPitchPointAt(state.previewPositionMs)
+            }
+            val activeSegment = remember(analysis, state.previewPositionMs) {
+                analysis.findNoteSegmentAt(state.previewPositionMs)
+            }
+
+            // Full-width Waveform + Pitch Contour Timeline Panel
+            StudioPanel(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("autotune_file_timeline_panel")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "WAVEFORM & DETECTED PITCH CONTOUR",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = StudioTextSecondary
+                        )
+                        Text(
+                            text = "Tap or drag timeline to seek · ${analysis.channelLabel} peaks + native F0 pitch track",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = "${formatTimeMs(state.previewPositionMs)} / ${formatTimeMs(analysis.durationMs)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ElectricBlueBright,
+                        modifier = Modifier.testTag("autotune_file_time_readout")
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                WaveformAndPitchTimelineCanvas(
+                    analysis = analysis,
+                    playheadMs = state.previewPositionMs,
+                    onSeekToMs = onSeekToMs,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(screenConfig.scaledDp(196f, minDp = 140f, maxDp = 240f))
+                        .testTag("autotune_waveform_pitch_canvas")
+                )
+
+                Spacer(Modifier.height(6.dp))
+
+                // Legend row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LegendDot(color = StatusSupported, label = "In Tune (±8c)")
+                        LegendDot(color = ElectricBlueBright, label = "Near (±20c)")
+                        LegendDot(color = VividVioletBright, label = "Drift (>20c)")
+                    }
+                    Text(
+                        text = if (analysis.summary.minMidiNote >= 0) {
+                            "Range: ${analysis.summary.minNoteLabel} – ${analysis.summary.maxNoteLabel}"
+                        } else {
+                            "Range: Unvoiced"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextSecondary
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // Seek slider + Play / Pause / Stop / Restart controls
+                val maxDur = analysis.durationMs.coerceAtLeast(1L).toFloat()
+                Slider(
+                    value = state.previewPositionMs.coerceIn(0L, analysis.durationMs).toFloat(),
+                    onValueChange = { onSeekToMs(it.toLong()) },
+                    valueRange = 0f..maxDur,
+                    colors = SliderDefaults.colors(
+                        thumbColor = ElectricBlueBright,
+                        activeTrackColor = ElectricBlue,
+                        inactiveTrackColor = StudioNavyDeep
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("autotune_file_seek_slider")
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onTogglePlayPause,
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .heightIn(min = 48.dp)
+                            .testTag("autotune_file_play_pause_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (state.isPreviewPlaying) VividViolet else ElectricBlue
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (state.isPreviewPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (state.isPreviewPlaying) "Pause Preview" else "Play Preview",
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = when {
+                                state.isPreviewPlaying -> "Pause Preview"
+                                state.isPreviewPaused -> "Resume Preview"
+                                else -> "Play Preview"
+                            },
+                            maxLines = 1
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { onSeekToMs(0L) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("autotune_file_restart_button"),
+                        border = BorderStroke(1.dp, StudioBorderStrong)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Replay,
+                            contentDescription = "Return to Start",
+                            tint = ElectricBlueBright,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onStopPlayback,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("autotune_file_stop_button"),
+                        border = BorderStroke(1.dp, StudioBorderStrong)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = "Stop Preview",
+                            tint = StatusUnsupported,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            // 4. Playhead Pitch Readout + Stage 2 Export Preparation (2-column in landscape/wide, stacked in portrait)
+            if (screenConfig.useMultiPanelLayout) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)
+                ) {
+                    PlayheadPitchReadoutPanel(
+                        point = activePoint,
+                        segment = activeSegment,
+                        analysis = analysis,
+                        modifier = Modifier.weight(1.1f)
+                    )
+                    Stage2PreparationPanel(
+                        analysis = analysis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            } else {
+                PlayheadPitchReadoutPanel(
+                    point = activePoint,
+                    segment = activeSegment,
+                    analysis = analysis,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Stage2PreparationPanel(
+                    analysis = analysis,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            // 5. Note Transitions Strip (tappable to jump straight to any detected note)
+            if (analysis.noteSegments.isNotEmpty()) {
+                StudioPanel(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "DETECTED NOTE TRANSITIONS (${analysis.noteSegments.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = StudioTextSecondary
+                        )
+                        Text(
+                            text = "Tap any note to seek",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ElectricBlueBright
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .testTag("autotune_note_transitions_row"),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        analysis.noteSegments.take(48).forEach { seg ->
+                            val isCurrent = activeSegment == seg
+                            val accent = centsAccentColor(seg.averageCentsDeviation, isVoiced = true)
+                            Surface(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onSeekToMs(seg.startTimeMs) },
+                                color = if (isCurrent) ElectricBlueContainer else StudioNavyDeep,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isCurrent) ElectricBlueBright else accent.copy(alpha = 0.45f)
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = seg.noteWithOctave,
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = accent
+                                        )
+                                        val sign = if (seg.averageCentsDeviation >= 0f) "+" else ""
+                                        Text(
+                                            text = String.format(Locale.US, "%s%.0fc", sign, seg.averageCentsDeviation),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White
+                                        )
+                                    }
+                                    Text(
+                                        text = "${formatTimeMs(seg.startTimeMs)} · ${seg.durationMs}ms",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioTextMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WaveformAndPitchTimelineCanvas(
+    analysis: AudioFilePitchAnalysis,
+    playheadMs: Long,
+    onSeekToMs: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val durationMs = analysis.durationMs.coerceAtLeast(1L)
+    val minMidi = (if (analysis.summary.minMidiNote >= 0) analysis.summary.minMidiNote - 3 else 45).coerceAtLeast(24)
+    val maxMidi = (if (analysis.summary.maxMidiNote >= 0) analysis.summary.maxMidiNote + 3 else 76)
+        .coerceAtLeast(minMidi + 12)
+    val midiSpan = (maxMidi - minMidi).toFloat()
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(StudioNavyDeep)
+            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(10.dp))
+            .pointerInput(durationMs) {
+                detectTapGestures { offset ->
+                    val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onSeekToMs((frac * durationMs).toLong())
+                }
+            }
+            .pointerInput(durationMs) {
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                    val frac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onSeekToMs((frac * durationMs).toLong())
+                }
+            }
+    ) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+            val waveformHeight = h * 0.44f
+            val pitchTop = waveformHeight + 6f
+            val pitchHeight = (h - pitchTop - 6f).coerceAtLeast(20f)
+
+            // Divider between Waveform lane (top) and Pitch Contour lane (bottom)
+            drawLine(
+                color = StudioBorderSubtle,
+                start = Offset(0f, waveformHeight),
+                end = Offset(w, waveformHeight),
+                strokeWidth = 1.2f
+            )
+
+            // --- TOP LANE: Real PCM Waveform (Mono or Stereo L/R) ---
+            val peaks = analysis.waveformPeaks
+            val left = peaks.left
+            val right = peaks.right
+            val bucketCount = left.size.coerceAtLeast(1)
+
+            if (right != null) {
+                val laneH = waveformHeight * 0.5f
+                drawWaveformLane(left.mins, left.maxs, 0f, laneH, w, ElectricBlueBright.copy(alpha = 0.72f))
+                drawWaveformLane(right.mins, right.maxs, laneH, laneH, w, VividVioletBright.copy(alpha = 0.65f))
+                drawLine(
+                    color = StudioBorderSubtle.copy(alpha = 0.5f),
+                    start = Offset(0f, laneH),
+                    end = Offset(w, laneH),
+                    strokeWidth = 0.8f
+                )
+            } else {
+                drawWaveformLane(left.mins, left.maxs, 0f, waveformHeight, w, ElectricBlueBright.copy(alpha = 0.78f))
+            }
+
+            // --- BOTTOM LANE: Detected Pitch Contour + Note Transition Shading ---
+            // Horizontal octave / grid reference lines
+            val gridSteps = 4
+            for (g in 0..gridSteps) {
+                val y = pitchTop + (pitchHeight * g / gridSteps.toFloat())
+                drawLine(
+                    color = StudioBorderSubtle.copy(alpha = 0.35f),
+                    start = Offset(0f, y),
+                    end = Offset(w, y),
+                    strokeWidth = 0.9f
+                )
+            }
+
+            // Note segment background highlight bands
+            for (seg in analysis.noteSegments) {
+                val x1 = ((seg.startTimeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
+                val x2 = ((seg.endTimeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
+                val segY = pitchTop + pitchHeight * (1f - ((seg.midiNote - minMidi).toFloat() / midiSpan).coerceIn(0f, 1f))
+                val bandColor = centsAccentColor(seg.averageCentsDeviation, isVoiced = true)
+                drawLine(
+                    color = bandColor.copy(alpha = 0.25f),
+                    start = Offset(x1, segY),
+                    end = Offset(x2.coerceAtLeast(x1 + 2f), segY),
+                    strokeWidth = 8f,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // Pitch contour polyline connecting contiguous voiced timeline points
+            val pts = analysis.pitchPoints
+            if (pts.isNotEmpty()) {
+                var prevOffset: Offset? = null
+                var prevTimeMs = -1L
+                val maxGapMs = ((durationMs / pts.size.coerceAtLeast(1)) * 3L).coerceAtLeast(140L)
+
+                for (pt in pts) {
+                    if (!pt.isVoiced || pt.midiNote < 0) {
+                        prevOffset = null
+                        prevTimeMs = -1L
+                        continue
+                    }
+                    val x = ((pt.timeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
+                    val continuousMidi = pt.midiNote.toFloat() + (pt.centsDeviation / 100f)
+                    val normY = ((continuousMidi - minMidi) / midiSpan).coerceIn(0f, 1f)
+                    val y = pitchTop + pitchHeight * (1f - normY)
+                    val curr = Offset(x, y)
+                    val col = centsAccentColor(pt.centsDeviation, isVoiced = true)
+
+                    if (prevOffset != null && prevTimeMs >= 0L && (pt.timeMs - prevTimeMs) <= maxGapMs) {
+                        drawLine(
+                            color = col,
+                            start = prevOffset,
+                            end = curr,
+                            strokeWidth = 3f,
+                            cap = StrokeCap.Round
+                        )
+                    } else {
+                        drawCircle(color = col, radius = 2.4f, center = curr)
+                    }
+                    prevOffset = curr
+                    prevTimeMs = pt.timeMs
+                }
+            }
+
+            // --- PLAYHEAD CURSOR ---
+            val playheadX = ((playheadMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
+            drawLine(
+                color = Color.White,
+                start = Offset(playheadX, 0f),
+                end = Offset(playheadX, h),
+                strokeWidth = 2.5f
+            )
+            drawCircle(
+                color = ElectricBlueBright,
+                radius = 5f,
+                center = Offset(playheadX, waveformHeight)
+            )
+        }
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawWaveformLane(
+    mins: FloatArray,
+    maxs: FloatArray,
+    topY: Float,
+    laneHeight: Float,
+    widthPx: Float,
+    color: Color
+) {
+    val count = minOf(mins.size, maxs.size)
+    if (count <= 0) return
+    val centerY = topY + laneHeight * 0.5f
+    val halfAmp = (laneHeight * 0.44f).coerceAtLeast(2f)
+
+    // Center axis line
+    drawLine(
+        color = StudioBorderSubtle.copy(alpha = 0.35f),
+        start = Offset(0f, centerY),
+        end = Offset(widthPx, centerY),
+        strokeWidth = 0.8f
+    )
+
+    val stepX = widthPx / count.toFloat()
+    val strokeW = (stepX * 0.85f).coerceIn(1.2f, 3.5f)
+    for (i in 0 until count) {
+        val x = (i + 0.5f) * stepX
+        val yTop = centerY - (maxs[i].coerceIn(-1f, 1f) * halfAmp)
+        val yBot = centerY - (mins[i].coerceIn(-1f, 1f) * halfAmp)
+        drawLine(
+            color = color,
+            start = Offset(x, minOf(yTop, centerY - 0.8f)),
+            end = Offset(x, maxOf(yBot, centerY + 0.8f)),
+            strokeWidth = strokeW,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
+private fun PlayheadPitchReadoutPanel(
+    point: PitchTimelinePoint?,
+    segment: DetectedNoteSegment?,
+    analysis: AudioFilePitchAnalysis,
+    modifier: Modifier = Modifier
+) {
+    val isVoiced = point?.isVoiced == true
+    val accent = centsAccentColor(point?.centsDeviation ?: 0f, isVoiced)
+
+    StudioPanel(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "AT PLAYHEAD PITCH",
+                style = MaterialTheme.typography.labelMedium,
+                color = StudioTextSecondary
+            )
+            Surface(
+                color = if (isVoiced) StatusSupportedBg else StudioNavyDeep,
+                shape = RoundedCornerShape(6.dp),
+                border = BorderStroke(1.dp, if (isVoiced) StatusSupported.copy(alpha = 0.5f) else StudioBorderSubtle)
+            ) {
+                Text(
+                    text = if (isVoiced) "VOICED" else "UNVOICED",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isVoiced) StatusSupported else StudioTextMuted,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Text(
+                text = point?.noteWithOctave ?: "--",
+                style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.Bold),
+                color = accent,
+                modifier = Modifier.testTag("autotune_file_playhead_note")
+            )
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = if (isVoiced && point != null) {
+                        String.format(Locale.US, "%.2f Hz", point.frequencyHz)
+                    } else {
+                        "0.00 Hz"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White
+                )
+                val centsText = if (isVoiced && point != null) {
+                    val sign = if (point.centsDeviation >= 0f) "+" else ""
+                    String.format(Locale.US, "%s%.1f cents · %d%% conf", sign, point.centsDeviation, (point.confidence * 100f).toInt())
+                } else {
+                    "±0.0 cents · 0% conf"
+                }
+                Text(
+                    text = centsText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioTextSecondary
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = if (segment != null) {
+                "Active Note Segment: ${segment.noteWithOctave} (${formatTimeMs(segment.startTimeMs)} – ${formatTimeMs(segment.endTimeMs)})"
+            } else {
+                "Voiced Coverage: ${(analysis.summary.voicedRatio * 100f).toInt()}% · Avg |Δ|: ${String.format(Locale.US, "%.1f", analysis.summary.averageAbsCents)} cents"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioTextSecondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun Stage2PreparationPanel(
+    analysis: AudioFilePitchAnalysis,
+    modifier: Modifier = Modifier
+) {
+    val prep = analysis.exportPreparation
+    StudioPanel(
+        modifier = modifier.testTag("autotune_export_prep_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Verified,
+                    contentDescription = null,
+                    tint = StatusSupported,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "PROCESSING & EXPORT PREP",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White
+                )
+            }
+            Surface(
+                color = StatusSupportedBg,
+                shape = RoundedCornerShape(6.dp),
+                border = BorderStroke(1.dp, StatusSupported.copy(alpha = 0.5f))
+            ) {
+                Text(
+                    text = "READ-ONLY",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusSupported,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = prep.statusLabel,
+            style = MaterialTheme.typography.titleSmall,
+            color = ElectricBlueBright
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = prep.detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioTextSecondary
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Analyzed in ${analysis.summary.analysisElapsedMs} ms · ${analysis.summary.totalHopsAnalyzed} hops · " +
+                "Native DSP ${(analysis.summary.nativeEngineMemoryBytes / 1024L)} KB + Stream Buf ${(analysis.summary.streamingBufferBytes / 1024L)} KB",
+            style = MaterialTheme.typography.labelSmall,
+            color = StudioTextMuted
+        )
+    }
+}
+
+@Composable
+private fun FileStatusChip(status: AutoTuneFileAnalysisStatus) {
+    val (bg, fg) = when (status) {
+        AutoTuneFileAnalysisStatus.READY -> StatusSupportedBg to StatusSupported
+        AutoTuneFileAnalysisStatus.ANALYZING, AutoTuneFileAnalysisStatus.VALIDATING -> ElectricBlueContainer to ElectricBlueBright
+        AutoTuneFileAnalysisStatus.ERROR -> StatusUnsupportedBg to StatusUnsupported
+        AutoTuneFileAnalysisStatus.CANCELLED -> VividVioletContainer to VividVioletBright
+        AutoTuneFileAnalysisStatus.IDLE -> StudioNavyContainer to StudioTextSecondary
+    }
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, fg.copy(alpha = 0.5f))
+    ) {
+        Text(
+            text = status.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = fg,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@Composable
+private fun LegendDot(color: Color, label: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(color)
+        )
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
+    }
+}
+
+private fun centsAccentColor(centsDeviation: Float, isVoiced: Boolean): Color {
+    if (!isVoiced) return StudioTextMuted
+    val a = abs(centsDeviation)
+    return when {
+        a <= 8f -> StatusSupported
+        a <= 20f -> ElectricBlueBright
+        else -> VividVioletBright
+    }
+}
+
+private fun formatTimeMs(ms: Long): String {
+    val safe = ms.coerceAtLeast(0L)
+    val totalSeconds = safe / 1000L
+    val mins = totalSeconds / 60L
+    val secs = totalSeconds % 60L
+    val tenths = (safe % 1000L) / 100L
+    return String.format(Locale.US, "%d:%02d.%d", mins, secs, tenths)
+}

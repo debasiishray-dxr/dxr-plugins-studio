@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Piano
 import androidx.compose.material.icons.filled.PlayArrow
@@ -106,6 +107,7 @@ fun HomeScreen(
     onWavVolumeChange: (Float) -> Unit,
     arrangementProjectCount: Int = 0,
     onOpenProjects: () -> Unit = {},
+    onOpenAutoTuneTuner: () -> Unit = {},
     onOpenScreenMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -422,6 +424,18 @@ fun HomeScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        OutlinedButton(
+                            onClick = onOpenAutoTuneTuner,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("home_open_autotune_tuner_button"),
+                            border = BorderStroke(1.dp, VividViolet.copy(alpha = 0.7f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(16.dp), tint = VividVioletBright)
+                            Spacer(Modifier.width(5.dp))
+                            Text("AutoTune", color = VividVioletBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 } else {
                     OutlinedButton(
@@ -466,6 +480,24 @@ fun HomeScreen(
                                 "Arrangement Projects · Create & Manage"
                             },
                             color = ElectricBlueBright,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onOpenAutoTuneTuner,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_open_autotune_tuner_button"),
+                        border = BorderStroke(1.dp, VividViolet.copy(alpha = 0.7f))
+                    ) {
+                        Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(16.dp), tint = VividVioletBright)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "DXR Custom AutoTune · Native Pitch Tuner",
+                            color = VividVioletBright,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
