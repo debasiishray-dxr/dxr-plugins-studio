@@ -364,9 +364,11 @@ object DxrAutoTuneFileAnalyzer {
      */
     internal fun selectFileAnalysisHopSize(sampleRate: Int, totalFrames: Long): Int {
         val baseHop = when {
+            sampleRate <= 12_000 -> 128
             sampleRate <= 24_000 -> 256
             sampleRate <= 48_000 -> 512
-            else -> 1024
+            sampleRate <= 96_000 -> 1024
+            else -> 2048
         }
         val durationSeconds = totalFrames.toDouble() / sampleRate.coerceAtLeast(8_000).toDouble()
         return if (durationSeconds > 120.0) {

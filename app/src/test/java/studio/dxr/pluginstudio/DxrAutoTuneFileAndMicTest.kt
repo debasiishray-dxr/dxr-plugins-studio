@@ -689,4 +689,109 @@ class DxrAutoTuneFileAndMicTest {
         }
         assertTrue("Expected cooperative CancellationException", cancelledCaught)
     }
+
+    @Test
+    fun file08_differentSampleRates_decodeAndDetectPitchAccuratelyFrom8kTo192k() {
+        val sampleRates = listOf(8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000, 192_000)
+        val targetHz = 329.6276 // E4
+
+        for (sr in sampleRates) {
+            val frames = (sr * 0.6).toInt().coerceAtLeast(4_096)
+            val wavBytes = buildWavBytes(
+                sampleRate = sr,
+                channels = 1,
+                bitDepth = 16,
+                leftSamples = generateSine(targetHz, sr, frames, 0.6f)
+            )
+            val analysis = DxrAutoTuneFileAnalyzer.analyzeWavStream(
+                inputStream = ByteArrayInputStream(wavBytes),
+                sourceUri = "content://test/e4_${sr}hz.wav",
+                displayName = "e4_${sr}hz.wav",
+                projectId = "proj_rates"
+            ).getOrElse { err ->
+                throw AssertionError("Failed analyzing ${sr} Hz WAV: ${err.message}", err)
+            }
+
+            assertEquals("Sample rate metadata mismatch at $sr Hz", sr, analysis.sampleRate)
+            assertEquals("Frame count mismatch at $sr Hz", frames.toLong(), analysis.totalFrames)
+            val expectedDurationMs = (frames.toLong() * 1000L) / sr.toLong()
+            assertEquals("Duration mismatch at $sr Hz", expectedDurationMs, analysis.durationMs)
+            assertTrue("Expected non-empty waveform peaks at $sr Hz", analysis.waveformPeaks.bucketCount > 0)
+
+            val midPt = analysis.findPitchPointAt(expectedDurationMs / 2L)
+            assertNotNull("Missing midpoint pitch at $sr Hz", midPt)
+            assertTrue("Expected voiced pitch at $sr Hz", midPt!!.isVoiced)
+            assertEquals("Wrong note at $sr Hz", "E4", midPt.noteWithOctave)
+            val errCents = abs(centsError(midPt.frequencyHz, targetHz))
+            assertTrue("Expected < 4.0 cents error at $sr Hz, got $errCents cents", errCents < 4.0)
+        }
+
+        // Verify out-of-range sample rates fail gracefully with an explicit error
+        val tooLowWav = buildWavBytes(4_000, 1, 16, leftSamples = generateSine(440.0, 4_000, 1_024))
+        assertTrue(
+            DxrAutoTuneFileAnalyzer.analyzeWavStream(
+                ByteArrayInputStream(tooLowWav), "content://bad/4khz.wav", "4khz.wav"
+            ).isFailure
+        )
+        val tooHighWav = buildWavBytes(384_000, 1, 16, leftSamples = generateSine(440.0, 384_000, 1_024))
+        assertTrue(
+            DxrAutoTuneFileAnalyzer.analyzeWavStream(
+                ByteArrayInputStream(tooHighWav), "content://bad/384khz.wav", "384khz.wav"
+            ).isFailure
+        )
+    }
+
+    @Test
+    fun file09_playbackHeadSynchronizationSeekBoundsAndMicIndependence_verifyConsistency() {
+        val sr = 44_100
+        val segFrames = sr / 2 // 500 ms per note: C4 (261.63) -> G4 (392.00) -> C5 (523.25)
+        val freqs = listOf(261.6256, 391.9954, 523.2511)
+        val expectedNotes = listOf("C4", "G4", "C5")
+        val combined = FloatArray(segFrames * freqs.size)
+        for (i in freqs.indices) {
+            val s = generateSine(freqs[i], sr, segFrames, 0.55f)
+            System.arraycopy(s, 0, combined, i * segFrames, segFrames)
+        }
+
+        val stereoWav = buildWavBytes(sr, channels = 2, bitDepth = 16, leftSamples = combined, rightSamples = combined)
+        val analysis = DxrAutoTuneFileAnalyzer.analyzeWavStream(
+            inputStream = ByteArrayInputStream(stereoWav),
+            sourceUri = "content://test/sync_stereo.wav",
+            displayName = "sync_stereo.wav",
+            projectId = "proj_sync"
+        ).getOrThrow()
+
+        // Verify seek clamping at negative & beyond-duration boundaries
+        assertEquals(0L, WavAudioPlayerController.clampSeekPositionMs(-250L, analysis.durationMs))
+        assertEquals(analysis.durationMs, WavAudioPlayerController.clampSeekPositionMs(analysis.durationMs + 5_000L, analysis.durationMs))
+
+        // Simulate seeking to 500 ms, then advancing hardware AudioTrack head by +250 ms and +750 ms
+        val seekBaseMs = 500L
+        val seekBaseFrame = WavAudioPlayerController.msToFrameIndex(seekBaseMs, sr, analysis.totalFrames)
+        val headBaseline = 12_000L
+
+        val at750Frame = WavAudioPlayerController.computeAbsolutePlaybackFrame(
+            seekBaseFrames = seekBaseFrame,
+            currentHeadFrames = headBaseline + (sr / 4L),
+            headBaselineFrames = headBaseline,
+            totalFrames = analysis.totalFrames
+        )
+        val at750Ms = (at750Frame * 1000L) / sr.toLong()
+        assertEquals("G4", analysis.findPitchPointAt(at750Ms)?.noteWithOctave)
+        assertEquals("G4", analysis.findNoteSegmentAt(at750Ms)?.noteWithOctave)
+
+        val at1250Frame = WavAudioPlayerController.computeAbsolutePlaybackFrame(
+            seekBaseFrames = seekBaseFrame,
+            currentHeadFrames = headBaseline + ((sr * 3L) / 4L),
+            headBaselineFrames = headBaseline,
+            totalFrames = analysis.totalFrames
+        )
+        val at1250Ms = (at1250Frame * 1000L) / sr.toLong()
+        assertEquals("C5", analysis.findPitchPointAt(at1250Ms)?.noteWithOctave)
+        assertEquals("C5", analysis.findNoteSegmentAt(at1250Ms)?.noteWithOctave)
+
+        // Verify restart-to-zero maps back to C4 and byte offset is strictly frame-aligned (4 bytes/frame stereo PCM16)
+        assertEquals(0L, WavAudioPlayerController.frameToDataByteOffset(0L, bytesPerFrame = 4))
+        assertEquals("C4", analysis.findPitchPointAt(250L)?.noteWithOctave)
+    }
 }

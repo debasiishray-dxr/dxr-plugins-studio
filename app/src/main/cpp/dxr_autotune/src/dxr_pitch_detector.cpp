@@ -11,13 +11,15 @@ constexpr float kMinPositive = 1e-12f;
 constexpr float kFallbackThreshold = 0.28f;
 constexpr float kHarmonicSuperiorityRatio = 0.45f;
 constexpr float kHarmonicMinAbsoluteDrop = 0.025f;
-constexpr int32_t kMaxWindowSize = 4096;
+constexpr int32_t kMaxWindowSize = 8192;
 constexpr int32_t kMinWindowSize = 512;
 
 int32_t selectAutoWindowSize(int32_t sample_rate) noexcept {
+    if (sample_rate <= 12000) return 512;
     if (sample_rate <= 24000) return 1024;
     if (sample_rate <= 50000) return 2048;
-    return 4096;
+    if (sample_rate <= 100000) return 4096;
+    return 8192;
 }
 
 int32_t roundUpPowerOfTwo(int32_t value, int32_t min_pow2, int32_t max_pow2) noexcept {
@@ -31,7 +33,7 @@ int32_t roundUpPowerOfTwo(int32_t value, int32_t min_pow2, int32_t max_pow2) noe
 
 void DxrPitchDetector::configure(const PitchEngineConfig& requested) {
     config_ = requested;
-    config_.sample_rate = std::clamp(requested.sample_rate, 16000, 96000);
+    config_.sample_rate = std::clamp(requested.sample_rate, 8000, 192000);
     config_.min_frequency_hz = std::clamp(requested.min_frequency_hz, 40.0f, 400.0f);
     config_.max_frequency_hz = std::clamp(requested.max_frequency_hz, config_.min_frequency_hz + 50.0f, 3000.0f);
     config_.yin_threshold = std::clamp(requested.yin_threshold, 0.05f, 0.40f);
@@ -46,7 +48,7 @@ void DxrPitchDetector::configure(const PitchEngineConfig& requested) {
     if (requested.hop_size > 0) {
         config_.hop_size = std::clamp(requested.hop_size, 32, target_window / 2);
     } else {
-        config_.hop_size = std::clamp(target_window / 8, 64, 512);
+        config_.hop_size = std::clamp(target_window / 8, 64, 1024);
     }
 
     integration_window_ = config_.analysis_window_size / 2;
