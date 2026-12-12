@@ -47,7 +47,9 @@ import studio.dxr.pluginstudio.audio.WavPlaybackState
 import studio.dxr.pluginstudio.audio.WavPlaybackStatus
 import studio.dxr.pluginstudio.autotune.AutoTuneFileUiState
 import studio.dxr.pluginstudio.autotune.AutoTuneInputMode
+import studio.dxr.pluginstudio.autotune.AutoTuneQuantizerConfig
 import studio.dxr.pluginstudio.autotune.AutoTuneQuickPickFile
+import studio.dxr.pluginstudio.autotune.AutoTuneScaleType
 import studio.dxr.pluginstudio.autotune.AutoTuneTunerUiState
 import studio.dxr.pluginstudio.autotune.DxrAutoTuneFileController
 import studio.dxr.pluginstudio.autotune.DxrAutoTuneTunerController
@@ -168,9 +170,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val waveformRepository = ArrangementWaveformRepository(appContext)
     private val waveformJobs = mutableMapOf<String, Job>()
 
-    // DXR Custom AutoTune (Stage 1) — Dual-Mode (Live Microphone + Audio File) Native Pitch Analysis
+    // DXR Custom AutoTune (Stages 1 & 2) — Dual-Mode (Live Microphone + Audio File) Native Pitch & Quantization
     private val _autoTuneInputMode = MutableStateFlow(AutoTuneInputMode.MICROPHONE)
     val autoTuneInputMode: StateFlow<AutoTuneInputMode> = _autoTuneInputMode.asStateFlow()
+
+    private val _autoTuneQuantizerConfig = MutableStateFlow(AutoTuneQuantizerConfig())
+    val autoTuneQuantizerConfig: StateFlow<AutoTuneQuantizerConfig> = _autoTuneQuantizerConfig.asStateFlow()
 
     private val autoTuneTunerController = DxrAutoTuneTunerController(appContext)
     val autoTuneTunerState: StateFlow<AutoTuneTunerUiState> = autoTuneTunerController.uiState
@@ -1750,7 +1755,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 state = snapshot,
                 sampleRate = settings.value.sampleRate,
                 mixerConfig = mixerConfig.value,
-                routingState = mixerRoutingState.value
+                routingState = mixerRoutingState.value,
+                autoTuneConfig = _autoTuneQuantizerConfig.value
             )
             result.fold(
                 onSuccess = { saved ->
@@ -1796,7 +1802,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 applyRestoredProjectState(
                     restored = restored.arrangementState,
                     restoredMixerConfig = restored.mixerConfig,
-                    restoredRoutingState = restored.routingState
+                    restoredRoutingState = restored.routingState,
+                    restoredAutoTuneConfig = restored.autoTuneConfig
                 )
             }
         }.onFailure { err ->
@@ -1812,7 +1819,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun applyRestoredProjectState(
         restored: ArrangementState,
         restoredMixerConfig: AudioMixerConfig? = null,
-        restoredRoutingState: MixerRoutingState = MixerRoutingState()
+        restoredRoutingState: MixerRoutingState = MixerRoutingState(),
+        restoredAutoTuneConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig()
     ) {
         // Always stop playback safely when restoring or switching projects (never auto-play on open)
         playbackHost.stopArrangementFromUi()
@@ -1827,6 +1835,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (restoredMixerConfig != null) {
                 audioEngine.updateMixerConfig { restoredMixerConfig }
             }
+            val cleanAutoTune = restoredAutoTuneConfig.sanitized()
+            _autoTuneQuantizerConfig.value = cleanAutoTune
+            autoTuneTunerController.updateQuantizerConfig(cleanAutoTune)
+            autoTuneFileController.updateQuantizerConfig(cleanAutoTune)
             playbackHost.arrangementPlaybackEngine.updateSnapshot(arrangementController.state.value)
         } finally {
             suppressAutosave.set(false)
@@ -1865,7 +1877,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 sampleRate = settings.value.sampleRate
             )
             result.onSuccess { created ->
-                applyRestoredProjectState(created, AudioMixerConfig(), MixerRoutingState())
+                applyRestoredProjectState(
+                    restored = created,
+                    restoredMixerConfig = AudioMixerConfig(),
+                    restoredRoutingState = MixerRoutingState(),
+                    restoredAutoTuneConfig = AutoTuneQuantizerConfig()
+                )
                 postStatus("Created project \"${created.projectName}\"")
                 onCreated()
             }.onFailure { err ->
@@ -1888,7 +1905,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 applyRestoredProjectState(
                     restored = restored.arrangementState,
                     restoredMixerConfig = restored.mixerConfig,
-                    restoredRoutingState = restored.routingState
+                    restoredRoutingState = restored.routingState,
+                    restoredAutoTuneConfig = restored.autoTuneConfig
                 )
                 postStatus("Opened \"${restored.arrangementState.projectName}\"")
                 onOpened()
@@ -1959,7 +1977,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 if (deletingActive) {
                     val next = projectRepository.loadLastOrMostRecentProjectWithMixer(preferredProjectId = null).getOrNull()
                     if (next != null) {
-                        applyRestoredProjectState(next.arrangementState, next.mixerConfig, next.routingState)
+                        applyRestoredProjectState(
+                            restored = next.arrangementState,
+                            restoredMixerConfig = next.mixerConfig,
+                            restoredRoutingState = next.routingState,
+                            restoredAutoTuneConfig = next.autoTuneConfig
+                        )
                     } else {
                         val blank = ProjectPersistenceMapper.toArrangementState(
                             ProjectPersistenceMapper.createEmptyProjectBundle(
@@ -1971,6 +1994,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         try {
                             arrangementController.loadProjectState(blank)
                             audioEngine.setRoutingState(MixerRoutingState())
+                            val defaultAt = AutoTuneQuantizerConfig()
+                            _autoTuneQuantizerConfig.value = defaultAt
+                            autoTuneTunerController.updateQuantizerConfig(defaultAt)
+                            autoTuneFileController.updateQuantizerConfig(defaultAt)
                             playbackHost.arrangementPlaybackEngine.updateSnapshot(arrangementController.state.value)
                         } finally {
                             suppressAutosave.set(false)
@@ -2156,6 +2183,76 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun seekAutoTuneFilePreviewTo(positionMs: Long) {
         autoTuneFileController.seekPreviewTo(positionMs)
+    }
+
+    // ---- DXR Custom AutoTune (Stage 2) Key, Scale & Quantization Controls ----
+
+    private fun applyAutoTuneQuantizerConfig(
+        transform: (AutoTuneQuantizerConfig) -> AutoTuneQuantizerConfig
+    ) {
+        val updated = transform(_autoTuneQuantizerConfig.value).sanitized()
+        if (updated == _autoTuneQuantizerConfig.value) return
+        _autoTuneQuantizerConfig.value = updated
+        autoTuneTunerController.updateQuantizerConfig(updated)
+        autoTuneFileController.updateQuantizerConfig(updated)
+        if (!suppressAutosave.get()) {
+            scheduleDebouncedAutosave()
+        }
+    }
+
+    fun updateAutoTuneRootNote(rootNote: Int) {
+        applyAutoTuneQuantizerConfig { it.copy(rootNote = rootNote) }
+    }
+
+    fun updateAutoTuneScaleType(scaleType: AutoTuneScaleType) {
+        applyAutoTuneQuantizerConfig { current ->
+            val nextCustomMask = if (scaleType == AutoTuneScaleType.CUSTOM &&
+                current.scaleType != AutoTuneScaleType.CUSTOM
+            ) {
+                current.activeRelativeMask()
+            } else {
+                current.customScaleMask
+            }
+            current.copy(scaleType = scaleType, customScaleMask = nextCustomMask)
+        }
+    }
+
+    fun toggleAutoTuneCustomScaleInterval(semitoneOffset: Int) {
+        val bit = 1 shl (((semitoneOffset % 12) + 12) % 12)
+        applyAutoTuneQuantizerConfig { current ->
+            val baseMask = if (current.scaleType == AutoTuneScaleType.CUSTOM) {
+                current.customScaleMask
+            } else {
+                current.activeRelativeMask()
+            }
+            val toggled = baseMask xor bit
+            // Guarantee at least 1 active note remains in the custom scale
+            val safeMask = if ((toggled and 0x0FFF) == 0) baseMask else (toggled and 0x0FFF)
+            current.copy(
+                scaleType = AutoTuneScaleType.CUSTOM,
+                customScaleMask = safeMask
+            )
+        }
+    }
+
+    fun updateAutoTuneA4Reference(a4Hz: Float) {
+        applyAutoTuneQuantizerConfig { it.copy(a4ReferenceHz = a4Hz) }
+    }
+
+    fun updateAutoTuneOctaveRange(minOctave: Int, maxOctave: Int) {
+        applyAutoTuneQuantizerConfig {
+            val lo = minOctave.coerceIn(0, 8)
+            val hi = maxOctave.coerceIn(lo, 8)
+            it.copy(minOctave = lo, maxOctave = hi)
+        }
+    }
+
+    fun updateAutoTuneMinConfidence(minConfidence: Float) {
+        applyAutoTuneQuantizerConfig { it.copy(minConfidence = minConfidence) }
+    }
+
+    fun resetAutoTuneQuantizerDefaults() {
+        applyAutoTuneQuantizerConfig { AutoTuneQuantizerConfig() }
     }
 
     override fun onCleared() {

@@ -13,6 +13,7 @@ import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 import studio.dxr.pluginstudio.audio.MixerRoutingGraph
+import studio.dxr.pluginstudio.autotune.AutoTuneScaleType
 
 /**
  * Persistent Arrangement Project metadata record stored in Room.
@@ -242,6 +243,35 @@ data class MixerAuxSendEntity(
 )
 
 /**
+ * Project-scoped DXR Custom AutoTune Stage 2 Key, Scale, Custom Scale, Tuning Reference,
+ * Octave Range, and quantization stability settings stored alongside each [ProjectEntity].
+ * Automatically removed via ON DELETE CASCADE when its parent project is deleted.
+ */
+@Entity(
+    tableName = "project_autotune_settings",
+    foreignKeys = [
+        ForeignKey(
+            entity = ProjectEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["projectId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ]
+)
+data class ProjectAutoTuneSettingsEntity(
+    @PrimaryKey val projectId: String,
+    val rootNote: Int = 0,
+    val scaleTypeName: String = AutoTuneScaleType.CHROMATIC.name,
+    val customScaleMask: Int = 0x0FFF,
+    val a4ReferenceHz: Float = 440.0f,
+    val minOctave: Int = 1,
+    val maxOctave: Int = 6,
+    val minConfidence: Float = 0.72f,
+    val hysteresisCents: Float = 18.0f,
+    val stabilityHoldHops: Int = 2
+)
+
+/**
  * Lightweight projection for the Project Browser list displaying track & clip counts
  * without loading full child tables into memory.
  */
@@ -253,7 +283,8 @@ data class ProjectSummaryRow(
 
 /**
  * Complete relational bundle for loading, saving, or duplicating a single Arrangement project
- * including tracks, clips, unified mixer settings, Sub-Buses, Auxiliary Return Buses, and Sends.
+ * including tracks, clips, unified mixer settings, Sub-Buses, Auxiliary Return Buses, Sends,
+ * and AutoTune Stage 2 quantization settings.
  */
 data class ProjectWithArrangement(
     val project: ProjectEntity,
@@ -261,8 +292,24 @@ data class ProjectWithArrangement(
     val clips: List<AudioClipEntity>,
     val mixerSettings: ProjectMixerSettingsEntity? = null,
     val buses: List<MixerBusEntity> = emptyList(),
-    val auxSends: List<MixerAuxSendEntity> = emptyList()
+    val auxSends: List<MixerAuxSendEntity> = emptyList(),
+    val autoTuneSettings: ProjectAutoTuneSettingsEntity? = null
 )
+
+@Dao
+interface ProjectAutoTuneSettingsDao {
+    @Query("SELECT * FROM project_autotune_settings WHERE projectId = :projectId LIMIT 1")
+    suspend fun getForProject(projectId: String): ProjectAutoTuneSettingsEntity?
+
+    @Query("SELECT * FROM project_autotune_settings WHERE projectId = :projectId LIMIT 1")
+    fun observeForProject(projectId: String): Flow<ProjectAutoTuneSettingsEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(settings: ProjectAutoTuneSettingsEntity)
+
+    @Query("DELETE FROM project_autotune_settings WHERE projectId = :projectId")
+    suspend fun deleteForProject(projectId: String)
+}
 
 @Dao
 interface ProjectMixerSettingsDao {
@@ -428,9 +475,13 @@ interface ProjectDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMixerSettings(settings: ProjectMixerSettingsEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAutoTuneSettings(settings: ProjectAutoTuneSettingsEntity)
+
     /**
      * Atomically saves a project along with all of its tracks, audio clips, unified mixer
-     * settings, Sub-Buses, Auxiliary Return Buses, and Auxiliary Sends inside one SQLite transaction.
+     * settings, Sub-Buses, Auxiliary Return Buses, Auxiliary Sends, and AutoTune Stage 2 settings
+     * inside one SQLite transaction.
      * Uses INSERT-or-UPDATE on [projects] (never INSERT OR REPLACE) so parent rows never fire
      * spurious ON DELETE CASCADE triggers before child synchronization.
      */
@@ -441,7 +492,8 @@ interface ProjectDao {
         clips: List<AudioClipEntity>,
         mixerSettings: ProjectMixerSettingsEntity? = null,
         buses: List<MixerBusEntity> = emptyList(),
-        auxSends: List<MixerAuxSendEntity> = emptyList()
+        auxSends: List<MixerAuxSendEntity> = emptyList(),
+        autoTuneSettings: ProjectAutoTuneSettingsEntity? = null
     ) {
         val insertedRowId = insertProjectIgnore(project)
         if (insertedRowId == -1L) {
@@ -465,6 +517,9 @@ interface ProjectDao {
         }
         if (mixerSettings != null) {
             upsertMixerSettings(mixerSettings)
+        }
+        if (autoTuneSettings != null) {
+            upsertAutoTuneSettings(autoTuneSettings)
         }
     }
 }

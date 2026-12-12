@@ -117,13 +117,79 @@ object DxrAutoTuneNativeBridge {
         handle: Long,
         outResult: DoubleArray
     ): Boolean
+
+    external fun nativeConfigureQuantizer(
+        handle: Long,
+        rootNote: Int,
+        scaleTypeId: Int,
+        customScaleMask: Int,
+        a4ReferenceHz: Float,
+        minOctave: Int,
+        maxOctave: Int,
+        minConfidence: Float,
+        hysteresisCents: Float,
+        stabilityHoldHops: Int
+    )
+
+    external fun nativeQuantizePitchSequence(
+        rootNote: Int,
+        scaleTypeId: Int,
+        customScaleMask: Int,
+        a4ReferenceHz: Float,
+        minOctave: Int,
+        maxOctave: Int,
+        minConfidence: Float,
+        hysteresisCents: Float,
+        stabilityHoldHops: Int,
+        inFreqsHz: FloatArray,
+        inConfidences: FloatArray,
+        inVoicedFlags: BooleanArray,
+        outPackedPoints: DoubleArray
+    ): Boolean
+
+    /**
+     * Quantizes a sequence of original pitch contour points through the native C++17
+     * [DxrNoteQuantizer] without re-decoding audio. Returns a packed DoubleArray of
+     * `inFreqsHz.size * PitchDetectionResult.QUANTIZED_POINT_FIELD_COUNT`, or null on failure.
+     */
+    fun quantizePitchSequence(
+        config: AutoTuneQuantizerConfig,
+        freqsHz: FloatArray,
+        confidences: FloatArray,
+        voicedFlags: BooleanArray
+    ): DoubleArray? {
+        if (!ensureLoaded()) return null
+        val count = freqsHz.size
+        if (count == 0) return DoubleArray(0)
+        if (confidences.size < count || voicedFlags.size < count) return null
+
+        val clean = config.sanitized()
+        val out = DoubleArray(count * PitchDetectionResult.QUANTIZED_POINT_FIELD_COUNT)
+        val ok = nativeQuantizePitchSequence(
+            rootNote = clean.rootNote,
+            scaleTypeId = clean.scaleType.nativeId,
+            customScaleMask = clean.customScaleMask,
+            a4ReferenceHz = clean.a4ReferenceHz,
+            minOctave = clean.minOctave,
+            maxOctave = clean.maxOctave,
+            minConfidence = clean.minConfidence,
+            hysteresisCents = clean.hysteresisCents,
+            stabilityHoldHops = clean.stabilityHoldHops,
+            inFreqsHz = freqsHz,
+            inConfidences = confidences,
+            inVoicedFlags = voicedFlags,
+            outPackedPoints = out
+        )
+        return if (ok) out else null
+    }
 }
 
 /**
  * RAII-style Kotlin handle wrapper around a native C++ `DxrAutoTuneEngine` instance.
  */
 class NativeAutoTuneSession(
-    initialConfig: PitchEngineConfig = PitchEngineConfig()
+    initialConfig: PitchEngineConfig = PitchEngineConfig(),
+    initialQuantizerConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig()
 ) : Closeable {
 
     private var nativeHandle: Long = 0L
@@ -141,6 +207,9 @@ class NativeAutoTuneSession(
                 silenceThresholdDb = initialConfig.silenceThresholdDb,
                 a4ReferenceHz = initialConfig.a4ReferenceHz
             )
+            if (nativeHandle != 0L) {
+                configureQuantizer(initialQuantizerConfig)
+            }
         }
     }
 
@@ -163,6 +232,24 @@ class NativeAutoTuneSession(
             yinThreshold = config.yinThreshold,
             silenceThresholdDb = config.silenceThresholdDb,
             a4ReferenceHz = config.a4ReferenceHz
+        )
+    }
+
+    fun configureQuantizer(config: AutoTuneQuantizerConfig) {
+        val h = nativeHandle
+        if (h == 0L) return
+        val clean = config.sanitized()
+        DxrAutoTuneNativeBridge.nativeConfigureQuantizer(
+            handle = h,
+            rootNote = clean.rootNote,
+            scaleTypeId = clean.scaleType.nativeId,
+            customScaleMask = clean.customScaleMask,
+            a4ReferenceHz = clean.a4ReferenceHz,
+            minOctave = clean.minOctave,
+            maxOctave = clean.maxOctave,
+            minConfidence = clean.minConfidence,
+            hysteresisCents = clean.hysteresisCents,
+            stabilityHoldHops = clean.stabilityHoldHops
         )
     }
 

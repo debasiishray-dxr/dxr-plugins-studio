@@ -10,9 +10,11 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -33,6 +35,8 @@ import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -45,15 +49,18 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -149,7 +156,7 @@ fun AutoTuneFileWorkspaceSection(
                         )
                         Text(
                             text = analysis?.formatMetadataSummary()
-                                ?: "SAF WAV/PCM · Mono & Stereo · No microphone required",
+                                ?: "SAF WAV · MP3 · FLAC · Mono & Stereo · No mic required",
                             style = MaterialTheme.typography.labelSmall,
                             color = StudioTextSecondary,
                             maxLines = 1,
@@ -178,7 +185,7 @@ fun AutoTuneFileWorkspaceSection(
                 ) {
                     Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Import WAV File", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Import Audio (WAV/MP3/FLAC)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
 
                 if (isBusy) {
@@ -361,12 +368,12 @@ fun AutoTuneFileWorkspaceSection(
                         modifier = Modifier.size(32.dp)
                     )
                     Text(
-                        text = "Import or select a WAV file to inspect its pitch timeline",
+                        text = "Import or select a WAV, MP3, or FLAC file to inspect its pitch timeline",
                         style = MaterialTheme.typography.titleSmall,
                         color = Color.White
                     )
                     Text(
-                        text = "Supports mono & stereo PCM (8/16/24/32-bit) and 32-bit IEEE Float WAVs. Files are streamed incrementally through the native C++ FFT-YIN engine without modifying the original source.",
+                        text = "Supports mono & stereo WAV (PCM/Float), MP3, and lossless FLAC. Files stream incrementally through the native C++ FFT-YIN & Quantizer engine without modifying the original source.",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextSecondary
                     )
@@ -375,7 +382,7 @@ fun AutoTuneFileWorkspaceSection(
             return
         }
 
-        // 3. Synchronized Waveform + Pitch-Analysis Timeline Canvas + Controls
+        // 3. Synchronized Waveform + Dual Pitch Contour Timeline Canvas + Controls
         if (analysis != null) {
             val activePoint = remember(analysis, state.previewPositionMs) {
                 analysis.findPitchPointAt(state.previewPositionMs)
@@ -383,8 +390,9 @@ fun AutoTuneFileWorkspaceSection(
             val activeSegment = remember(analysis, state.previewPositionMs) {
                 analysis.findNoteSegmentAt(state.previewPositionMs)
             }
+            var timelineZoom by rememberSaveable { mutableFloatStateOf(1f) }
 
-            // Full-width Waveform + Pitch Contour Timeline Panel
+            // Full-width Waveform + Dual Original/Quantized Pitch Contour Timeline Panel
             StudioPanel(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -397,54 +405,90 @@ fun AutoTuneFileWorkspaceSection(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "WAVEFORM & DETECTED PITCH CONTOUR",
+                            text = "WAVEFORM · ORIGINAL vs QUANTIZED TARGET CONTOUR",
                             style = MaterialTheme.typography.labelMedium,
-                            color = StudioTextSecondary
+                            color = StudioTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Tap or drag timeline to seek · ${analysis.channelLabel} peaks + native F0 pitch track",
+                            text = "${analysis.quantizerConfig.displayKeyScaleLabel} · Tap/drag to seek · Zoom ${timelineZoom.toInt()}x",
                             style = MaterialTheme.typography.labelSmall,
                             color = StudioTextMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Text(
-                        text = "${formatTimeMs(state.previewPositionMs)} / ${formatTimeMs(analysis.durationMs)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = ElectricBlueBright,
-                        modifier = Modifier.testTag("autotune_file_time_readout")
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        IconButton(
+                            onClick = { timelineZoom = (timelineZoom / 2f).coerceAtLeast(1f) },
+                            enabled = timelineZoom > 1f,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("autotune_timeline_zoom_out")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ZoomOut,
+                                contentDescription = "Zoom Out Timeline",
+                                tint = if (timelineZoom > 1f) ElectricBlueBright else StudioTextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { timelineZoom = (timelineZoom * 2f).coerceAtMost(8f) },
+                            enabled = timelineZoom < 8f,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("autotune_timeline_zoom_in")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ZoomIn,
+                                contentDescription = "Zoom In Timeline",
+                                tint = if (timelineZoom < 8f) ElectricBlueBright else StudioTextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Text(
+                            text = "${formatTimeMs(state.previewPositionMs)} / ${formatTimeMs(analysis.durationMs)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ElectricBlueBright,
+                            modifier = Modifier.testTag("autotune_file_time_readout")
+                        )
+                    }
                 }
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
 
                 WaveformAndPitchTimelineCanvas(
                     analysis = analysis,
                     playheadMs = state.previewPositionMs,
+                    zoomFactor = timelineZoom,
                     onSeekToMs = onSeekToMs,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(screenConfig.scaledDp(196f, minDp = 140f, maxDp = 240f))
+                        .height(screenConfig.scaledDp(204f, minDp = 148f, maxDp = 248f))
                         .testTag("autotune_waveform_pitch_canvas")
                 )
 
                 Spacer(Modifier.height(6.dp))
 
-                // Legend row
+                // Legend row distinguishing Original Pitch, Quantized Target, and Unvoiced/Gated regions
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        LegendDot(color = StatusSupported, label = "In Tune (±8c)")
-                        LegendDot(color = ElectricBlueBright, label = "Near (±20c)")
-                        LegendDot(color = VividVioletBright, label = "Drift (>20c)")
+                        LegendDot(color = ElectricBlueBright, label = "Original Pitch")
+                        LegendDot(color = StatusSupported, label = "Target Note")
+                        LegendDot(color = StudioTextMuted.copy(alpha = 0.65f), label = "Unvoiced")
                     }
                     Text(
                         text = if (analysis.summary.minMidiNote >= 0) {
-                            "Range: ${analysis.summary.minNoteLabel} – ${analysis.summary.maxNoteLabel}"
+                            "Range: ${analysis.summary.minNoteLabel}–${analysis.summary.maxNoteLabel}"
                         } else {
                             "Range: Unvoiced"
                         },
@@ -614,14 +658,26 @@ fun AutoTuneFileWorkspaceSection(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
+                                        val noteMapping = if (seg.dominantTargetMidiNote >= 0 &&
+                                            seg.dominantTargetMidiNote != seg.midiNote
+                                        ) {
+                                            "${seg.noteWithOctave}→${seg.targetNoteWithOctave}"
+                                        } else {
+                                            seg.noteWithOctave
+                                        }
                                         Text(
-                                            text = seg.noteWithOctave,
+                                            text = noteMapping,
                                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                            color = accent
+                                            color = if (seg.dominantTargetMidiNote >= 0) StatusSupported else accent
                                         )
-                                        val sign = if (seg.averageCentsDeviation >= 0f) "+" else ""
+                                        val delta = if (seg.dominantTargetMidiNote >= 0) {
+                                            seg.averageCorrectionCents
+                                        } else {
+                                            seg.averageCentsDeviation
+                                        }
+                                        val sign = if (delta >= 0f) "+" else ""
                                         Text(
-                                            text = String.format(Locale.US, "%s%.0fc", sign, seg.averageCentsDeviation),
+                                            text = String.format(Locale.US, "%s%.0fc", sign, delta),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color.White
                                         )
@@ -645,146 +701,244 @@ fun AutoTuneFileWorkspaceSection(
 private fun WaveformAndPitchTimelineCanvas(
     analysis: AudioFilePitchAnalysis,
     playheadMs: Long,
+    zoomFactor: Float,
     onSeekToMs: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val durationMs = analysis.durationMs.coerceAtLeast(1L)
-    val minMidi = (if (analysis.summary.minMidiNote >= 0) analysis.summary.minMidiNote - 3 else 45).coerceAtLeast(24)
-    val maxMidi = (if (analysis.summary.maxMidiNote >= 0) analysis.summary.maxMidiNote + 3 else 76)
-        .coerceAtLeast(minMidi + 12)
+    val minDetected = if (analysis.summary.minMidiNote >= 0) analysis.summary.minMidiNote else 48
+    val maxDetected = if (analysis.summary.maxMidiNote >= 0) analysis.summary.maxMidiNote else 72
+    val targetMin = analysis.pitchPoints.asSequence()
+        .filter { it.isTargetValid && it.targetMidiNote >= 0 }
+        .minOfOrNull { it.targetMidiNote } ?: minDetected
+    val targetMax = analysis.pitchPoints.asSequence()
+        .filter { it.isTargetValid && it.targetMidiNote >= 0 }
+        .maxOfOrNull { it.targetMidiNote } ?: maxDetected
+    val minMidi = (minOf(minDetected, targetMin) - 3).coerceAtLeast(24)
+    val maxMidi = (maxOf(maxDetected, targetMax) + 3).coerceAtLeast(minMidi + 12)
     val midiSpan = (maxMidi - minMidi).toFloat()
 
-    Box(
+    val horizontalScrollState = rememberScrollState()
+    val safeZoom = zoomFactor.coerceIn(1f, 8f)
+
+    BoxWithConstraints(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(StudioNavyDeep)
             .border(1.dp, StudioBorderSubtle, RoundedCornerShape(10.dp))
-            .pointerInput(durationMs) {
-                detectTapGestures { offset ->
-                    val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    onSeekToMs((frac * durationMs).toLong())
-                }
-            }
-            .pointerInput(durationMs) {
-                detectHorizontalDragGestures { change, _ ->
-                    change.consume()
-                    val frac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    onSeekToMs((frac * durationMs).toLong())
-                }
-            }
     ) {
-        Canvas(modifier = Modifier.matchParentSize()) {
-            val w = size.width
-            val h = size.height
-            val waveformHeight = h * 0.44f
-            val pitchTop = waveformHeight + 6f
-            val pitchHeight = (h - pitchTop - 6f).coerceAtLeast(20f)
+        val contentWidth = maxWidth * safeZoom
+        val scrollMod = if (safeZoom > 1f) {
+            Modifier.horizontalScroll(horizontalScrollState)
+        } else {
+            Modifier
+        }
 
-            // Divider between Waveform lane (top) and Pitch Contour lane (bottom)
-            drawLine(
-                color = StudioBorderSubtle,
-                start = Offset(0f, waveformHeight),
-                end = Offset(w, waveformHeight),
-                strokeWidth = 1.2f
-            )
-
-            // --- TOP LANE: Real PCM Waveform (Mono or Stereo L/R) ---
-            val peaks = analysis.waveformPeaks
-            val left = peaks.left
-            val right = peaks.right
-            val bucketCount = left.size.coerceAtLeast(1)
-
-            if (right != null) {
-                val laneH = waveformHeight * 0.5f
-                drawWaveformLane(left.mins, left.maxs, 0f, laneH, w, ElectricBlueBright.copy(alpha = 0.72f))
-                drawWaveformLane(right.mins, right.maxs, laneH, laneH, w, VividVioletBright.copy(alpha = 0.65f))
-                drawLine(
-                    color = StudioBorderSubtle.copy(alpha = 0.5f),
-                    start = Offset(0f, laneH),
-                    end = Offset(w, laneH),
-                    strokeWidth = 0.8f
-                )
-            } else {
-                drawWaveformLane(left.mins, left.maxs, 0f, waveformHeight, w, ElectricBlueBright.copy(alpha = 0.78f))
-            }
-
-            // --- BOTTOM LANE: Detected Pitch Contour + Note Transition Shading ---
-            // Horizontal octave / grid reference lines
-            val gridSteps = 4
-            for (g in 0..gridSteps) {
-                val y = pitchTop + (pitchHeight * g / gridSteps.toFloat())
-                drawLine(
-                    color = StudioBorderSubtle.copy(alpha = 0.35f),
-                    start = Offset(0f, y),
-                    end = Offset(w, y),
-                    strokeWidth = 0.9f
-                )
-            }
-
-            // Note segment background highlight bands
-            for (seg in analysis.noteSegments) {
-                val x1 = ((seg.startTimeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
-                val x2 = ((seg.endTimeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
-                val segY = pitchTop + pitchHeight * (1f - ((seg.midiNote - minMidi).toFloat() / midiSpan).coerceIn(0f, 1f))
-                val bandColor = centsAccentColor(seg.averageCentsDeviation, isVoiced = true)
-                drawLine(
-                    color = bandColor.copy(alpha = 0.25f),
-                    start = Offset(x1, segY),
-                    end = Offset(x2.coerceAtLeast(x1 + 2f), segY),
-                    strokeWidth = 8f,
-                    cap = StrokeCap.Round
-                )
-            }
-
-            // Pitch contour polyline connecting contiguous voiced timeline points
-            val pts = analysis.pitchPoints
-            if (pts.isNotEmpty()) {
-                var prevOffset: Offset? = null
-                var prevTimeMs = -1L
-                val maxGapMs = ((durationMs / pts.size.coerceAtLeast(1)) * 3L).coerceAtLeast(140L)
-
-                for (pt in pts) {
-                    if (!pt.isVoiced || pt.midiNote < 0) {
-                        prevOffset = null
-                        prevTimeMs = -1L
-                        continue
+        Box(modifier = scrollMod.fillMaxHeight()) {
+            Box(
+                modifier = Modifier
+                    .width(contentWidth)
+                    .fillMaxHeight()
+                    .pointerInput(durationMs, safeZoom) {
+                        detectTapGestures { offset ->
+                            val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            onSeekToMs((frac * durationMs).toLong())
+                        }
                     }
-                    val x = ((pt.timeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
-                    val continuousMidi = pt.midiNote.toFloat() + (pt.centsDeviation / 100f)
-                    val normY = ((continuousMidi - minMidi) / midiSpan).coerceIn(0f, 1f)
-                    val y = pitchTop + pitchHeight * (1f - normY)
-                    val curr = Offset(x, y)
-                    val col = centsAccentColor(pt.centsDeviation, isVoiced = true)
+                    .pointerInput(durationMs, safeZoom) {
+                        if (safeZoom <= 1f) {
+                            detectHorizontalDragGestures { change, _ ->
+                                change.consume()
+                                val frac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                onSeekToMs((frac * durationMs).toLong())
+                            }
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val waveformHeight = h * 0.40f
+                    val pitchTop = waveformHeight + 6f
+                    val pitchHeight = (h - pitchTop - 6f).coerceAtLeast(24f)
 
-                    if (prevOffset != null && prevTimeMs >= 0L && (pt.timeMs - prevTimeMs) <= maxGapMs) {
+                    // Divider between Waveform lane (top) and Pitch Contour lane (bottom)
+                    drawLine(
+                        color = StudioBorderSubtle,
+                        start = Offset(0f, waveformHeight),
+                        end = Offset(w, waveformHeight),
+                        strokeWidth = 1.2f
+                    )
+
+                    // --- TOP LANE: Real PCM Waveform (Mono or Stereo L/R) ---
+                    val peaks = analysis.waveformPeaks
+                    val left = peaks.left
+                    val right = peaks.right
+
+                    if (right != null) {
+                        val laneH = waveformHeight * 0.5f
+                        drawWaveformLane(left.mins, left.maxs, 0f, laneH, w, ElectricBlueBright.copy(alpha = 0.72f))
+                        drawWaveformLane(right.mins, right.maxs, laneH, laneH, w, VividVioletBright.copy(alpha = 0.65f))
                         drawLine(
-                            color = col,
-                            start = prevOffset,
-                            end = curr,
-                            strokeWidth = 3f,
-                            cap = StrokeCap.Round
+                            color = StudioBorderSubtle.copy(alpha = 0.5f),
+                            start = Offset(0f, laneH),
+                            end = Offset(w, laneH),
+                            strokeWidth = 0.8f
                         )
                     } else {
-                        drawCircle(color = col, radius = 2.4f, center = curr)
+                        drawWaveformLane(left.mins, left.maxs, 0f, waveformHeight, w, ElectricBlueBright.copy(alpha = 0.78f))
                     }
-                    prevOffset = curr
-                    prevTimeMs = pt.timeMs
+
+                    // --- BOTTOM LANE: Unvoiced Regions + Quantized Target Contour + Original Pitch Contour ---
+                    val gridSteps = 4
+                    for (g in 0..gridSteps) {
+                        val y = pitchTop + (pitchHeight * g / gridSteps.toFloat())
+                        drawLine(
+                            color = StudioBorderSubtle.copy(alpha = 0.35f),
+                            start = Offset(0f, y),
+                            end = Offset(w, y),
+                            strokeWidth = 0.9f
+                        )
+                    }
+
+                    val pts = analysis.pitchPoints
+                    if (pts.isNotEmpty()) {
+                        val avgGapMs = ((durationMs / pts.size.coerceAtLeast(1)) * 3L).coerceAtLeast(140L)
+
+                        // Layer 1: Shade unvoiced / low-confidence invalid regions clearly
+                        var unvoicedStartX: Float? = null
+                        var lastUnvoicedX = 0f
+                        for (pt in pts) {
+                            val x = ((pt.timeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
+                            if (!pt.isTargetValid) {
+                                if (unvoicedStartX == null) unvoicedStartX = x
+                                lastUnvoicedX = x
+                            } else if (unvoicedStartX != null) {
+                                drawRect(
+                                    color = StudioTextMuted.copy(alpha = 0.13f),
+                                    topLeft = Offset(unvoicedStartX, pitchTop),
+                                    size = Size((lastUnvoicedX - unvoicedStartX).coerceAtLeast(2f), pitchHeight)
+                                )
+                                unvoicedStartX = null
+                            }
+                        }
+                        if (unvoicedStartX != null) {
+                            drawRect(
+                                color = StudioTextMuted.copy(alpha = 0.13f),
+                                topLeft = Offset(unvoicedStartX, pitchTop),
+                                size = Size((lastUnvoicedX - unvoicedStartX).coerceAtLeast(2f), pitchHeight)
+                            )
+                        }
+
+                        // Layer 2: Quantized Target Note stepped contour (Emerald green)
+                        var prevTargetOffset: Offset? = null
+                        var prevTargetMidi = -1
+                        var prevTargetTimeMs = -1L
+                        for (pt in pts) {
+                            if (!pt.isTargetValid || pt.targetMidiNote < 0) {
+                                prevTargetOffset = null
+                                prevTargetMidi = -1
+                                prevTargetTimeMs = -1L
+                                continue
+                            }
+                            val x = ((pt.timeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
+                            val normTargetY = ((pt.targetMidiNote.toFloat() - minMidi) / midiSpan).coerceIn(0f, 1f)
+                            val targetY = pitchTop + pitchHeight * (1f - normTargetY)
+                            val currTarget = Offset(x, targetY)
+
+                            // Subtle vertical correction guide connecting original pitch to target note
+                            if (pt.isVoiced && pt.midiNote >= 0 && abs(pt.correctionCents) >= 12f) {
+                                val contMidi = pt.midiNote.toFloat() + (pt.centsDeviation / 100f)
+                                val origY = pitchTop + pitchHeight * (1f - ((contMidi - minMidi) / midiSpan).coerceIn(0f, 1f))
+                                drawLine(
+                                    color = StatusSupported.copy(alpha = 0.22f),
+                                    start = Offset(x, origY),
+                                    end = currTarget,
+                                    strokeWidth = 1.2f
+                                )
+                            }
+
+                            if (prevTargetOffset != null && prevTargetTimeMs >= 0L && (pt.timeMs - prevTargetTimeMs) <= avgGapMs) {
+                                if (pt.targetMidiNote == prevTargetMidi) {
+                                    // Crisp horizontal quantized target note plateau
+                                    drawLine(
+                                        color = StatusSupported.copy(alpha = 0.92f),
+                                        start = prevTargetOffset,
+                                        end = currTarget,
+                                        strokeWidth = 4.2f,
+                                        cap = StrokeCap.Round
+                                    )
+                                } else {
+                                    // Clean stepped vertical transition to next quantized scale note
+                                    val corner = Offset(x, prevTargetOffset.y)
+                                    drawLine(
+                                        color = StatusSupported.copy(alpha = 0.55f),
+                                        start = prevTargetOffset,
+                                        end = corner,
+                                        strokeWidth = 2.4f
+                                    )
+                                    drawLine(
+                                        color = StatusSupported.copy(alpha = 0.45f),
+                                        start = corner,
+                                        end = currTarget,
+                                        strokeWidth = 1.6f
+                                    )
+                                }
+                            } else {
+                                drawCircle(color = StatusSupported, radius = 2.6f, center = currTarget)
+                            }
+                            prevTargetOffset = currTarget
+                            prevTargetMidi = pt.targetMidiNote
+                            prevTargetTimeMs = pt.timeMs
+                        }
+
+                        // Layer 3: Original Detected Pitch Contour (Electric Blue; violet where voiced but confidence-gated)
+                        var prevOrigOffset: Offset? = null
+                        var prevOrigTimeMs = -1L
+                        for (pt in pts) {
+                            if (!pt.isVoiced || pt.midiNote < 0) {
+                                prevOrigOffset = null
+                                prevOrigTimeMs = -1L
+                                continue
+                            }
+                            val x = ((pt.timeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
+                            val continuousMidi = pt.midiNote.toFloat() + (pt.centsDeviation / 100f)
+                            val normY = ((continuousMidi - minMidi) / midiSpan).coerceIn(0f, 1f)
+                            val y = pitchTop + pitchHeight * (1f - normY)
+                            val curr = Offset(x, y)
+                            val col = if (pt.isTargetValid) ElectricBlueBright else VividVioletBright.copy(alpha = 0.7f)
+
+                            if (prevOrigOffset != null && prevOrigTimeMs >= 0L && (pt.timeMs - prevOrigTimeMs) <= avgGapMs) {
+                                drawLine(
+                                    color = col,
+                                    start = prevOrigOffset,
+                                    end = curr,
+                                    strokeWidth = 2.6f,
+                                    cap = StrokeCap.Round
+                                )
+                            } else {
+                                drawCircle(color = col, radius = 2.2f, center = curr)
+                            }
+                            prevOrigOffset = curr
+                            prevOrigTimeMs = pt.timeMs
+                        }
+                    }
+
+                    // --- PLAYHEAD CURSOR ---
+                    val playheadX = ((playheadMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
+                    drawLine(
+                        color = Color.White,
+                        start = Offset(playheadX, 0f),
+                        end = Offset(playheadX, h),
+                        strokeWidth = 2.5f
+                    )
+                    drawCircle(
+                        color = ElectricBlueBright,
+                        radius = 5f,
+                        center = Offset(playheadX, waveformHeight)
+                    )
                 }
             }
-
-            // --- PLAYHEAD CURSOR ---
-            val playheadX = ((playheadMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)) * w
-            drawLine(
-                color = Color.White,
-                start = Offset(playheadX, 0f),
-                end = Offset(playheadX, h),
-                strokeWidth = 2.5f
-            )
-            drawCircle(
-                color = ElectricBlueBright,
-                radius = 5f,
-                center = Offset(playheadX, waveformHeight)
-            )
         }
     }
 }
@@ -834,6 +988,7 @@ private fun PlayheadPitchReadoutPanel(
     modifier: Modifier = Modifier
 ) {
     val isVoiced = point?.isVoiced == true
+    val isTargetValid = point?.isTargetValid == true
     val accent = centsAccentColor(point?.centsDeviation ?: 0f, isVoiced)
 
     StudioPanel(modifier = modifier) {
@@ -843,19 +998,26 @@ private fun PlayheadPitchReadoutPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "AT PLAYHEAD PITCH",
+                text = "AT PLAYHEAD · ORIG vs TARGET",
                 style = MaterialTheme.typography.labelMedium,
                 color = StudioTextSecondary
             )
             Surface(
-                color = if (isVoiced) StatusSupportedBg else StudioNavyDeep,
+                color = if (isTargetValid) StatusSupportedBg else StudioNavyDeep,
                 shape = RoundedCornerShape(6.dp),
-                border = BorderStroke(1.dp, if (isVoiced) StatusSupported.copy(alpha = 0.5f) else StudioBorderSubtle)
+                border = BorderStroke(
+                    1.dp,
+                    if (isTargetValid) StatusSupported.copy(alpha = 0.5f) else StudioBorderSubtle
+                )
             ) {
                 Text(
-                    text = if (isVoiced) "VOICED" else "UNVOICED",
+                    text = when {
+                        isTargetValid -> "QUANTIZED"
+                        isVoiced -> "LOW CONF"
+                        else -> "UNVOICED"
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (isVoiced) StatusSupported else StudioTextMuted,
+                    color = if (isTargetValid) StatusSupported else StudioTextMuted,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -865,45 +1027,102 @@ private fun PlayheadPitchReadoutPanel(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = point?.noteWithOctave ?: "--",
-                style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.Bold),
-                color = accent,
-                modifier = Modifier.testTag("autotune_file_playhead_note")
-            )
-            Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    text = if (isVoiced && point != null) {
-                        String.format(Locale.US, "%.2f Hz", point.frequencyHz)
+            // Original Pitch Column
+            Surface(
+                modifier = Modifier.weight(1f),
+                color = StudioNavyDeep,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, StudioBorderSubtle)
+            ) {
+                Column(modifier = Modifier.padding(8.dp)) {
+                    Text("ORIGINAL", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
+                    Text(
+                        text = point?.noteWithOctave ?: "--",
+                        style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                        color = if (isVoiced) ElectricBlueBright else StudioTextMuted,
+                        modifier = Modifier.testTag("autotune_file_playhead_note")
+                    )
+                    Text(
+                        text = if (isVoiced && point != null) {
+                            String.format(Locale.US, "%.2f Hz", point.frequencyHz)
+                        } else {
+                            "0.00 Hz"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White
+                    )
+                    val origCents = if (isVoiced && point != null) {
+                        val sign = if (point.centsDeviation >= 0f) "+" else ""
+                        String.format(Locale.US, "%s%.1fc · %d%%", sign, point.centsDeviation, (point.confidence * 100f).toInt())
                     } else {
-                        "0.00 Hz"
-                    },
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color.White
-                )
-                val centsText = if (isVoiced && point != null) {
-                    val sign = if (point.centsDeviation >= 0f) "+" else ""
-                    String.format(Locale.US, "%s%.1f cents · %d%% conf", sign, point.centsDeviation, (point.confidence * 100f).toInt())
-                } else {
-                    "±0.0 cents · 0% conf"
+                        "±0.0c · 0%"
+                    }
+                    Text(text = origCents, style = MaterialTheme.typography.labelSmall, color = accent)
                 }
-                Text(
-                    text = centsText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StudioTextSecondary
+            }
+
+            // Quantized Target Column
+            Surface(
+                modifier = Modifier.weight(1f),
+                color = if (isTargetValid) StatusSupportedBg.copy(alpha = 0.35f) else StudioNavyDeep,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (isTargetValid) StatusSupported.copy(alpha = 0.5f) else StudioBorderSubtle
                 )
+            ) {
+                Column(modifier = Modifier.padding(8.dp)) {
+                    Text(
+                        text = "TARGET (${analysis.quantizerConfig.compactKeyScaleLabel})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isTargetValid) StatusSupported else StudioTextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = point?.targetNoteWithOctave ?: "--",
+                        style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                        color = if (isTargetValid) StatusSupported else StudioTextMuted,
+                        modifier = Modifier.testTag("autotune_file_playhead_target_note")
+                    )
+                    Text(
+                        text = if (isTargetValid && point != null) {
+                            String.format(Locale.US, "%.2f Hz", point.targetFrequencyHz)
+                        } else {
+                            "-- Hz"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White
+                    )
+                    val corrText = if (isTargetValid && point != null) {
+                        val sign = if (point.correctionCents >= 0f) "+" else ""
+                        String.format(Locale.US, "Shift %s%.1fc", sign, point.correctionCents)
+                    } else {
+                        "Shift ±0.0c"
+                    }
+                    Text(
+                        text = corrText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isTargetValid) StatusSupported else StudioTextMuted,
+                        modifier = Modifier.testTag("autotune_file_playhead_correction")
+                    )
+                }
             }
         }
 
         Spacer(Modifier.height(8.dp))
         Text(
             text = if (segment != null) {
-                "Active Note Segment: ${segment.noteWithOctave} (${formatTimeMs(segment.startTimeMs)} – ${formatTimeMs(segment.endTimeMs)})"
+                val targetSuffix = if (segment.dominantTargetMidiNote >= 0) {
+                    " → Target ${segment.targetNoteWithOctave}"
+                } else {
+                    ""
+                }
+                "Segment: ${segment.noteWithOctave}$targetSuffix (${formatTimeMs(segment.startTimeMs)} – ${formatTimeMs(segment.endTimeMs)})"
             } else {
-                "Voiced Coverage: ${(analysis.summary.voicedRatio * 100f).toInt()}% · Avg |Δ|: ${String.format(Locale.US, "%.1f", analysis.summary.averageAbsCents)} cents"
+                "Quantized: ${analysis.summary.quantizedPointCount}/${analysis.summary.totalPointCount} pts · Avg |Shift|: ${String.format(Locale.US, "%.1f", analysis.summary.averageAbsCorrectionCents)}c"
             },
             style = MaterialTheme.typography.bodySmall,
             color = StudioTextSecondary,
@@ -938,7 +1157,7 @@ private fun Stage2PreparationPanel(
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    text = "PROCESSING & EXPORT PREP",
+                    text = "STAGE 3 CORRECTION PREP",
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White
                 )
@@ -971,8 +1190,9 @@ private fun Stage2PreparationPanel(
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "Analyzed in ${analysis.summary.analysisElapsedMs} ms · ${analysis.summary.totalHopsAnalyzed} hops · " +
-                "Native DSP ${(analysis.summary.nativeEngineMemoryBytes / 1024L)} KB + Stream Buf ${(analysis.summary.streamingBufferBytes / 1024L)} KB",
+            text = "Targets: ${analysis.summary.quantizedPointCount} pts · ${analysis.summary.targetTransitionCount} switches · " +
+                "Avg |Shift| ${String.format(Locale.US, "%.1f", analysis.summary.averageAbsCorrectionCents)}c · " +
+                "DSP ${(analysis.summary.nativeEngineMemoryBytes / 1024L)} KB",
             style = MaterialTheme.typography.labelSmall,
             color = StudioTextMuted
         )

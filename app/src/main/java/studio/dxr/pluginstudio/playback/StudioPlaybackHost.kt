@@ -1065,9 +1065,9 @@ class StudioPlaybackHost private constructor(private val appContext: Context) {
                     isPlaying = true,
                     isPaused = false,
                     isSessionActive = true,
-                    title = wav.trackName ?: "WAV Playback",
+                    title = wav.trackName ?: "${wav.sourceFormat.displayLabel} Playback",
                     subtitle = buildString {
-                        append("WAV Audio")
+                        append("${wav.sourceFormat.displayLabel} Audio")
                         if (wav.sampleRate > 0) append(" · ${wav.sampleRate / 1000.0} kHz")
                         if (wav.channelLabel.isNotEmpty()) append(" ${wav.channelLabel}")
                     },

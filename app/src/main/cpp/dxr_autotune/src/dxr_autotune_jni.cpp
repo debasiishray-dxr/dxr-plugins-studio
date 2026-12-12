@@ -278,4 +278,118 @@ Java_studio_dxr_pluginstudio_autotune_DxrAutoTuneNativeBridge_nativeGetLatestRes
     return JNI_TRUE;
 }
 
+JNIEXPORT void JNICALL
+Java_studio_dxr_pluginstudio_autotune_DxrAutoTuneNativeBridge_nativeConfigureQuantizer(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jint root_note,
+    jint scale_type_id,
+    jint custom_scale_mask,
+    jfloat a4_reference_hz,
+    jint min_octave,
+    jint max_octave,
+    jfloat min_confidence,
+    jfloat hysteresis_cents,
+    jint stability_hold_hops
+) {
+    auto* engine = fromHandle(handle);
+    if (engine == nullptr) return;
+
+    dxr::autotune::QuantizerConfig qcfg{};
+    qcfg.root_note = root_note;
+    qcfg.scale_type = static_cast<dxr::autotune::ScaleType>(scale_type_id);
+    qcfg.custom_scale_mask = static_cast<uint16_t>(custom_scale_mask & 0x0FFF);
+    qcfg.a4_reference_hz = a4_reference_hz;
+    qcfg.min_octave = min_octave;
+    qcfg.max_octave = max_octave;
+    qcfg.min_confidence = min_confidence;
+    qcfg.hysteresis_cents = hysteresis_cents;
+    qcfg.stability_hold_hops = stability_hold_hops;
+    engine->configureQuantizer(qcfg);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_studio_dxr_pluginstudio_autotune_DxrAutoTuneNativeBridge_nativeQuantizePitchSequence(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint root_note,
+    jint scale_type_id,
+    jint custom_scale_mask,
+    jfloat a4_reference_hz,
+    jint min_octave,
+    jint max_octave,
+    jfloat min_confidence,
+    jfloat hysteresis_cents,
+    jint stability_hold_hops,
+    jfloatArray in_freqs_hz,
+    jfloatArray in_confidences,
+    jbooleanArray in_voiced_flags,
+    jdoubleArray out_packed_points
+) {
+    if (in_freqs_hz == nullptr || in_confidences == nullptr ||
+        in_voiced_flags == nullptr || out_packed_points == nullptr) {
+        return JNI_FALSE;
+    }
+
+    const jsize count = env->GetArrayLength(in_freqs_hz);
+    if (count <= 0) {
+        return JNI_TRUE;
+    }
+    if (env->GetArrayLength(in_confidences) < count ||
+        env->GetArrayLength(in_voiced_flags) < count) {
+        return JNI_FALSE;
+    }
+
+    const jlong required_out =
+        static_cast<jlong>(count) * static_cast<jlong>(dxr::autotune::QUANTIZED_POINT_FIELD_COUNT);
+    if (env->GetArrayLength(out_packed_points) < required_out) {
+        return JNI_FALSE;
+    }
+
+    jfloat* freqs_ptr = env->GetFloatArrayElements(in_freqs_hz, nullptr);
+    jfloat* confs_ptr = env->GetFloatArrayElements(in_confidences, nullptr);
+    jboolean* voiced_ptr = env->GetBooleanArrayElements(in_voiced_flags, nullptr);
+    if (freqs_ptr == nullptr || confs_ptr == nullptr || voiced_ptr == nullptr) {
+        if (freqs_ptr != nullptr) env->ReleaseFloatArrayElements(in_freqs_hz, freqs_ptr, JNI_ABORT);
+        if (confs_ptr != nullptr) env->ReleaseFloatArrayElements(in_confidences, confs_ptr, JNI_ABORT);
+        if (voiced_ptr != nullptr) env->ReleaseBooleanArrayElements(in_voiced_flags, voiced_ptr, JNI_ABORT);
+        return JNI_FALSE;
+    }
+
+    dxr::autotune::DxrNoteQuantizer quantizer;
+    dxr::autotune::QuantizerConfig qcfg{};
+    qcfg.root_note = root_note;
+    qcfg.scale_type = static_cast<dxr::autotune::ScaleType>(scale_type_id);
+    qcfg.custom_scale_mask = static_cast<uint16_t>(custom_scale_mask & 0x0FFF);
+    qcfg.a4_reference_hz = a4_reference_hz;
+    qcfg.min_octave = min_octave;
+    qcfg.max_octave = max_octave;
+    qcfg.min_confidence = min_confidence;
+    qcfg.hysteresis_cents = hysteresis_cents;
+    qcfg.stability_hold_hops = stability_hold_hops;
+    quantizer.configure(qcfg);
+
+    double packed_point[dxr::autotune::QUANTIZED_POINT_FIELD_COUNT];
+    for (jsize i = 0; i < count; ++i) {
+        quantizer.quantizePointToArray(
+            freqs_ptr[i],
+            confs_ptr[i],
+            voiced_ptr[i] != JNI_FALSE,
+            packed_point
+        );
+        env->SetDoubleArrayRegion(
+            out_packed_points,
+            i * dxr::autotune::QUANTIZED_POINT_FIELD_COUNT,
+            dxr::autotune::QUANTIZED_POINT_FIELD_COUNT,
+            packed_point
+        );
+    }
+
+    env->ReleaseFloatArrayElements(in_freqs_hz, freqs_ptr, JNI_ABORT);
+    env->ReleaseFloatArrayElements(in_confidences, confs_ptr, JNI_ABORT);
+    env->ReleaseBooleanArrayElements(in_voiced_flags, voiced_ptr, JNI_ABORT);
+    return JNI_TRUE;
+}
+
 }  // extern "C"

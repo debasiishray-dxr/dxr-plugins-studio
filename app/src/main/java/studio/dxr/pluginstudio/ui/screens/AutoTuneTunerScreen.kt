@@ -54,10 +54,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import studio.dxr.pluginstudio.autotune.AutoTuneFileUiState
 import studio.dxr.pluginstudio.autotune.AutoTuneInputMode
+import studio.dxr.pluginstudio.autotune.AutoTuneQuantizerConfig
 import studio.dxr.pluginstudio.autotune.AutoTuneQuickPickFile
+import studio.dxr.pluginstudio.autotune.AutoTuneScaleType
 import studio.dxr.pluginstudio.autotune.AutoTuneTunerStatus
 import studio.dxr.pluginstudio.autotune.AutoTuneTunerUiState
 import studio.dxr.pluginstudio.ui.components.AutoTuneFileWorkspaceSection
+import studio.dxr.pluginstudio.ui.components.AutoTuneQuantizerControlPanel
 import studio.dxr.pluginstudio.ui.components.StudioPanel
 import studio.dxr.pluginstudio.ui.responsive.LocalStudioScreenConfig
 import studio.dxr.pluginstudio.ui.theme.ElectricBlue
@@ -80,25 +83,33 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * DXR Custom AutoTune — Stage 1 Native Pitch Detection & Chromatic Tuner Screen.
+ * DXR Custom AutoTune — Stage 1 & Stage 2 Native Pitch Detection + Musical Note-Target Quantization Screen.
  *
- * Displays real-time pitch telemetry produced by the native C++17 FFT-YIN engine:
- * - Detected musical note & octave
- * - Fundamental frequency in Hz
- * - Cents deviation (-50c .. +50c) with precision Canvas gauge
- * - Pitch confidence & Voiced / Unvoiced status
- * - Input level meter & dBFS readout
- * - Start / Stop live capture controls
+ * Displays real-time pitch & Stage 2 quantization telemetry produced by the native C++17 FFT-YIN
+ * and Note-Quantizer engine across BOTH Live Microphone and Audio File inputs:
+ * - Key, Scale (10 scales + Custom 12-semitone scale), A4 tuning reference, and Octave range
+ * - Original detected musical note, frequency (Hz), and original cents deviation
+ * - Quantized target note, target frequency (Hz), and required pitch correction in cents
+ * - Voiced / Unvoiced status, pitch confidence, and Stage 3 Natural/Hard readiness metadata
  *
- * Strictly Stage 1 scope: no pitch correction, scale quantization, or resynthesis controls.
+ * Strictly Stage 2 scope: note-target quantization ONLY (no pitch shifting, TD-PSOLA,
+ * formant preservation, or audio modification).
  */
 @Composable
 fun AutoTuneTunerScreen(
     inputMode: AutoTuneInputMode,
+    quantizerConfig: AutoTuneQuantizerConfig,
     state: AutoTuneTunerUiState,
     fileState: AutoTuneFileUiState,
     quickPickFiles: List<AutoTuneQuickPickFile>,
     onSelectInputMode: (AutoTuneInputMode) -> Unit,
+    onSelectRootNote: (Int) -> Unit,
+    onSelectScaleType: (AutoTuneScaleType) -> Unit,
+    onToggleCustomScaleInterval: (Int) -> Unit,
+    onUpdateA4Reference: (Float) -> Unit,
+    onUpdateOctaveRange: (Int, Int) -> Unit,
+    onUpdateMinConfidence: (Float) -> Unit,
+    onResetQuantizerDefaults: () -> Unit,
     onBackClick: () -> Unit,
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
@@ -114,7 +125,7 @@ fun AutoTuneTunerScreen(
 ) {
     val screenConfig = LocalStudioScreenConfig.current
     val result = state.latestResult
-    val isInTune = result.isVoiced && abs(result.centsDeviation) <= 6.0f
+    val isInTune = result.isTargetValid && abs(result.correctionCents) <= 6.0f
 
     val animatedCents by animateFloatAsState(
         targetValue = if (result.isVoiced) result.centsDeviation.coerceIn(-50f, 50f) else 0f,
@@ -178,7 +189,7 @@ fun AutoTuneTunerScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Stage 1 · Native Pitch Detection (Mic + Audio File)",
+                            text = "Stage 2 · Key, Scale & Note-Target Quantization (Mic + File)",
                             style = MaterialTheme.typography.labelSmall,
                             color = ElectricBlueBright,
                             maxLines = 1,
@@ -217,6 +228,20 @@ fun AutoTuneTunerScreen(
             )
         }
 
+        // Shared Stage 2 Key, Scale, Custom Scale, A4 Tuning & Octave Range Control Panel
+        item {
+            AutoTuneQuantizerControlPanel(
+                config = quantizerConfig,
+                onSelectRootNote = onSelectRootNote,
+                onSelectScaleType = onSelectScaleType,
+                onToggleCustomScaleInterval = onToggleCustomScaleInterval,
+                onUpdateA4Reference = onUpdateA4Reference,
+                onUpdateOctaveRange = onUpdateOctaveRange,
+                onUpdateMinConfidence = onUpdateMinConfidence,
+                onResetDefaults = onResetQuantizerDefaults
+            )
+        }
+
         if (inputMode == AutoTuneInputMode.MICROPHONE) {
             // Path 1: Live Microphone Tuner Display + Controls
             item {
@@ -227,6 +252,7 @@ fun AutoTuneTunerScreen(
                     ) {
                         TunerPrimaryReadoutCard(
                             state = state,
+                            quantizerConfig = quantizerConfig,
                             noteAccentColor = noteAccentColor,
                             isInTune = isInTune,
                             animatedCents = animatedCents,
@@ -245,6 +271,7 @@ fun AutoTuneTunerScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(screenConfig.panelSpacing)) {
                         TunerPrimaryReadoutCard(
                             state = state,
+                            quantizerConfig = quantizerConfig,
                             noteAccentColor = noteAccentColor,
                             isInTune = isInTune,
                             animatedCents = animatedCents,
@@ -391,7 +418,7 @@ fun AutoTuneTunerScreen(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Stage 1 Scope: Shared native C++17 FFT-YIN pitch analysis for BOTH Live Microphone and Audio File inputs. Pitch correction, scale quantization, and formant-preserving resynthesis are reserved for later stages.",
+                    text = "Stage 2 Scope: Native C++17 FFT-YIN pitch analysis + Musical Key/Scale note-target quantization for Live Microphone and Audio File modes. Pitch shifting, TD-PSOLA, formant preservation, and audio modification are reserved for Stage 3+.",
                     style = MaterialTheme.typography.labelSmall,
                     color = StudioTextMuted
                 )
@@ -462,6 +489,7 @@ private fun AutoTuneInputModeSwitcher(
 @Composable
 private fun TunerPrimaryReadoutCard(
     state: AutoTuneTunerUiState,
+    quantizerConfig: AutoTuneQuantizerConfig,
     noteAccentColor: Color,
     isInTune: Boolean,
     animatedCents: Float,
@@ -477,81 +505,178 @@ private fun TunerPrimaryReadoutCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "DETECTED PITCH",
+                text = "DETECTED → QUANTIZED TARGET",
                 style = MaterialTheme.typography.labelMedium,
                 color = StudioTextSecondary
             )
-            Surface(
-                color = if (result.isVoiced) StatusSupportedBg else StudioNavyDeep,
-                shape = RoundedCornerShape(6.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (result.isVoiced) StatusSupported.copy(alpha = 0.55f) else StudioBorderSubtle
-                )
-            ) {
-                Text(
-                    text = if (result.isVoiced) "VOICED" else "UNVOICED",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (result.isVoiced) StatusSupported else StudioTextMuted,
-                    modifier = Modifier
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                        .testTag("tuner_voicing_badge")
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Surface(
+                    color = ElectricBlueContainer,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, ElectricBlueBright.copy(alpha = 0.55f))
+                ) {
+                    Text(
+                        text = quantizerConfig.compactKeyScaleLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricBlueBright,
+                        modifier = Modifier
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                            .testTag("tuner_key_scale_badge")
+                    )
+                }
+                Surface(
+                    color = if (result.isVoiced) StatusSupportedBg else StudioNavyDeep,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (result.isVoiced) StatusSupported.copy(alpha = 0.55f) else StudioBorderSubtle
+                    )
+                ) {
+                    Text(
+                        text = if (result.isVoiced) "VOICED" else "UNVOICED",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (result.isVoiced) StatusSupported else StudioTextMuted,
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("tuner_voicing_badge")
+                    )
+                }
             }
         }
 
         Spacer(Modifier.height(screenConfig.scaledDp(10f, minDp = 4f, maxDp = 14f)))
 
-        // Large central Note + Frequency + Cents hero readout
+        // Separated Original Detected Pitch vs Quantized Target Note cards
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(verticalAlignment = Alignment.Bottom) {
-                Text(
-                    text = result.noteName,
-                    style = MaterialTheme.typography.displayMedium.copy(fontWeight = FontWeight.Bold),
-                    color = noteAccentColor,
-                    modifier = Modifier.testTag("tuner_detected_note")
-                )
-                if (result.isVoiced && result.octave >= -1) {
+            // Original Detected Pitch Block
+            Surface(
+                modifier = Modifier.weight(1f),
+                color = StudioNavyDeep,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, StudioBorderSubtle)
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
                     Text(
-                        text = "${result.octave}",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = noteAccentColor.copy(alpha = 0.85f),
-                        modifier = Modifier.padding(bottom = 6.dp, start = 2.dp)
+                        text = "ORIGINAL PITCH",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextMuted
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(
+                            text = result.noteName,
+                            style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                            color = noteAccentColor,
+                            modifier = Modifier.testTag("tuner_detected_note")
+                        )
+                        if (result.isVoiced && result.octave >= -1) {
+                            Text(
+                                text = "${result.octave}",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = noteAccentColor.copy(alpha = 0.85f),
+                                modifier = Modifier.padding(bottom = 4.dp, start = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (result.isVoiced && result.frequencyHz > 0f) {
+                            String.format(Locale.US, "%.2f Hz", result.frequencyHz)
+                        } else {
+                            "0.00 Hz"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White,
+                        modifier = Modifier.testTag("tuner_frequency_hz")
+                    )
+                    val centsText = if (result.isVoiced) {
+                        val sign = if (result.centsDeviation >= 0f) "+" else ""
+                        String.format(Locale.US, "Orig %s%.1fc", sign, result.centsDeviation)
+                    } else {
+                        "Orig ±0.0c"
+                    }
+                    Text(
+                        text = centsText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextSecondary,
+                        modifier = Modifier.testTag("tuner_cents_readout")
                     )
                 }
             }
 
-            Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    text = if (result.isVoiced && result.frequencyHz > 0f) {
-                        String.format(Locale.US, "%.2f Hz", result.frequencyHz)
+            // Quantized Target Note Block
+            val targetColor = when {
+                !result.isTargetValid -> StudioTextMuted
+                abs(result.correctionCents) <= 6f -> StatusSupported
+                abs(result.correctionCents) <= 35f -> ElectricBlueBright
+                else -> VividVioletBright
+            }
+            Surface(
+                modifier = Modifier.weight(1f),
+                color = if (result.isTargetValid) StatusSupportedBg.copy(alpha = 0.35f) else StudioNavyDeep,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (result.isTargetValid) StatusSupported.copy(alpha = 0.55f) else StudioBorderSubtle
+                )
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text(
+                        text = "TARGET NOTE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (result.isTargetValid) StatusSupported else StudioTextMuted
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(
+                            text = result.targetNoteName,
+                            style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (result.isTargetValid) StatusSupported else StudioTextMuted,
+                            modifier = Modifier.testTag("tuner_target_note")
+                        )
+                        if (result.isTargetValid && result.targetOctave >= -1) {
+                            Text(
+                                text = "${result.targetOctave}",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = StatusSupported.copy(alpha = 0.85f),
+                                modifier = Modifier.padding(bottom = 4.dp, start = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (result.isTargetValid && result.targetFrequencyHz > 0f) {
+                            String.format(Locale.US, "%.2f Hz", result.targetFrequencyHz)
+                        } else {
+                            "-- Hz"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White,
+                        modifier = Modifier.testTag("tuner_target_frequency_hz")
+                    )
+                    val correctionText = if (result.isTargetValid) {
+                        val sign = if (result.correctionCents >= 0f) "+" else ""
+                        val statusTag = if (abs(result.correctionCents) <= 6f) " · ON TARGET" else ""
+                        String.format(Locale.US, "Shift %s%.1fc%s", sign, result.correctionCents, statusTag)
+                    } else if (result.isVoiced) {
+                        "Low confidence gate"
                     } else {
-                        "0.00 Hz"
-                    },
-                    style = MaterialTheme.typography.titleLarge,
-                    color = Color.White,
-                    modifier = Modifier.testTag("tuner_frequency_hz")
-                )
-                val centsText = if (result.isVoiced) {
-                    val sign = if (result.centsDeviation >= 0f) "+" else ""
-                    String.format(Locale.US, "%s%.1f cents", sign, result.centsDeviation)
-                } else {
-                    "±0.0 cents"
+                        "Shift ±0.0c"
+                    }
+                    Text(
+                        text = correctionText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = targetColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("tuner_correction_cents")
+                    )
                 }
-                Text(
-                    text = if (isInTune) "$centsText · IN TUNE" else centsText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isInTune) StatusSupported else StudioTextSecondary,
-                    modifier = Modifier.testTag("tuner_cents_readout")
-                )
             }
         }
 
-        Spacer(Modifier.height(screenConfig.scaledDp(14f, minDp = 8f, maxDp = 18f)))
+        Spacer(Modifier.height(screenConfig.scaledDp(12f, minDp = 8f, maxDp = 16f)))
 
         // Precision Cents Deviation Canvas Gauge (-50c .. 0 .. +50c)
         CentsDeviationGauge(
@@ -560,7 +685,7 @@ private fun TunerPrimaryReadoutCard(
             isInTune = isInTune,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(screenConfig.scaledDp(48f, minDp = 34f, maxDp = 58f))
+                .height(screenConfig.scaledDp(44f, minDp = 32f, maxDp = 54f))
                 .testTag("tuner_cents_gauge")
         )
 
@@ -570,7 +695,18 @@ private fun TunerPrimaryReadoutCard(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text("-50c FLAT", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
-            Text("A4 = ${state.a4ReferenceHz.toInt()} Hz", style = MaterialTheme.typography.labelSmall, color = ElectricBlueBright)
+            val readiness = if (result.isTargetValid) {
+                String.format(
+                    Locale.US,
+                    "A4=%.0f Hz · Nat %.0f%% · %s",
+                    quantizerConfig.a4ReferenceHz,
+                    result.naturalTuneWeight * 100f,
+                    if (result.isHardTuneReady) "Hard Ready" else "Soft"
+                )
+            } else {
+                "A4 = ${String.format(Locale.US, "%.1f", quantizerConfig.a4ReferenceHz)} Hz"
+            }
+            Text(readiness, style = MaterialTheme.typography.labelSmall, color = ElectricBlueBright)
             Text("+50c SHARP", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
         }
     }

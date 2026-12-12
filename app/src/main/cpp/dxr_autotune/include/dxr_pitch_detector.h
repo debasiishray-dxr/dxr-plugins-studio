@@ -31,6 +31,12 @@ public:
      */
     void analyzeWindow(const float* window_samples, size_t window_length, PitchAnalysisResult& out) noexcept;
 
+    void setA4ReferenceHz(float a4_hz) noexcept {
+        if (a4_hz >= 400.0f && a4_hz <= 480.0f) {
+            config_.a4_reference_hz = a4_hz;
+        }
+    }
+
     const PitchEngineConfig& config() const noexcept { return config_; }
 
     size_t memoryFootprintBytes() const noexcept;

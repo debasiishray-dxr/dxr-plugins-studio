@@ -14,6 +14,8 @@ import studio.dxr.pluginstudio.audio.MixerRoutingGraph
 import studio.dxr.pluginstudio.audio.MixerRoutingState
 import studio.dxr.pluginstudio.audio.ParametricEqConfig
 import studio.dxr.pluginstudio.audio.SendTapMode
+import studio.dxr.pluginstudio.autotune.AutoTuneQuantizerConfig
+import studio.dxr.pluginstudio.autotune.AutoTuneScaleType
 import studio.dxr.pluginstudio.model.ArrangementClip
 import studio.dxr.pluginstudio.model.ArrangementSnapMode
 import studio.dxr.pluginstudio.model.ArrangementState
@@ -28,7 +30,8 @@ import kotlin.math.ceil
 data class LoadedProjectBundle(
     val arrangementState: ArrangementState,
     val mixerConfig: AudioMixerConfig?,
-    val routingState: MixerRoutingState = MixerRoutingState()
+    val routingState: MixerRoutingState = MixerRoutingState(),
+    val autoTuneConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig()
 )
 
 enum class ProjectSaveStatus {
@@ -268,12 +271,49 @@ object ProjectPersistenceMapper {
         )
     }
 
+    fun toAutoTuneSettingsEntity(
+        projectId: String,
+        config: AutoTuneQuantizerConfig
+    ): ProjectAutoTuneSettingsEntity {
+        val clean = config.sanitized()
+        return ProjectAutoTuneSettingsEntity(
+            projectId = projectId,
+            rootNote = clean.rootNote,
+            scaleTypeName = clean.scaleType.name,
+            customScaleMask = clean.customScaleMask,
+            a4ReferenceHz = clean.a4ReferenceHz,
+            minOctave = clean.minOctave,
+            maxOctave = clean.maxOctave,
+            minConfidence = clean.minConfidence,
+            hysteresisCents = clean.hysteresisCents,
+            stabilityHoldHops = clean.stabilityHoldHops
+        )
+    }
+
+    fun toAutoTuneQuantizerConfig(
+        entity: ProjectAutoTuneSettingsEntity?
+    ): AutoTuneQuantizerConfig {
+        if (entity == null) return AutoTuneQuantizerConfig()
+        return AutoTuneQuantizerConfig(
+            rootNote = entity.rootNote,
+            scaleType = AutoTuneScaleType.fromNameOrDefault(entity.scaleTypeName),
+            customScaleMask = entity.customScaleMask,
+            a4ReferenceHz = entity.a4ReferenceHz,
+            minOctave = entity.minOctave,
+            maxOctave = entity.maxOctave,
+            minConfidence = entity.minConfidence,
+            hysteresisCents = entity.hysteresisCents,
+            stabilityHoldHops = entity.stabilityHoldHops
+        ).sanitized()
+    }
+
     fun toEntities(
         state: ArrangementState,
         sampleRate: Int = 44_100,
         nowMs: Long = System.currentTimeMillis(),
         mixerConfig: AudioMixerConfig? = null,
-        routingState: MixerRoutingState = MixerRoutingState()
+        routingState: MixerRoutingState = MixerRoutingState(),
+        autoTuneConfig: AutoTuneQuantizerConfig? = null
     ): ProjectWithArrangement {
         val resolvedProjectId = state.projectId?.takeIf { it.isNotBlank() }
             ?: "proj_${UUID.randomUUID()}"
@@ -379,6 +419,9 @@ object ProjectPersistenceMapper {
             toMixerSettingsEntity(resolvedProjectId, it, validSubBusIds = validSubBusIds)
         }
         val auxSendEntities = toAuxSendEntities(resolvedProjectId, routingState, validAuxBusIds)
+        val autoTuneSettingsEntity = autoTuneConfig?.let {
+            toAutoTuneSettingsEntity(resolvedProjectId, it)
+        }
 
         return ProjectWithArrangement(
             project = projectEntity,
@@ -386,7 +429,8 @@ object ProjectPersistenceMapper {
             clips = clipEntities,
             mixerSettings = mixerSettingsEntity,
             buses = busEntities,
-            auxSends = auxSendEntities
+            auxSends = auxSendEntities,
+            autoTuneSettings = autoTuneSettingsEntity
         )
     }
 
@@ -605,6 +649,7 @@ object ProjectPersistenceMapper {
             createdAt = nowMs,
             lastModifiedAt = nowMs
         )
+        val duplicatedAutoTune = source.autoTuneSettings?.copy(projectId = newProjectId)
 
         return ProjectWithArrangement(
             project = duplicatedProject,
@@ -612,7 +657,8 @@ object ProjectPersistenceMapper {
             clips = duplicatedClips,
             mixerSettings = duplicatedMixerSettings,
             buses = duplicatedBuses,
-            auxSends = duplicatedSends
+            auxSends = duplicatedSends,
+            autoTuneSettings = duplicatedAutoTune
         )
     }
 
@@ -683,6 +729,7 @@ class ProjectRepository(
     private val mixerSettingsDao: ProjectMixerSettingsDao = database.projectMixerSettingsDao()
     private val busDao: MixerBusDao = database.mixerBusDao()
     private val auxSendDao: MixerAuxSendDao = database.mixerAuxSendDao()
+    private val autoTuneSettingsDao: ProjectAutoTuneSettingsDao = database.projectAutoTuneSettingsDao()
 
     val projectSummaries: Flow<List<ProjectSummaryRow>> = projectDao.observeProjectSummaries()
 
@@ -714,7 +761,11 @@ class ProjectRepository(
                     AudioMixerConfig()
                 ),
                 buses = emptyList(),
-                auxSends = emptyList()
+                auxSends = emptyList(),
+                autoTuneSettings = ProjectPersistenceMapper.toAutoTuneSettingsEntity(
+                    bundle.project.id,
+                    AutoTuneQuantizerConfig()
+                )
             )
             ProjectPersistenceMapper.toArrangementState(bundle)
         }
@@ -724,14 +775,16 @@ class ProjectRepository(
         state: ArrangementState,
         sampleRate: Int = 44_100,
         mixerConfig: AudioMixerConfig? = null,
-        routingState: MixerRoutingState = MixerRoutingState()
+        routingState: MixerRoutingState = MixerRoutingState(),
+        autoTuneConfig: AutoTuneQuantizerConfig? = null
     ): Result<ArrangementState> = withContext(Dispatchers.IO) {
         runCatching {
             val bundle = ProjectPersistenceMapper.toEntities(
                 state = state,
                 sampleRate = sampleRate,
                 mixerConfig = mixerConfig,
-                routingState = routingState
+                routingState = routingState,
+                autoTuneConfig = autoTuneConfig
             )
             projectDao.saveFullProjectTransaction(
                 project = bundle.project,
@@ -739,7 +792,8 @@ class ProjectRepository(
                 clips = bundle.clips,
                 mixerSettings = bundle.mixerSettings,
                 buses = bundle.buses,
-                auxSends = bundle.auxSends
+                auxSends = bundle.auxSends,
+                autoTuneSettings = bundle.autoTuneSettings
             )
             state.copy(
                 projectId = bundle.project.id,
@@ -763,13 +817,15 @@ class ProjectRepository(
                 val mixerEntity = mixerSettingsDao.getForProject(projectId)
                 val buses = busDao.getBusesForProject(projectId)
                 val sends = auxSendDao.getSendsForProject(projectId)
+                val autoTuneEntity = autoTuneSettingsDao.getForProject(projectId)
                 val bundle = ProjectWithArrangement(
                     project = project,
                     tracks = tracks,
                     clips = clips,
                     mixerSettings = mixerEntity,
                     buses = buses,
-                    auxSends = sends
+                    auxSends = sends,
+                    autoTuneSettings = autoTuneEntity
                 )
                 val routing = ProjectPersistenceMapper.toRoutingState(buses, sends)
                 val validSubIds = routing.subBuses.map { it.id }.toSet()
@@ -778,7 +834,8 @@ class ProjectRepository(
                     mixerConfig = mixerEntity?.let {
                         ProjectPersistenceMapper.toMixerConfig(it, validSubBusIds = validSubIds)
                     },
-                    routingState = routing
+                    routingState = routing,
+                    autoTuneConfig = ProjectPersistenceMapper.toAutoTuneQuantizerConfig(autoTuneEntity)
                 )
             }
         }
@@ -798,13 +855,15 @@ class ProjectRepository(
             val mixerEntity = mixerSettingsDao.getForProject(targetProject.id)
             val buses = busDao.getBusesForProject(targetProject.id)
             val sends = auxSendDao.getSendsForProject(targetProject.id)
+            val autoTuneEntity = autoTuneSettingsDao.getForProject(targetProject.id)
             val bundle = ProjectWithArrangement(
                 project = targetProject,
                 tracks = tracks,
                 clips = clips,
                 mixerSettings = mixerEntity,
                 buses = buses,
-                auxSends = sends
+                auxSends = sends,
+                autoTuneSettings = autoTuneEntity
             )
             val routing = ProjectPersistenceMapper.toRoutingState(buses, sends)
             val validSubIds = routing.subBuses.map { it.id }.toSet()
@@ -813,7 +872,8 @@ class ProjectRepository(
                 mixerConfig = mixerEntity?.let {
                     ProjectPersistenceMapper.toMixerConfig(it, validSubBusIds = validSubIds)
                 },
-                routingState = routing
+                routingState = routing,
+                autoTuneConfig = ProjectPersistenceMapper.toAutoTuneQuantizerConfig(autoTuneEntity)
             )
         }
     }
@@ -842,6 +902,7 @@ class ProjectRepository(
             val sourceMixer = mixerSettingsDao.getForProject(sourceProjectId)
             val sourceBuses = busDao.getBusesForProject(sourceProjectId)
             val sourceSends = auxSendDao.getSendsForProject(sourceProjectId)
+            val sourceAutoTune = autoTuneSettingsDao.getForProject(sourceProjectId)
             val copyBundle = ProjectPersistenceMapper.duplicateProjectBundle(
                 source = ProjectWithArrangement(
                     project = sourceProject,
@@ -849,7 +910,8 @@ class ProjectRepository(
                     clips = sourceClips,
                     mixerSettings = sourceMixer,
                     buses = sourceBuses,
-                    auxSends = sourceSends
+                    auxSends = sourceSends,
+                    autoTuneSettings = sourceAutoTune
                 ),
                 newName = customName
             )
@@ -859,7 +921,8 @@ class ProjectRepository(
                 clips = copyBundle.clips,
                 mixerSettings = copyBundle.mixerSettings,
                 buses = copyBundle.buses,
-                auxSends = copyBundle.auxSends
+                auxSends = copyBundle.auxSends,
+                autoTuneSettings = copyBundle.autoTuneSettings
             )
             copyBundle.project
         }

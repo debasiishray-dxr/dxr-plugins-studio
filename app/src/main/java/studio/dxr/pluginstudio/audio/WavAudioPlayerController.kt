@@ -25,6 +25,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioDecoderFactory
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioFormat
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioFormatDetector
+import studio.dxr.pluginstudio.autotune.decoder.DxrFormatDetectionResult
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
@@ -57,7 +61,8 @@ data class WavPlaybackState(
     val isDucked: Boolean = false,
     val audioTrackPlayState: Int = AudioTrack.PLAYSTATE_STOPPED,
     val statusNote: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val sourceFormat: DxrAudioFormat = DxrAudioFormat.WAV
 ) {
     val progress: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
@@ -80,7 +85,9 @@ private data class ValidatedPcm16WavHeader(
     val dataSizeBytes: Long,
     val bytesPerFrame: Int,
     val totalFrames: Long,
-    val durationMs: Long
+    val durationMs: Long,
+    val sourceFormat: DxrAudioFormat = DxrAudioFormat.WAV,
+    val isSeekable: Boolean = true
 )
 
 /**
@@ -505,22 +512,57 @@ class WavAudioPlayerController(context: Context) {
             )
         }
 
-        // Step 1: Parse and strictly validate 16-bit PCM Mono/Stereo WAV header
+        // Step 1: Detect format (WAV, MP3, or FLAC) & validate stream metadata without loading full file
         val headerResult = runCatching {
-            openStream(uriString).use { stream ->
-                parseAndValidatePcm16Header(stream)
+            val detectedFormat = openStream(uriString).use { probe ->
+                when (val det = DxrAudioFormatDetector.detectAndRewind(probe).first) {
+                    is DxrFormatDetectionResult.Supported -> det.format
+                    is DxrFormatDetectionResult.Unsupported -> error(det.reason)
+                }
+            }
+            when (detectedFormat) {
+                DxrAudioFormat.WAV -> {
+                    openStream(uriString).use { stream ->
+                        parseAndValidatePcm16Header(stream)
+                    }
+                }
+                DxrAudioFormat.MP3,
+                DxrAudioFormat.FLAC -> {
+                    val info = DxrAudioDecoderFactory.inspectUri(appContext, uriString).getOrThrow()
+                    val safeTotalFrames = info.totalFrames.coerceAtLeast(1L)
+                    val safeDurationMs = if (info.durationMs > 0L) {
+                        info.durationMs
+                    } else {
+                        framesToMs(safeTotalFrames, info.sampleRate).coerceAtLeast(1L)
+                    }
+                    ValidatedPcm16WavHeader(
+                        audioFormat = info.audioFormatTag,
+                        sampleRate = info.sampleRate,
+                        channels = info.channels,
+                        bitDepth = info.bitDepth,
+                        bytesPerSample = 2,
+                        dataOffsetBytes = 0L,
+                        dataSizeBytes = safeTotalFrames * info.channels.toLong() * 2L,
+                        bytesPerFrame = info.channels * 2,
+                        totalFrames = info.totalFrames,
+                        durationMs = safeDurationMs,
+                        sourceFormat = info.format,
+                        isSeekable = info.isSeekable
+                    )
+                }
+                DxrAudioFormat.UNSUPPORTED -> error("Unsupported audio format. Supported formats: WAV, MP3, and FLAC.")
             }
         }
 
         val header = headerResult.getOrElse { err ->
-            emitError(err.message ?: "Unsupported or unreadable WAV file.")
+            emitError(err.message ?: "Unsupported or unreadable audio file.")
             return
         }
         currentHeader = header
 
         val clampedStartMs = clampSeekPositionMs(startPositionMs, header.durationMs)
         val startFrame = msToFrameIndex(clampedStartMs, header.sampleRate, header.totalFrames)
-        if (startFrame >= header.totalFrames) {
+        if (header.totalFrames > 0L && startFrame >= header.totalFrames) {
             _playbackState.update {
                 it.copy(
                     status = WavPlaybackStatus.COMPLETED,
@@ -631,7 +673,8 @@ class WavAudioPlayerController(context: Context) {
                 isDucked = isDucked,
                 audioTrackPlayState = initialPlayState,
                 statusNote = null,
-                errorMessage = null
+                errorMessage = null,
+                sourceFormat = header.sourceFormat
             )
         }
 
@@ -693,71 +736,140 @@ class WavAudioPlayerController(context: Context) {
         // Launch streaming PCM writer on Dispatchers.IO starting at exact seeked PCM frame offset
         activePlaybackJob = controllerScope.launch {
             try {
-                openStream(uriString).use { input ->
-                    skipToByteOffset(input, totalStartOffsetBytes)
-                    val framesPerChunk = 1024
-                    val chunkBytes = ByteArray(max(4096, header.bytesPerFrame * framesPerChunk))
-                    val isNativePcm16 = header.audioFormat == 1 && header.bitDepth == 16
-                    val maxFramesInChunk = chunkBytes.size / header.bytesPerFrame
-                    val pcm16OutBytes = if (isNativePcm16) {
-                        chunkBytes
-                    } else {
-                        ByteArray(maxFramesInChunk * header.channels * 2)
-                    }
-                    var remainingData = remainingBytesToStream
-
-                    while (isActive && remainingData > 0L) {
-                        while (isActive && isPausedFlag) {
-                            delay(25L)
-                        }
-                        if (!isActive) break
-
-                        val maxRead = min(chunkBytes.size.toLong(), remainingData).toInt()
-                        // Align reads strictly to source PCM frame boundary
-                        val alignedMaxRead = (maxRead / header.bytesPerFrame) * header.bytesPerFrame
-                        if (alignedMaxRead <= 0) break
-
-                        val bytesRead = readAligned(input, chunkBytes, alignedMaxRead, header.bytesPerFrame)
-                        if (bytesRead <= 0) break
-
-                        val writeBytesLength = if (isNativePcm16) {
-                            bytesRead
+                if (header.sourceFormat == DxrAudioFormat.WAV) {
+                    openStream(uriString).use { input ->
+                        skipToByteOffset(input, totalStartOffsetBytes)
+                        val framesPerChunk = 1024
+                        val chunkBytes = ByteArray(max(4096, header.bytesPerFrame * framesPerChunk))
+                        val isNativePcm16 = header.audioFormat == 1 && header.bitDepth == 16
+                        val maxFramesInChunk = chunkBytes.size / header.bytesPerFrame
+                        val pcm16OutBytes = if (isNativePcm16) {
+                            chunkBytes
                         } else {
-                            transcodeChunkToPcm16Bytes(
-                                sourceBytes = chunkBytes,
-                                sourceByteCount = bytesRead,
-                                audioFormat = header.audioFormat,
-                                bitDepth = header.bitDepth,
-                                outPcm16Bytes = pcm16OutBytes
-                            )
+                            ByteArray(maxFramesInChunk * header.channels * 2)
                         }
+                        var remainingData = remainingBytesToStream
 
-                        var offset = 0
-                        while (isActive && offset < writeBytesLength) {
+                        while (isActive && remainingData > 0L) {
                             while (isActive && isPausedFlag) {
                                 delay(25L)
                             }
                             if (!isActive) break
 
-                            val activeTrack = synchronized(trackLock) { audioTrack }
-                            if (activeTrack == null || activeTrack !== track) break
+                            val maxRead = min(chunkBytes.size.toLong(), remainingData).toInt()
+                            // Align reads strictly to source PCM frame boundary
+                            val alignedMaxRead = (maxRead / header.bytesPerFrame) * header.bytesPerFrame
+                            if (alignedMaxRead <= 0) break
 
-                            val written = activeTrack.write(
-                                pcm16OutBytes,
-                                offset,
-                                writeBytesLength - offset,
-                                AudioTrack.WRITE_NON_BLOCKING
-                            )
-                            if (written < 0) {
-                                throw IllegalStateException("AudioTrack.write failed with code $written")
-                            }
-                            if (written == 0) {
-                                delay(8L)
+                            val bytesRead = readAligned(input, chunkBytes, alignedMaxRead, header.bytesPerFrame)
+                            if (bytesRead <= 0) break
+
+                            val writeBytesLength = if (isNativePcm16) {
+                                bytesRead
                             } else {
-                                offset += written
+                                transcodeChunkToPcm16Bytes(
+                                    sourceBytes = chunkBytes,
+                                    sourceByteCount = bytesRead,
+                                    audioFormat = header.audioFormat,
+                                    bitDepth = header.bitDepth,
+                                    outPcm16Bytes = pcm16OutBytes
+                                )
+                            }
+
+                            var offset = 0
+                            while (isActive && offset < writeBytesLength) {
+                                while (isActive && isPausedFlag) {
+                                    delay(25L)
+                                }
+                                if (!isActive) break
+
+                                val activeTrack = synchronized(trackLock) { audioTrack }
+                                if (activeTrack == null || activeTrack !== track) break
+
+                                val written = activeTrack.write(
+                                    pcm16OutBytes,
+                                    offset,
+                                    writeBytesLength - offset,
+                                    AudioTrack.WRITE_NON_BLOCKING
+                                )
+                                if (written < 0) {
+                                    throw IllegalStateException("AudioTrack.write failed with code $written")
+                                }
+                                if (written == 0) {
+                                    delay(8L)
+                                } else {
+                                    offset += written
+                                }
+                            }
+                            remainingData -= bytesRead
+                        }
+                    }
+                } else {
+                    // Unified native streaming decoder path for MP3 and FLAC (reuses the same single AudioTrack)
+                    val decoder = DxrAudioDecoderFactory.openFromUri(appContext, uriString).getOrThrow()
+                    decoder.use { dec ->
+                        val framesPerChunk = 1024
+                        val pcm16Shorts = ShortArray(framesPerChunk * header.channels)
+                        val pcm16OutBytes = ByteArray(pcm16Shorts.size * 2)
+
+                        if (startFrame > 0L) {
+                            val seeked = dec.info.isSeekable && dec.seekToFrame(startFrame)
+                            if (!seeked) {
+                                // Non-seekable fallback: skip cleanly in bounded chunks
+                                var toSkip = startFrame
+                                while (isActive && toSkip > 0L) {
+                                    val step = min(framesPerChunk.toLong(), toSkip).toInt()
+                                    val skipped = dec.readInterleavedPcm16(pcm16Shorts, step)
+                                    if (skipped <= 0) break
+                                    toSkip -= skipped.toLong()
+                                }
                             }
                         }
-                        remainingData -= bytesRead
+
+                        while (isActive) {
+                            while (isActive && isPausedFlag) {
+                                delay(25L)
+                            }
+                            if (!isActive) break
+
+                            val framesRead = dec.readInterleavedPcm16(pcm16Shorts, framesPerChunk)
+                            if (framesRead <= 0) break
+
+                            val sampleCount = framesRead * header.channels
+                            var outIdx = 0
+                            for (i in 0 until sampleCount) {
+                                val s = pcm16Shorts[i].toInt()
+                                pcm16OutBytes[outIdx++] = (s and 0xFF).toByte()
+                                pcm16OutBytes[outIdx++] = ((s ushr 8) and 0xFF).toByte()
+                            }
+
+                            val writeBytesLength = sampleCount * 2
+                            var offset = 0
+                            while (isActive && offset < writeBytesLength) {
+                                while (isActive && isPausedFlag) {
+                                    delay(25L)
+                                }
+                                if (!isActive) break
+
+                                val activeTrack = synchronized(trackLock) { audioTrack }
+                                if (activeTrack == null || activeTrack !== track) break
+
+                                val written = activeTrack.write(
+                                    pcm16OutBytes,
+                                    offset,
+                                    writeBytesLength - offset,
+                                    AudioTrack.WRITE_NON_BLOCKING
+                                )
+                                if (written < 0) {
+                                    throw IllegalStateException("AudioTrack.write failed with code $written")
+                                }
+                                if (written == 0) {
+                                    delay(8L)
+                                } else {
+                                    offset += written
+                                }
+                            }
+                        }
                     }
                 }
 

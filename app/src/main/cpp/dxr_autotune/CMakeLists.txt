@@ -6,8 +6,11 @@ add_library(
     SHARED
     src/dxr_fft.cpp
     src/dxr_pitch_detector.cpp
+    src/dxr_note_quantizer.cpp
     src/dxr_autotune_engine.cpp
     src/dxr_autotune_jni.cpp
+    src/dxr_audio_decoder.cpp
+    src/dxr_audio_decoder_jni.cpp
 )
 
 target_include_directories(

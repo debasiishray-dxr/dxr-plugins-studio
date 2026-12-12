@@ -20,6 +20,10 @@ void DxrAutoTuneEngine::configure(const PitchEngineConfig& config) {
     detector_.configure(config);
     const PitchEngineConfig& cfg = detector_.config();
 
+    QuantizerConfig qcfg = quantizer_.config();
+    qcfg.a4_reference_hz = cfg.a4_reference_hz;
+    quantizer_.configure(qcfg);
+
     const size_t win_size = static_cast<size_t>(cfg.analysis_window_size);
     history_ring_.assign(win_size, 0.0f);
     contiguous_window_.assign(win_size, 0.0f);
@@ -29,11 +33,30 @@ void DxrAutoTuneEngine::configure(const PitchEngineConfig& config) {
     reset();
 }
 
+void DxrAutoTuneEngine::configureQuantizer(const QuantizerConfig& config) noexcept {
+    quantizer_.configure(config);
+    detector_.setA4ReferenceHz(quantizer_.config().a4_reference_hz);
+
+    // If a voiced snapshot already exists, refresh its original A4-based note & target immediately
+    if (latest_result_.voiced && latest_result_.frequency_hz > 0.0f) {
+        DxrPitchDetector::frequencyToMusicalNote(
+            latest_result_.frequency_hz,
+            quantizer_.config().a4_reference_hz,
+            latest_result_.midi_note,
+            latest_result_.note_class,
+            latest_result_.octave,
+            latest_result_.cents_deviation
+        );
+        quantizer_.quantizeInPlace(latest_result_);
+    }
+}
+
 void DxrAutoTuneEngine::reset() noexcept {
     std::fill(history_ring_.begin(), history_ring_.end(), 0.0f);
     std::fill(contiguous_window_.begin(), contiguous_window_.end(), 0.0f);
     ring_buffer_.reset();
     detector_.reset();
+    quantizer_.reset();
 
     history_write_pos_ = 0;
     history_filled_ = 0;
@@ -147,6 +170,7 @@ void DxrAutoTuneEngine::runHopAnalysis() noexcept {
 
     const auto t0 = std::chrono::steady_clock::now();
     detector_.analyzeWindow(contiguous_window_.data(), win_size, latest_result_);
+    quantizer_.quantizeInPlace(latest_result_);
     const auto t1 = std::chrono::steady_clock::now();
 
     const double elapsed_us =
@@ -188,6 +212,16 @@ void DxrAutoTuneEngine::packResultToDoubleArray(const PitchAnalysisResult& r, do
     out_array[FIELD_TOTAL_FRAMES] = static_cast<double>(r.total_frames_processed);
     out_array[FIELD_HOPS_COMPLETED] = static_cast<double>(r.analysis_hops_completed);
     out_array[FIELD_MEMORY_BYTES] = static_cast<double>(r.engine_memory_bytes);
+
+    out_array[FIELD_TARGET_MIDI_NOTE] = static_cast<double>(r.target_midi_note);
+    out_array[FIELD_TARGET_NOTE_CLASS] = static_cast<double>(r.target_note_class);
+    out_array[FIELD_TARGET_OCTAVE] = static_cast<double>(r.target_octave);
+    out_array[FIELD_TARGET_FREQUENCY_HZ] = static_cast<double>(r.target_frequency_hz);
+    out_array[FIELD_CORRECTION_CENTS] = static_cast<double>(r.correction_cents);
+    out_array[FIELD_TARGET_VALID] = r.target_valid ? 1.0 : 0.0;
+    out_array[FIELD_TARGET_TRANSITION] = r.target_transition ? 1.0 : 0.0;
+    out_array[FIELD_NATURAL_TUNE_WEIGHT] = static_cast<double>(r.natural_tune_weight);
+    out_array[FIELD_HARD_TUNE_READY] = r.hard_tune_ready ? 1.0 : 0.0;
 }
 
 }  // namespace dxr::autotune

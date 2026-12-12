@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dxr_autotune_types.h"
+#include "dxr_note_quantizer.h"
 #include "dxr_pitch_detector.h"
 #include "dxr_spsc_ring_buffer.h"
 
@@ -11,15 +12,18 @@
 namespace dxr::autotune {
 
 /**
- * Stateful streaming pitch-analysis engine for DXR Custom AutoTune (Stage 1).
+ * Stateful streaming pitch-analysis & note-target quantization engine for DXR Custom AutoTune
+ * (Stage 1 + Stage 2).
  *
  * Maintains a bounded circular sample history across arbitrary incoming block sizes and executes
- * pitch analysis on a deterministic hop cadence. Also provides a lock-free SPSC ring buffer
- * (`pushAudioBlock` / `drainRingBuffer`) for decoupled producer/consumer worker execution.
+ * FFT-YIN pitch analysis + musical key/scale note quantization on a deterministic hop cadence.
+ * Also provides a lock-free SPSC ring buffer (`pushAudioBlock` / `drainRingBuffer`) for decoupled
+ * producer/consumer worker execution.
  *
  * Real-time guarantees after configure():
- * - ZERO heap allocations in processBlock(), pushAudioBlock(), and drainRingBuffer().
+ * - ZERO heap allocations in processBlock(), pushAudioBlock(), drainRingBuffer(), and configureQuantizer().
  * - ZERO blocking locks, file I/O, or OS calls in processing paths.
+ * - Stage 2 boundary: performs note-target quantization ONLY (no pitch shifting / audio modification).
  */
 class DxrAutoTuneEngine {
 public:
@@ -27,12 +31,18 @@ public:
 
     void configure(const PitchEngineConfig& config);
 
+    /**
+     * Updates Stage 2 key, scale, octave bounds, tuning reference, confidence threshold, and
+     * hysteresis/stability settings without reallocating FFT/YIN buffers or clearing the ring buffer.
+     */
+    void configureQuantizer(const QuantizerConfig& config) noexcept;
+
     void reset() noexcept;
 
     /**
      * Direct synchronous streaming ingestion: appends `frame_count` mono PCM samples into the
-     * bounded circular history and triggers hop-rate pitch analysis whenever enough new samples
-     * have arrived. Preserves full analysis continuity across arbitrary block boundaries.
+     * bounded circular history and triggers hop-rate pitch analysis + quantization whenever enough
+     * new samples have arrived. Preserves full continuity across arbitrary block boundaries.
      */
     const PitchAnalysisResult& processBlock(const float* mono_samples, size_t frame_count) noexcept;
 
@@ -53,6 +63,8 @@ public:
 
     const PitchEngineConfig& config() const noexcept { return detector_.config(); }
 
+    const QuantizerConfig& quantizerConfig() const noexcept { return quantizer_.config(); }
+
     size_t memoryFootprintBytes() const noexcept;
 
     uint64_t droppedRingBufferSamples() const noexcept { return ring_buffer_.droppedSamples(); }
@@ -63,6 +75,7 @@ private:
     void runHopAnalysis() noexcept;
 
     DxrPitchDetector detector_;
+    DxrNoteQuantizer quantizer_;
     SpscFloatRingBuffer ring_buffer_;
 
     // Bounded circular analysis history (length == analysis_window_size)

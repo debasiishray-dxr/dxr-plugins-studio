@@ -3,8 +3,14 @@ package studio.dxr.pluginstudio.autotune
 import studio.dxr.pluginstudio.arrangement.StreamingWavClipReader
 import studio.dxr.pluginstudio.arrangement.WavStreamHeaderParser
 import studio.dxr.pluginstudio.arrangement.WavStreamSpec
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioDecoderFactory
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioFormat
+import studio.dxr.pluginstudio.autotune.decoder.DxrDecodedAudioInfo
+import studio.dxr.pluginstudio.autotune.decoder.DxrPcmAudioDecoder
+import studio.dxr.pluginstudio.autotune.decoder.WavPcmAudioDecoder
 import studio.dxr.pluginstudio.model.WaveformChannelPeaks
 import studio.dxr.pluginstudio.model.WaveformPeakData
+import java.io.File
 import java.io.InputStream
 import java.util.concurrent.CancellationException
 import kotlin.math.abs
@@ -87,8 +93,18 @@ object DxrAutoTuneFileAnalyzer {
         val maxTimelinePoints: Int = MAX_STORED_TIMELINE_POINTS,
         val a4ReferenceHz: Float = 440.0f,
         val yinThreshold: Float = 0.15f,
-        val silenceThresholdDb: Float = -52.0f
-    )
+        val silenceThresholdDb: Float = -52.0f,
+        val quantizerConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig()
+    ) {
+        fun resolvedQuantizerConfig(): AutoTuneQuantizerConfig {
+            val base = if (quantizerConfig.a4ReferenceHz == 440.0f && a4ReferenceHz != 440.0f) {
+                quantizerConfig.copy(a4ReferenceHz = a4ReferenceHz)
+            } else {
+                quantizerConfig
+            }
+            return base.sanitized()
+        }
+    }
 
     data class ProgressUpdate(
         val progress: Float,
@@ -98,11 +114,101 @@ object DxrAutoTuneFileAnalyzer {
     )
 
     /**
+     * Progressively decodes, extracts mono/stereo waveform peaks, and analyzes pitch across any
+     * supported audio file (WAV, MP3, or FLAC) from a local [File] via [DxrAudioDecoderFactory].
+     */
+    fun analyzeAudioFile(
+        file: File,
+        sourceUri: String = file.toURI().toString(),
+        displayName: String = file.name,
+        projectId: String? = null,
+        hasPersistablePermission: Boolean = true,
+        options: AnalysisOptions = AnalysisOptions(),
+        isCancelled: () -> Boolean = { false },
+        onProgress: (ProgressUpdate) -> Unit = {}
+    ): Result<AudioFilePitchAnalysis> {
+        val decoder = DxrAudioDecoderFactory.openFromFile(file).getOrElse { return Result.failure(it) }
+        return decoder.use { dec ->
+            analyzeDecodedStream(
+                decoder = dec,
+                sourceUri = sourceUri,
+                displayName = displayName,
+                projectId = projectId,
+                hasPersistablePermission = hasPersistablePermission,
+                options = options,
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    /**
+     * Progressively detects format (WAV, MP3, or FLAC) and analyzes any [InputStream] through
+     * the unified streaming PCM pipeline and shared native C++ [NativeAutoTuneSession].
+     */
+    fun analyzeAudioStream(
+        inputStream: InputStream,
+        sourceUri: String,
+        displayName: String,
+        projectId: String? = null,
+        hasPersistablePermission: Boolean = false,
+        options: AnalysisOptions = AnalysisOptions(),
+        isCancelled: () -> Boolean = { false },
+        onProgress: (ProgressUpdate) -> Unit = {}
+    ): Result<AudioFilePitchAnalysis> {
+        val decoder = DxrAudioDecoderFactory.openFromStream(inputStream).getOrElse { return Result.failure(it) }
+        return decoder.use { dec ->
+            analyzeDecodedStream(
+                decoder = dec,
+                sourceUri = sourceUri,
+                displayName = displayName,
+                projectId = projectId,
+                hasPersistablePermission = hasPersistablePermission,
+                options = options,
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    /**
      * Progressively decodes, extracts mono/stereo waveform peaks, and analyzes pitch across an entire
      * RIFF/WAVE stream using the shared native C++ [NativeAutoTuneSession].
+     * Preserved for Stage 1/2 API & test backward compatibility.
      */
     fun analyzeWavStream(
         inputStream: InputStream,
+        sourceUri: String,
+        displayName: String,
+        projectId: String? = null,
+        hasPersistablePermission: Boolean = false,
+        options: AnalysisOptions = AnalysisOptions(),
+        isCancelled: () -> Boolean = { false },
+        onProgress: (ProgressUpdate) -> Unit = {}
+    ): Result<AudioFilePitchAnalysis> {
+        if (isCancelled()) throw CancellationException("Audio file pitch analysis cancelled")
+        val decoder = WavPcmAudioDecoder.openFromStream(inputStream).getOrElse { return Result.failure(it) }
+        return decoder.use { dec ->
+            analyzeDecodedStream(
+                decoder = dec,
+                sourceUri = sourceUri,
+                displayName = displayName,
+                projectId = projectId,
+                hasPersistablePermission = hasPersistablePermission,
+                options = options,
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    /**
+     * Unified, constant-memory, streaming pitch & waveform analyzer accepting any
+     * [DxrPcmAudioDecoder] (WAV, MP3, or FLAC) and feeding the exact same native C++17 FFT-YIN
+     * detector and Stage 2 Note Quantizer (`libdxr_autotune.so`).
+     */
+    fun analyzeDecodedStream(
+        decoder: DxrPcmAudioDecoder,
         sourceUri: String,
         displayName: String,
         projectId: String? = null,
@@ -115,29 +221,38 @@ object DxrAutoTuneFileAnalyzer {
         return try {
             if (isCancelled()) throw CancellationException("Audio file pitch analysis cancelled")
 
-            val spec = WavStreamHeaderParser.parse(inputStream).getOrElse { err ->
-                return Result.failure(err)
-            }
-            if (spec.sampleRate !in 8_000..192_000) {
+            val info = decoder.info
+            if (info.sampleRate !in 8_000..192_000) {
                 return Result.failure(
                     IllegalArgumentException(
-                        "Unsupported WAV sample rate (${spec.sampleRate} Hz). Supported range: 8 kHz – 192 kHz."
+                        "Unsupported ${info.format.displayLabel} sample rate (${info.sampleRate} Hz). Supported range: 8 kHz – 192 kHz."
+                    )
+                )
+            }
+            if (info.channels !in 1..2) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "Unsupported ${info.format.displayLabel} channel count (${info.channels}). Mono and stereo are supported."
                     )
                 )
             }
 
-            // Pick a hop size that gives crisp time resolution (~10-12 ms) while remaining fast on long files
-            val analysisHopSize = selectFileAnalysisHopSize(spec.sampleRate, spec.totalSourceFrames)
+            val knownTotalFrames = info.totalFrames.coerceAtLeast(0L)
+            val analysisHopSize = selectFileAnalysisHopSize(
+                info.sampleRate,
+                if (knownTotalFrames > 0L) knownTotalFrames else info.sampleRate.toLong() * 30L
+            )
+            val effectiveQuantizerConfig = options.resolvedQuantizerConfig()
             val engineConfig = PitchEngineConfig(
-                sampleRate = spec.sampleRate,
+                sampleRate = info.sampleRate,
                 analysisWindowSize = 0, // Auto-sized power-of-two window inside C++ engine
                 hopSize = analysisHopSize,
                 yinThreshold = options.yinThreshold,
                 silenceThresholdDb = options.silenceThresholdDb,
-                a4ReferenceHz = options.a4ReferenceHz
+                a4ReferenceHz = effectiveQuantizerConfig.a4ReferenceHz
             )
 
-            NativeAutoTuneSession(engineConfig).use { session ->
+            NativeAutoTuneSession(engineConfig, effectiveQuantizerConfig).use { session ->
                 if (!session.isReady) {
                     return Result.failure(
                         IllegalStateException(
@@ -147,108 +262,115 @@ object DxrAutoTuneFileAnalyzer {
                     )
                 }
 
-                val durationMs = (spec.totalSourceFrames * 1000L) / spec.sampleRate.toLong()
-                val targetBuckets = min(
-                    options.waveformBuckets.coerceIn(32, 2048).toLong(),
-                    spec.totalSourceFrames
-                ).toInt().coerceAtLeast(1)
+                val desiredBuckets = options.waveformBuckets.coerceIn(32, 2048)
+                val targetBuckets = if (knownTotalFrames > 0L) {
+                    min(desiredBuckets.toLong(), knownTotalFrames).toInt().coerceAtLeast(1)
+                } else {
+                    desiredBuckets
+                }
 
                 val leftMins = FloatArray(targetBuckets) { Float.POSITIVE_INFINITY }
                 val leftMaxs = FloatArray(targetBuckets) { Float.NEGATIVE_INFINITY }
-                val rightMins = if (spec.channels == 2) FloatArray(targetBuckets) { Float.POSITIVE_INFINITY } else null
-                val rightMaxs = if (spec.channels == 2) FloatArray(targetBuckets) { Float.NEGATIVE_INFINITY } else null
+                val rightMins = if (info.channels == 2) FloatArray(targetBuckets) { Float.POSITIVE_INFINITY } else null
+                val rightMaxs = if (info.channels == 2) FloatArray(targetBuckets) { Float.NEGATIVE_INFINITY } else null
 
-                // Bounded timeline point stride so even a 60-minute WAV stays strictly bounded in RAM
+                // For unknown-length non-seekable streams, dynamically double frames-per-bucket on overflow
+                var dynamicFramesPerBucket = max(1L, (info.sampleRate.toLong() * 10L) / targetBuckets.toLong())
+
+                // Bounded timeline point stride so even multi-hour files stay strictly bounded in RAM
                 val maxPoints = options.maxTimelinePoints.coerceIn(64, 4096)
-                val estimatedTotalHops = max(1L, spec.totalSourceFrames / analysisHopSize.toLong())
-                val pointKeepStrideHops = max(1L, (estimatedTotalHops + maxPoints - 1L) / maxPoints.toLong())
+                val estimatedTotalHops = if (knownTotalFrames > 0L) {
+                    max(1L, knownTotalFrames / analysisHopSize.toLong())
+                } else {
+                    maxPoints.toLong()
+                }
+                var pointKeepStrideHops = max(1L, (estimatedTotalHops + maxPoints - 1L) / maxPoints.toLong())
                 val timelinePoints = ArrayList<PitchTimelinePoint>(min(estimatedTotalHops, maxPoints.toLong()).toInt())
 
-                // Constant-size streaming I/O & analysis scratch buffers (ZERO per-chunk allocations)
-                val rawChunkBytes = ByteArray(STREAM_READ_FRAMES * spec.bytesPerFrame)
+                // Constant-size streaming PCM decode & analysis scratch buffers (ZERO per-chunk allocations)
+                val interleavedFloats = FloatArray(STREAM_READ_FRAMES * info.channels)
                 val monoChunkFloats = FloatArray(STREAM_READ_FRAMES)
-                val streamingBufferBytes = rawChunkBytes.size.toLong() + (monoChunkFloats.size.toLong() * 4L)
 
-                var remainingDataBytes = spec.dataSizeBytes
                 var frameIndex = 0L
-                var leftoverBytes = 0
                 var lastCapturedHopCount = 0L
                 var lastProgressEmitFrames = 0L
-                val progressEmitIntervalFrames = max(STREAM_READ_FRAMES.toLong(), spec.totalSourceFrames / 50L)
+                val progressEmitIntervalFrames = if (knownTotalFrames > 0L) {
+                    max(STREAM_READ_FRAMES.toLong(), knownTotalFrames / 50L)
+                } else {
+                    max(STREAM_READ_FRAMES.toLong(), info.sampleRate.toLong() / 2L)
+                }
 
                 var latestResult: PitchDetectionResult? = session.getLatestResult()
 
-                while (remainingDataBytes > 0L && frameIndex < spec.totalSourceFrames) {
+                while (true) {
                     if (isCancelled()) throw CancellationException("Audio file pitch analysis cancelled")
 
-                    val spaceAvailable = rawChunkBytes.size - leftoverBytes
-                    val maxToRead = min(spaceAvailable.toLong(), remainingDataBytes).toInt()
-                    if (maxToRead <= 0) break
+                    val framesRead = decoder.readInterleavedFloats(interleavedFloats, STREAM_READ_FRAMES)
+                    if (framesRead <= 0) break
 
-                    val bytesRead = inputStream.read(rawChunkBytes, leftoverBytes, maxToRead)
-                    if (bytesRead <= 0) break
+                    if (knownTotalFrames == 0L) {
+                        while ((frameIndex + framesRead.toLong()) >= dynamicFramesPerBucket * targetBuckets.toLong()) {
+                            compactPeaksInHalf(leftMins, leftMaxs)
+                            if (rightMins != null && rightMaxs != null) {
+                                compactPeaksInHalf(rightMins, rightMaxs)
+                            }
+                            dynamicFramesPerBucket *= 2L
+                        }
+                    }
 
-                    remainingDataBytes -= bytesRead.toLong()
-                    val totalBuffered = leftoverBytes + bytesRead
-                    val completeFrames = min(
-                        (totalBuffered / spec.bytesPerFrame).toLong(),
-                        spec.totalSourceFrames - frameIndex
-                    ).toInt()
-                    val bytesConsumed = completeFrames * spec.bytesPerFrame
-
-                    if (completeFrames > 0) {
-                        var byteOffset = 0
-                        for (f in 0 until completeFrames) {
-                            val absFrame = frameIndex + f.toLong()
-                            val bucket = ((absFrame * targetBuckets.toLong()) / spec.totalSourceFrames)
+                    val ch = info.channels
+                    for (f in 0 until framesRead) {
+                        val absFrame = frameIndex + f.toLong()
+                        val bucket = if (knownTotalFrames > 0L) {
+                            ((absFrame * targetBuckets.toLong()) / knownTotalFrames)
                                 .toInt()
                                 .coerceIn(0, targetBuckets - 1)
-
-                            val sampleL = StreamingWavClipReader.decodeSample(
-                                rawChunkBytes,
-                                byteOffset,
-                                spec.audioFormat,
-                                spec.bitDepth
-                            )
-                            byteOffset += spec.bytesPerSample
-                            if (sampleL < leftMins[bucket]) leftMins[bucket] = sampleL
-                            if (sampleL > leftMaxs[bucket]) leftMaxs[bucket] = sampleL
-
-                            val monoSample = if (spec.channels == 2 && rightMins != null && rightMaxs != null) {
-                                val sampleR = StreamingWavClipReader.decodeSample(
-                                    rawChunkBytes,
-                                    byteOffset,
-                                    spec.audioFormat,
-                                    spec.bitDepth
-                                )
-                                byteOffset += spec.bytesPerSample
-                                if (sampleR < rightMins[bucket]) rightMins[bucket] = sampleR
-                                if (sampleR > rightMaxs[bucket]) rightMaxs[bucket] = sampleR
-                                // Equal-power-safe mono sum preserving stereo balance for pitch estimation
-                                (sampleL + sampleR) * 0.5f
-                            } else {
-                                sampleL
-                            }
-                            monoChunkFloats[f] = monoSample
+                        } else {
+                            (absFrame / dynamicFramesPerBucket).toInt().coerceIn(0, targetBuckets - 1)
                         }
 
-                        // Feed bounded sub-blocks aligned to analysisHopSize into the shared C++ native engine
-                        var localOffset = 0
-                        while (localOffset < completeFrames) {
-                            if (isCancelled()) throw CancellationException("Audio file pitch analysis cancelled")
-                            val step = min(analysisHopSize, completeFrames - localOffset)
-                            val res = session.processFloatBlock(monoChunkFloats, localOffset, step)
-                            if (res != null) {
-                                latestResult = res
-                                val completedHops = res.analysisHopsCompleted
-                                if (completedHops > lastCapturedHopCount) {
-                                    // Record timeline point on stride (always record the very first hop)
-                                    val shouldRecord = lastCapturedHopCount == 0L ||
-                                        ((completedHops - 1L) % pointKeepStrideHops == 0L)
-                                    if (shouldRecord && timelinePoints.size < maxPoints) {
+                        val sampleL = interleavedFloats[f * ch].coerceIn(-1f, 1f)
+                        if (sampleL < leftMins[bucket]) leftMins[bucket] = sampleL
+                        if (sampleL > leftMaxs[bucket]) leftMaxs[bucket] = sampleL
+
+                        val monoSample = if (ch == 2 && rightMins != null && rightMaxs != null) {
+                            val sampleR = interleavedFloats[f * 2 + 1].coerceIn(-1f, 1f)
+                            if (sampleR < rightMins[bucket]) rightMins[bucket] = sampleR
+                            if (sampleR > rightMaxs[bucket]) rightMaxs[bucket] = sampleR
+                            (sampleL + sampleR) * 0.5f
+                        } else {
+                            sampleL
+                        }
+                        monoChunkFloats[f] = monoSample
+                    }
+
+                    // Feed bounded sub-blocks aligned to analysisHopSize into the shared C++ native engine
+                    var localOffset = 0
+                    while (localOffset < framesRead) {
+                        if (isCancelled()) throw CancellationException("Audio file pitch analysis cancelled")
+                        val step = min(analysisHopSize, framesRead - localOffset)
+                        val res = session.processFloatBlock(monoChunkFloats, localOffset, step)
+                        if (res != null) {
+                            latestResult = res
+                            val completedHops = res.analysisHopsCompleted
+                            if (completedHops > lastCapturedHopCount) {
+                                val shouldRecord = lastCapturedHopCount == 0L ||
+                                    ((completedHops - 1L) % pointKeepStrideHops == 0L)
+                                if (shouldRecord) {
+                                    if (timelinePoints.size >= maxPoints && knownTotalFrames == 0L) {
+                                        // Thin in-place to remain strictly bounded for unknown-length streams
+                                        compactTimelinePointsInHalf(timelinePoints)
+                                        pointKeepStrideHops *= 2L
+                                    }
+                                    if (timelinePoints.size < maxPoints) {
+                                        val upperBoundFrame = if (knownTotalFrames > 0L) {
+                                            max(knownTotalFrames, frameIndex + localOffset + step.toLong())
+                                        } else {
+                                            frameIndex + localOffset + step.toLong()
+                                        }
                                         val centerFrame = (frameIndex + localOffset + step.toLong() -
-                                            (res.algorithmicLatencySamples / 2L)).coerceIn(0L, spec.totalSourceFrames)
-                                        val timeMs = (centerFrame * 1000L) / spec.sampleRate.toLong()
+                                            (res.algorithmicLatencySamples / 2L)).coerceIn(0L, upperBoundFrame)
+                                        val timeMs = (centerFrame * 1000L) / info.sampleRate.toLong()
                                         timelinePoints.add(
                                             PitchTimelinePoint(
                                                 timeMs = timeMs,
@@ -260,34 +382,43 @@ object DxrAutoTuneFileAnalyzer {
                                                 centsDeviation = res.centsDeviation,
                                                 confidence = res.confidence,
                                                 levelDb = res.levelDb,
-                                                isVoiced = res.isVoiced
+                                                isVoiced = res.isVoiced,
+                                                targetMidiNote = res.targetMidiNote,
+                                                targetNoteClass = res.targetNoteClass,
+                                                targetOctave = res.targetOctave,
+                                                targetFrequencyHz = res.targetFrequencyHz,
+                                                correctionCents = res.correctionCents,
+                                                isTargetValid = res.isTargetValid,
+                                                isTargetTransition = res.isTargetTransition,
+                                                naturalTuneWeight = res.naturalTuneWeight,
+                                                isHardTuneReady = res.isHardTuneReady
                                             )
                                         )
                                     }
-                                    lastCapturedHopCount = completedHops
                                 }
+                                lastCapturedHopCount = completedHops
                             }
-                            localOffset += step
                         }
-
-                        frameIndex += completeFrames.toLong()
+                        localOffset += step
                     }
 
-                    leftoverBytes = totalBuffered - bytesConsumed
-                    if (leftoverBytes > 0) {
-                        System.arraycopy(rawChunkBytes, bytesConsumed, rawChunkBytes, 0, leftoverBytes)
-                    }
+                    frameIndex += framesRead.toLong()
 
                     if (frameIndex - lastProgressEmitFrames >= progressEmitIntervalFrames ||
-                        frameIndex >= spec.totalSourceFrames
+                        (knownTotalFrames > 0L && frameIndex >= knownTotalFrames)
                     ) {
                         lastProgressEmitFrames = frameIndex
-                        val progress = (frameIndex.toFloat() / spec.totalSourceFrames.toFloat()).coerceIn(0f, 1f)
+                        val progress = if (knownTotalFrames > 0L) {
+                            (frameIndex.toFloat() / knownTotalFrames.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            // Asymptotic bounded progress for unknown-length non-seekable streams
+                            (1f - (1f / (1f + frameIndex.toFloat() / (info.sampleRate.toFloat() * 15f)))).coerceIn(0.05f, 0.95f)
+                        }
                         onProgress(
                             ProgressUpdate(
                                 progress = progress,
                                 framesProcessed = frameIndex,
-                                totalFrames = spec.totalSourceFrames,
+                                totalFrames = if (knownTotalFrames > 0L) knownTotalFrames else frameIndex,
                                 latestPitch = latestResult
                             )
                         )
@@ -295,24 +426,47 @@ object DxrAutoTuneFileAnalyzer {
                 }
 
                 if (frameIndex <= 0L) {
-                    return Result.failure(IllegalArgumentException("WAV data chunk is empty or unreadable."))
+                    return Result.failure(
+                        IllegalArgumentException("${info.format.displayLabel} audio stream contains no decodable PCM frames.")
+                    )
                 }
 
-                sanitizePeaks(leftMins, leftMaxs)
-                if (rightMins != null && rightMaxs != null) {
-                    sanitizePeaks(rightMins, rightMaxs)
+                // Finalize peaks (if unknown length only filled prefix buckets, stretch cleanly to full width)
+                val finalLeftMins: FloatArray
+                val finalLeftMaxs: FloatArray
+                val finalRightMins: FloatArray?
+                val finalRightMaxs: FloatArray?
+                if (knownTotalFrames == 0L) {
+                    val usedBuckets = ((frameIndex - 1L) / dynamicFramesPerBucket + 1L)
+                        .toInt()
+                        .coerceIn(1, targetBuckets)
+                    finalLeftMins = resampleFilledBuckets(leftMins, usedBuckets, targetBuckets)
+                    finalLeftMaxs = resampleFilledBuckets(leftMaxs, usedBuckets, targetBuckets)
+                    finalRightMins = rightMins?.let { resampleFilledBuckets(it, usedBuckets, targetBuckets) }
+                    finalRightMaxs = rightMaxs?.let { resampleFilledBuckets(it, usedBuckets, targetBuckets) }
+                } else {
+                    finalLeftMins = leftMins
+                    finalLeftMaxs = leftMaxs
+                    finalRightMins = rightMins
+                    finalRightMaxs = rightMaxs
                 }
 
+                sanitizePeaks(finalLeftMins, finalLeftMaxs)
+                if (finalRightMins != null && finalRightMaxs != null) {
+                    sanitizePeaks(finalRightMins, finalRightMaxs)
+                }
+
+                val durationMs = (frameIndex * 1000L) / info.sampleRate.toLong()
                 val waveform = WaveformPeakData(
                     bucketCount = targetBuckets,
-                    channelCount = spec.channels,
-                    sampleRate = spec.sampleRate,
-                    bitDepth = spec.bitDepth,
+                    channelCount = info.channels,
+                    sampleRate = info.sampleRate,
+                    bitDepth = info.bitDepth,
                     durationMs = durationMs,
                     totalFrames = frameIndex,
-                    left = WaveformChannelPeaks(leftMins, leftMaxs),
-                    right = if (rightMins != null && rightMaxs != null) {
-                        WaveformChannelPeaks(rightMins, rightMaxs)
+                    left = WaveformChannelPeaks(finalLeftMins, finalLeftMaxs),
+                    right = if (finalRightMins != null && finalRightMaxs != null) {
+                        WaveformChannelPeaks(finalRightMins, finalRightMaxs)
                     } else {
                         null
                     }
@@ -321,6 +475,11 @@ object DxrAutoTuneFileAnalyzer {
                 val noteSegments = extractNoteSegments(timelinePoints, durationMs)
                 val elapsedMs = ((System.nanoTime() - startWallNs) / 1_000_000L).coerceAtLeast(1L)
                 val finalNativeResult = latestResult ?: session.getLatestResult() ?: PitchDetectionResult()
+                val streamingBufferBytes = info.ioBufferBytes +
+                    (interleavedFloats.size.toLong() * 4L) +
+                    (monoChunkFloats.size.toLong() * 4L) +
+                    decoder.peakNativeHeapBytes()
+
                 val summary = buildSummary(
                     points = timelinePoints,
                     segments = noteSegments,
@@ -329,17 +488,17 @@ object DxrAutoTuneFileAnalyzer {
                     nativeMemoryBytes = finalNativeResult.engineMemoryBytes,
                     streamingBufferBytes = streamingBufferBytes
                 )
-                val preparation = buildStage2PreparationStatus(spec)
+                val preparation = buildStage3PreparationStatus(info, effectiveQuantizerConfig)
 
                 Result.success(
                     AudioFilePitchAnalysis(
                         projectId = projectId,
                         sourceUri = sourceUri,
-                        displayName = displayName.trim().ifEmpty { "Imported.wav" },
-                        sampleRate = spec.sampleRate,
-                        channels = spec.channels,
-                        bitDepth = spec.bitDepth,
-                        audioFormat = spec.audioFormat,
+                        displayName = displayName.trim().ifEmpty { "Imported.${info.format.extension.ifEmpty { "wav" }}" },
+                        sampleRate = info.sampleRate,
+                        channels = info.channels,
+                        bitDepth = info.bitDepth,
+                        audioFormat = info.audioFormatTag,
                         durationMs = durationMs,
                         totalFrames = frameIndex,
                         hasPersistablePermission = hasPersistablePermission,
@@ -347,12 +506,104 @@ object DxrAutoTuneFileAnalyzer {
                         pitchPoints = timelinePoints,
                         noteSegments = noteSegments,
                         summary = summary,
-                        exportPreparation = preparation
+                        exportPreparation = preparation,
+                        quantizerConfig = effectiveQuantizerConfig,
+                        sourceFormat = info.format,
+                        encodingSummary = info.encodingLabel
                     )
                 )
             }
         } catch (ce: CancellationException) {
             throw ce
+        } catch (err: Exception) {
+            Result.failure(err)
+        }
+    }
+
+    /**
+     * Re-quantizes an existing [AudioFilePitchAnalysis] through the native C++17 `DxrNoteQuantizer`
+     * whenever the user changes Key, Scale, Custom Scale, Octave Range, or Tuning Reference —
+     * preserving the original detected pitch frequencies and never re-decoding or touching the WAV file.
+     */
+    fun requantizeAnalysis(
+        analysis: AudioFilePitchAnalysis,
+        newConfig: AutoTuneQuantizerConfig
+    ): Result<AudioFilePitchAnalysis> {
+        val clean = newConfig.sanitized()
+        if (analysis.pitchPoints.isEmpty()) {
+            return Result.success(analysis.copy(quantizerConfig = clean))
+        }
+        return try {
+            val count = analysis.pitchPoints.size
+            val freqs = FloatArray(count)
+            val confs = FloatArray(count)
+            val voiced = BooleanArray(count)
+            for (i in 0 until count) {
+                val pt = analysis.pitchPoints[i]
+                freqs[i] = pt.frequencyHz
+                confs[i] = pt.confidence
+                voiced[i] = pt.isVoiced
+            }
+
+            val packed = DxrAutoTuneNativeBridge.quantizePitchSequence(
+                config = clean,
+                freqsHz = freqs,
+                confidences = confs,
+                voicedFlags = voiced
+            ) ?: return Result.failure(
+                IllegalStateException(
+                    DxrAutoTuneNativeBridge.lastLoadError
+                        ?: "Native DXR AutoTune DSP library unavailable for requantization."
+                )
+            )
+
+            val stride = PitchDetectionResult.QUANTIZED_POINT_FIELD_COUNT
+            val updatedPoints = ArrayList<PitchTimelinePoint>(count)
+            for (i in 0 until count) {
+                val pt = analysis.pitchPoints[i]
+                val base = i * stride
+                updatedPoints.add(
+                    pt.copy(
+                        midiNote = packed[base + 0].toInt(),
+                        noteClass = packed[base + 1].toInt(),
+                        octave = packed[base + 2].toInt(),
+                        centsDeviation = packed[base + 3].toFloat(),
+                        targetMidiNote = packed[base + 4].toInt(),
+                        targetNoteClass = packed[base + 5].toInt(),
+                        targetOctave = packed[base + 6].toInt(),
+                        targetFrequencyHz = packed[base + 7].toFloat().coerceAtLeast(0f),
+                        correctionCents = packed[base + 8].toFloat(),
+                        isTargetValid = packed[base + 9] >= 0.5,
+                        isTargetTransition = packed[base + 10] >= 0.5,
+                        naturalTuneWeight = packed[base + 11].toFloat().coerceIn(0f, 1f),
+                        isHardTuneReady = packed[base + 12] >= 0.5
+                    )
+                )
+            }
+
+            val updatedSegments = extractNoteSegments(updatedPoints, analysis.durationMs)
+            val updatedSummary = buildSummary(
+                points = updatedPoints,
+                segments = updatedSegments,
+                elapsedMs = analysis.summary.analysisElapsedMs,
+                totalHops = analysis.summary.totalHopsAnalyzed,
+                nativeMemoryBytes = analysis.summary.nativeEngineMemoryBytes,
+                streamingBufferBytes = analysis.summary.streamingBufferBytes
+            )
+            val updatedPrep = analysis.exportPreparation.copy(
+                statusLabel = "Ready for Stage 3 Correction (${clean.compactKeyScaleLabel})",
+                detail = "Original ${analysis.sourceFormat.displayLabel} file untouched (read-only). ${analysis.channelLabel} ${analysis.sampleRate} Hz ${analysis.encodingLabel} contour mapped to ${clean.displayKeyScaleLabel} (A4=${clean.a4ReferenceHz.toInt()} Hz). Future Stage 3 export targets WAV."
+            )
+
+            Result.success(
+                analysis.copy(
+                    pitchPoints = updatedPoints,
+                    noteSegments = updatedSegments,
+                    summary = updatedSummary,
+                    exportPreparation = updatedPrep,
+                    quantizerConfig = clean
+                )
+            )
         } catch (err: Exception) {
             Result.failure(err)
         }
@@ -403,6 +654,9 @@ object DxrAutoTuneFileAnalyzer {
         var freqSum = 0.0
         var centsSum = 0.0
         var confSum = 0.0
+        var corrSum = 0.0
+        var validTargetCount = 0
+        val targetHistogram = HashMap<Int, Int>()
         var count = 0
 
         fun flushSegment() {
@@ -410,6 +664,8 @@ object DxrAutoTuneFileAnalyzer {
             val finalEnd = min(durationMs.coerceAtLeast(segEndMs), segEndMs + avgStepMs)
             val segDuration = (finalEnd - segStartMs).coerceAtLeast(0L)
             if (segDuration >= MIN_NOTE_SEGMENT_DURATION_MS || count >= 3) {
+                val dominantTarget = targetHistogram.maxByOrNull { it.value }?.key ?: -1
+                val avgCorr = if (validTargetCount > 0) (corrSum / validTargetCount).toFloat() else 0f
                 rawSegments.add(
                     DetectedNoteSegment(
                         startTimeMs = segStartMs,
@@ -420,12 +676,17 @@ object DxrAutoTuneFileAnalyzer {
                         averageFrequencyHz = (freqSum / count).toFloat(),
                         averageCentsDeviation = (centsSum / count).toFloat(),
                         averageConfidence = (confSum / count).toFloat(),
-                        pointCount = count
+                        pointCount = count,
+                        dominantTargetMidiNote = dominantTarget,
+                        averageCorrectionCents = avgCorr
                     )
                 )
             }
             count = 0
             segMidi = -1
+            corrSum = 0.0
+            validTargetCount = 0
+            targetHistogram.clear()
         }
 
         for (pt in points) {
@@ -442,12 +703,25 @@ object DxrAutoTuneFileAnalyzer {
                 freqSum = pt.frequencyHz.toDouble()
                 centsSum = pt.centsDeviation.toDouble()
                 confSum = pt.confidence.toDouble()
+                corrSum = 0.0
+                validTargetCount = 0
+                targetHistogram.clear()
+                if (pt.isTargetValid && pt.targetMidiNote >= 0) {
+                    corrSum += pt.correctionCents.toDouble()
+                    validTargetCount++
+                    targetHistogram[pt.targetMidiNote] = (targetHistogram[pt.targetMidiNote] ?: 0) + 1
+                }
                 count = 1
             } else if (pt.midiNote == segMidi && (pt.timeMs - segEndMs) <= max(120L, avgStepMs * 4L)) {
                 segEndMs = pt.timeMs
                 freqSum += pt.frequencyHz.toDouble()
                 centsSum += pt.centsDeviation.toDouble()
                 confSum += pt.confidence.toDouble()
+                if (pt.isTargetValid && pt.targetMidiNote >= 0) {
+                    corrSum += pt.correctionCents.toDouble()
+                    validTargetCount++
+                    targetHistogram[pt.targetMidiNote] = (targetHistogram[pt.targetMidiNote] ?: 0) + 1
+                }
                 count++
             } else {
                 flushSegment()
@@ -459,6 +733,14 @@ object DxrAutoTuneFileAnalyzer {
                 freqSum = pt.frequencyHz.toDouble()
                 centsSum = pt.centsDeviation.toDouble()
                 confSum = pt.confidence.toDouble()
+                corrSum = 0.0
+                validTargetCount = 0
+                targetHistogram.clear()
+                if (pt.isTargetValid && pt.targetMidiNote >= 0) {
+                    corrSum += pt.correctionCents.toDouble()
+                    validTargetCount++
+                    targetHistogram[pt.targetMidiNote] = (targetHistogram[pt.targetMidiNote] ?: 0) + 1
+                }
                 count = 1
             }
         }
@@ -475,9 +757,12 @@ object DxrAutoTuneFileAnalyzer {
         streamingBufferBytes: Long
     ): AudioFilePitchSummary {
         var voicedCount = 0
+        var quantizedCount = 0
+        var targetTransitions = 0
         var minMidi = Int.MAX_VALUE
         var maxMidi = Int.MIN_VALUE
         var absCentsSum = 0.0
+        var absCorrectionSum = 0.0
         var confSum = 0.0
 
         for (pt in points) {
@@ -487,6 +772,13 @@ object DxrAutoTuneFileAnalyzer {
                 if (pt.midiNote > maxMidi) maxMidi = pt.midiNote
                 absCentsSum += abs(pt.centsDeviation.toDouble())
                 confSum += pt.confidence.toDouble()
+            }
+            if (pt.isTargetValid && pt.targetMidiNote >= 0) {
+                quantizedCount++
+                absCorrectionSum += abs(pt.correctionCents.toDouble())
+                if (pt.isTargetTransition) {
+                    targetTransitions++
+                }
             }
         }
 
@@ -503,20 +795,64 @@ object DxrAutoTuneFileAnalyzer {
             analysisElapsedMs = elapsedMs,
             totalHopsAnalyzed = totalHops,
             nativeEngineMemoryBytes = nativeMemoryBytes,
-            streamingBufferBytes = streamingBufferBytes
+            streamingBufferBytes = streamingBufferBytes,
+            quantizedPointCount = quantizedCount,
+            averageAbsCorrectionCents = if (quantizedCount > 0) {
+                (absCorrectionSum / quantizedCount).toFloat()
+            } else {
+                0f
+            },
+            targetTransitionCount = targetTransitions
         )
     }
 
-    private fun buildStage2PreparationStatus(spec: WavStreamSpec): AutoTuneExportPreparationStatus {
-        val chLabel = if (spec.channels == 1) "Mono" else "Stereo"
+    private fun buildStage3PreparationStatus(
+        info: DxrDecodedAudioInfo,
+        quantizerConfig: AutoTuneQuantizerConfig
+    ): AutoTuneExportPreparationStatus {
+        val chLabel = if (info.channels == 1) "Mono" else "Stereo"
         return AutoTuneExportPreparationStatus(
             isSourceAccessible = true,
             isFormatSupportedForProcessing = true,
-            channelsPreserved = spec.channels,
+            channelsPreserved = info.channels,
             sourceReadOnlyPreserved = true,
-            statusLabel = "Ready for Stage 2 Processing",
-            detail = "Original file untouched (read-only). $chLabel ${spec.sampleRate} Hz ${spec.bitDepth}-bit contour indexed for future pitch correction & WAV export."
+            statusLabel = "Ready for Stage 3 Correction (${quantizerConfig.compactKeyScaleLabel})",
+            detail = "Original ${info.format.displayLabel} file untouched (read-only). $chLabel ${info.sampleRate} Hz ${info.encodingLabel} contour mapped to ${quantizerConfig.displayKeyScaleLabel} (A4=${quantizerConfig.a4ReferenceHz.toInt()} Hz). Future Stage 3 export targets WAV."
         )
+    }
+
+    private fun compactPeaksInHalf(mins: FloatArray, maxs: FloatArray) {
+        val half = mins.size / 2
+        for (i in 0 until half) {
+            mins[i] = min(mins[i * 2], mins[i * 2 + 1])
+            maxs[i] = max(maxs[i * 2], maxs[i * 2 + 1])
+        }
+        for (i in half until mins.size) {
+            mins[i] = Float.POSITIVE_INFINITY
+            maxs[i] = Float.NEGATIVE_INFINITY
+        }
+    }
+
+    private fun compactTimelinePointsInHalf(points: ArrayList<PitchTimelinePoint>) {
+        var writeIdx = 0
+        var readIdx = 0
+        while (readIdx < points.size) {
+            points[writeIdx++] = points[readIdx]
+            readIdx += 2
+        }
+        while (points.size > writeIdx) {
+            points.removeAt(points.lastIndex)
+        }
+    }
+
+    private fun resampleFilledBuckets(src: FloatArray, usedCount: Int, targetCount: Int): FloatArray {
+        if (usedCount >= targetCount) return src
+        val out = FloatArray(targetCount)
+        for (i in 0 until targetCount) {
+            val srcIdx = ((i.toLong() * usedCount.toLong()) / targetCount.toLong()).toInt().coerceIn(0, usedCount - 1)
+            out[i] = src[srcIdx]
+        }
+        return out
     }
 
     private fun sanitizePeaks(mins: FloatArray, maxs: FloatArray) {

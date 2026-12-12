@@ -1,5 +1,6 @@
 package studio.dxr.pluginstudio.autotune
 
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioFormat
 import studio.dxr.pluginstudio.model.WaveformPeakData
 import java.util.Locale
 
@@ -9,6 +10,126 @@ import java.util.Locale
 enum class AutoTuneInputMode(val label: String) {
     MICROPHONE("Microphone"),
     AUDIO_FILE("Audio File")
+}
+
+/**
+ * Supported musical scales for the DXR Custom AutoTune Stage 2 Note-Quantization Engine.
+ * Native IDs and 12-bit relative interval masks match `dxr_autotune_types.h` / `dxr_note_quantizer.cpp`.
+ */
+enum class AutoTuneScaleType(
+    val nativeId: Int,
+    val label: String,
+    val shortLabel: String,
+    val relativeMask: Int
+) {
+    CHROMATIC(0, "Chromatic", "Chromatic", 0x0FFF),
+    MAJOR(1, "Major", "Major", 0x0AB5),
+    NATURAL_MINOR(2, "Natural Minor", "Nat Minor", 0x05AD),
+    HARMONIC_MINOR(3, "Harmonic Minor", "Harm Minor", 0x09AD),
+    MELODIC_MINOR(4, "Melodic Minor", "Mel Minor", 0x0AAD),
+    MAJOR_PENTATONIC(5, "Major Pentatonic", "Maj Pent", 0x0295),
+    MINOR_PENTATONIC(6, "Minor Pentatonic", "Min Pent", 0x04A9),
+    BLUES(7, "Blues", "Blues", 0x04E9),
+    DORIAN(8, "Dorian", "Dorian", 0x06AD),
+    MIXOLYDIAN(9, "Mixolydian", "Mixolydian", 0x06B5),
+    CUSTOM(10, "Custom Scale", "Custom", 0x0FFF);
+
+    companion object {
+        fun fromNameOrDefault(name: String?): AutoTuneScaleType {
+            if (name.isNullOrBlank()) return CHROMATIC
+            return entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: CHROMATIC
+        }
+
+        fun fromNativeId(id: Int): AutoTuneScaleType {
+            return entries.firstOrNull { it.nativeId == id } ?: CHROMATIC
+        }
+    }
+}
+
+/**
+ * Persistent Key, Scale, Tuning, Octave Range & Stability configuration for Stage 2 Note-Target Quantization.
+ */
+data class AutoTuneQuantizerConfig(
+    val rootNote: Int = 0,                                       // 0=C .. 11=B
+    val scaleType: AutoTuneScaleType = AutoTuneScaleType.CHROMATIC,
+    val customScaleMask: Int = 0x0FFF,                           // 12-bit relative interval mask (bit 0 = root)
+    val a4ReferenceHz: Float = 440.0f,
+    val minOctave: Int = 1,
+    val maxOctave: Int = 6,
+    val minConfidence: Float = 0.72f,
+    val hysteresisCents: Float = 18.0f,
+    val stabilityHoldHops: Int = 2
+) {
+    val rootNoteName: String
+        get() = PitchDetectionResult.NOTE_NAMES[((rootNote % 12) + 12) % 12]
+
+    val displayKeyScaleLabel: String
+        get() = if (scaleType == AutoTuneScaleType.CHROMATIC) {
+            "Chromatic (All 12 Notes)"
+        } else {
+            "$rootNoteName ${scaleType.label}"
+        }
+
+    val compactKeyScaleLabel: String
+        get() = if (scaleType == AutoTuneScaleType.CHROMATIC) {
+            "Chromatic"
+        } else {
+            "$rootNoteName ${scaleType.shortLabel}"
+        }
+
+    fun activeRelativeMask(): Int {
+        val raw = if (scaleType == AutoTuneScaleType.CUSTOM) {
+            customScaleMask and 0x0FFF
+        } else {
+            scaleType.relativeMask
+        }
+        return if (raw == 0) 0x0001 else raw
+    }
+
+    fun isRelativeIntervalEnabled(semitoneOffset: Int): Boolean {
+        val idx = ((semitoneOffset % 12) + 12) % 12
+        return (activeRelativeMask() and (1 shl idx)) != 0
+    }
+
+    fun isAbsoluteNoteClassInScale(noteClass: Int): Boolean {
+        val normRoot = ((rootNote % 12) + 12) % 12
+        val rel = ((noteClass - normRoot) % 12 + 12) % 12
+        return isRelativeIntervalEnabled(rel)
+    }
+
+    fun activeNoteNamesInKey(): List<String> {
+        val normRoot = ((rootNote % 12) + 12) % 12
+        val mask = activeRelativeMask()
+        return buildList {
+            for (semi in 0..11) {
+                if ((mask and (1 shl semi)) != 0) {
+                    add(PitchDetectionResult.NOTE_NAMES[(normRoot + semi) % 12])
+                }
+            }
+        }
+    }
+
+    fun sanitized(): AutoTuneQuantizerConfig {
+        val cleanRoot = ((rootNote % 12) + 12) % 12
+        val cleanMinOct = minOctave.coerceIn(0, 8)
+        val cleanMaxOct = maxOctave.coerceIn(cleanMinOct, 8)
+        val rawMask = customScaleMask and 0x0FFF
+        val cleanMask = if (rawMask == 0) 0x0001 else rawMask
+        val cleanA4 = if (a4ReferenceHz.isFinite()) a4ReferenceHz.coerceIn(400.0f, 480.0f) else 440.0f
+        val cleanConf = if (minConfidence.isFinite()) minConfidence.coerceIn(0.20f, 0.98f) else 0.72f
+        val cleanHyst = if (hysteresisCents.isFinite()) hysteresisCents.coerceIn(0.0f, 45.0f) else 18.0f
+        val cleanHold = stabilityHoldHops.coerceIn(1, 8)
+        return copy(
+            rootNote = cleanRoot,
+            customScaleMask = cleanMask,
+            a4ReferenceHz = cleanA4,
+            minOctave = cleanMinOct,
+            maxOctave = cleanMaxOct,
+            minConfidence = cleanConf,
+            hysteresisCents = cleanHyst,
+            stabilityHoldHops = cleanHold
+        )
+    }
 }
 
 /**
@@ -26,9 +147,11 @@ data class PitchEngineConfig(
 )
 
 /**
- * Immutable pitch analysis & telemetry snapshot returned from the native C++ DSP engine.
+ * Immutable pitch analysis & Stage 2 note-target quantization snapshot returned from the native C++ DSP engine.
+ * Original detected pitch fields and quantized target pitch fields are strictly separated.
  */
 data class PitchDetectionResult(
+    // ---- Stage 1: Original Pitch Detection & Level Telemetry ----
     val frequencyHz: Float = 0f,
     val midiNote: Int = -1,
     val noteClass: Int = -1,
@@ -44,7 +167,17 @@ data class PitchDetectionResult(
     val lastAnalysisTimeUs: Double = 0.0,
     val totalFramesProcessed: Long = 0L,
     val analysisHopsCompleted: Long = 0L,
-    val engineMemoryBytes: Long = 0L
+    val engineMemoryBytes: Long = 0L,
+    // ---- Stage 2: Musical Key/Scale Note-Target Quantization ----
+    val targetMidiNote: Int = -1,
+    val targetNoteClass: Int = -1,
+    val targetOctave: Int = -1,
+    val targetFrequencyHz: Float = 0f,
+    val correctionCents: Float = 0f,
+    val isTargetValid: Boolean = false,
+    val isTargetTransition: Boolean = false,
+    val naturalTuneWeight: Float = 0f,
+    val isHardTuneReady: Boolean = false
 ) {
     val noteName: String
         get() = if (isVoiced && noteClass in 0..11) NOTE_NAMES[noteClass] else "--"
@@ -56,12 +189,23 @@ data class PitchDetectionResult(
             "--"
         }
 
+    val targetNoteName: String
+        get() = if (isTargetValid && targetNoteClass in 0..11) NOTE_NAMES[targetNoteClass] else "--"
+
+    val targetNoteWithOctave: String
+        get() = if (isTargetValid && targetNoteClass in 0..11 && targetOctave >= -1) {
+            "${NOTE_NAMES[targetNoteClass]}$targetOctave"
+        } else {
+            "--"
+        }
+
     companion object {
         val NOTE_NAMES: List<String> = listOf(
             "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
         )
 
-        const val PACKED_FIELD_COUNT = 16
+        const val PACKED_FIELD_COUNT = 25
+        const val QUANTIZED_POINT_FIELD_COUNT = 13
 
         fun midiToNoteWithOctave(midiNote: Int): String {
             if (midiNote < 0 || midiNote > 127) return "--"
@@ -88,7 +232,16 @@ data class PitchDetectionResult(
                 lastAnalysisTimeUs = packed[12].coerceAtLeast(0.0),
                 totalFramesProcessed = packed[13].toLong().coerceAtLeast(0L),
                 analysisHopsCompleted = packed[14].toLong().coerceAtLeast(0L),
-                engineMemoryBytes = packed[15].toLong().coerceAtLeast(0L)
+                engineMemoryBytes = packed[15].toLong().coerceAtLeast(0L),
+                targetMidiNote = packed[16].toInt(),
+                targetNoteClass = packed[17].toInt(),
+                targetOctave = packed[18].toInt(),
+                targetFrequencyHz = packed[19].toFloat().coerceAtLeast(0f),
+                correctionCents = packed[20].toFloat(),
+                isTargetValid = packed[21] >= 0.5,
+                isTargetTransition = packed[22] >= 0.5,
+                naturalTuneWeight = packed[23].toFloat().coerceIn(0f, 1f),
+                isHardTuneReady = packed[24] >= 0.5
             )
         }
     }
@@ -112,8 +265,9 @@ data class AutoTuneTunerUiState(
     val sampleRate: Int = 48_000,
     val captureBlockFrames: Int = 512,
     val a4ReferenceHz: Float = 440.0f,
+    val quantizerConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig(),
     val latestResult: PitchDetectionResult = PitchDetectionResult(),
-    val statusMessage: String = "Stage 1 Native YIN Pitch Detector ready. Tap Start to analyze microphone input."
+    val statusMessage: String = "Native YIN Pitch Detector & Stage 2 Note Quantizer ready. Tap Start to analyze microphone input."
 )
 
 // ---- Path 2: Imported & Previously Recorded Audio File Pitch Analysis Models ----
@@ -129,6 +283,7 @@ enum class AutoTuneFileAnalysisStatus(val label: String) {
 
 /**
  * One bounded pitch-contour sample along an audio file's timeline.
+ * Original detected pitch fields and Stage 2 quantized target fields are kept strictly separate.
  */
 data class PitchTimelinePoint(
     val timeMs: Long,
@@ -140,7 +295,17 @@ data class PitchTimelinePoint(
     val centsDeviation: Float,
     val confidence: Float,
     val levelDb: Float,
-    val isVoiced: Boolean
+    val isVoiced: Boolean,
+    // ---- Stage 2: Quantized Target Fields ----
+    val targetMidiNote: Int = -1,
+    val targetNoteClass: Int = -1,
+    val targetOctave: Int = -1,
+    val targetFrequencyHz: Float = 0f,
+    val correctionCents: Float = 0f,
+    val isTargetValid: Boolean = false,
+    val isTargetTransition: Boolean = false,
+    val naturalTuneWeight: Float = 0f,
+    val isHardTuneReady: Boolean = false
 ) {
     val noteName: String
         get() = if (isVoiced && noteClass in 0..11) PitchDetectionResult.NOTE_NAMES[noteClass] else "--"
@@ -151,11 +316,25 @@ data class PitchTimelinePoint(
         } else {
             "--"
         }
+
+    val targetNoteName: String
+        get() = if (isTargetValid && targetNoteClass in 0..11) {
+            PitchDetectionResult.NOTE_NAMES[targetNoteClass]
+        } else {
+            "--"
+        }
+
+    val targetNoteWithOctave: String
+        get() = if (isTargetValid && targetNoteClass in 0..11 && targetOctave >= -1) {
+            "${PitchDetectionResult.NOTE_NAMES[targetNoteClass]}$targetOctave"
+        } else {
+            "--"
+        }
 }
 
 /**
  * Contiguous voiced musical note region detected across the audio file timeline,
- * making note transitions and per-note pitch deviations scannable and seekable.
+ * preserving original detected note alongside the dominant Stage 2 quantized target.
  */
 data class DetectedNoteSegment(
     val startTimeMs: Long,
@@ -166,10 +345,15 @@ data class DetectedNoteSegment(
     val averageFrequencyHz: Float,
     val averageCentsDeviation: Float,
     val averageConfidence: Float,
-    val pointCount: Int
+    val pointCount: Int,
+    val dominantTargetMidiNote: Int = -1,
+    val averageCorrectionCents: Float = 0f
 ) {
     val noteWithOctave: String
         get() = "$noteName$octave"
+
+    val targetNoteWithOctave: String
+        get() = PitchDetectionResult.midiToNoteWithOctave(dominantTargetMidiNote)
 
     val durationMs: Long
         get() = (endTimeMs - startTimeMs).coerceAtLeast(0L)
@@ -190,7 +374,10 @@ data class AudioFilePitchSummary(
     val analysisElapsedMs: Long = 0L,
     val totalHopsAnalyzed: Long = 0L,
     val nativeEngineMemoryBytes: Long = 0L,
-    val streamingBufferBytes: Long = 0L
+    val streamingBufferBytes: Long = 0L,
+    val quantizedPointCount: Int = 0,
+    val averageAbsCorrectionCents: Float = 0f,
+    val targetTransitionCount: Int = 0
 ) {
     val minNoteLabel: String
         get() = PitchDetectionResult.midiToNoteWithOctave(minMidiNote)
@@ -200,7 +387,7 @@ data class AudioFilePitchSummary(
 }
 
 /**
- * Stage 1 preparation & export-pipeline readiness indicator for future Stage 2+ pitch correction.
+ * Stage 2 preparation & export-pipeline readiness indicator for future Stage 3+ pitch correction.
  * Does NOT perform pitch correction or modify the source audio file.
  */
 data class AutoTuneExportPreparationStatus(
@@ -209,12 +396,12 @@ data class AutoTuneExportPreparationStatus(
     val channelsPreserved: Int = 0,
     val sourceReadOnlyPreserved: Boolean = true,
     val statusLabel: String = "Not Prepared",
-    val detail: String = "Import a supported WAV file to prepare pitch contour data for Stage 2 correction & export."
+    val detail: String = "Import a WAV, MP3, or FLAC file to compute pitch contour & Stage 2 quantized target notes."
 )
 
 /**
- * Complete immutable analysis result for an imported or previously recorded WAV audio file,
- * associated with its source URI and active project ID.
+ * Complete immutable analysis result for an imported or previously recorded WAV, MP3, or FLAC
+ * audio file, associated with its source URI, active project ID, and Stage 2 [quantizerConfig].
  */
 data class AudioFilePitchAnalysis(
     val projectId: String?,
@@ -232,7 +419,10 @@ data class AudioFilePitchAnalysis(
     val noteSegments: List<DetectedNoteSegment>,
     val summary: AudioFilePitchSummary,
     val exportPreparation: AutoTuneExportPreparationStatus,
-    val analyzedAtMs: Long = System.currentTimeMillis()
+    val quantizerConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig(),
+    val analyzedAtMs: Long = System.currentTimeMillis(),
+    val sourceFormat: DxrAudioFormat = DxrAudioFormat.WAV,
+    val encodingSummary: String? = null
 ) {
     val channelLabel: String
         get() = when (channels) {
@@ -242,9 +432,14 @@ data class AudioFilePitchAnalysis(
         }
 
     val encodingLabel: String
-        get() = when {
-            audioFormat == 3 && bitDepth == 32 -> "32-bit Float"
-            else -> "${bitDepth}-bit PCM"
+        get() = encodingSummary ?: when (sourceFormat) {
+            DxrAudioFormat.MP3 -> "MP3"
+            DxrAudioFormat.FLAC -> "FLAC ${bitDepth}-bit"
+            DxrAudioFormat.WAV -> when {
+                audioFormat == 3 && bitDepth == 32 -> "32-bit Float"
+                else -> "${bitDepth}-bit PCM"
+            }
+            DxrAudioFormat.UNSUPPORTED -> "Unsupported"
         }
 
     fun formatMetadataSummary(): String {
@@ -322,6 +517,6 @@ data class AutoTuneFileUiState(
     val previewPositionMs: Long = 0L,
     val isPreviewPlaying: Boolean = false,
     val isPreviewPaused: Boolean = false,
-    val statusMessage: String = "Select a WAV vocal or audio file via SAF or your project library to run native pitch analysis.",
+    val statusMessage: String = "Select a WAV, MP3, or FLAC audio file via SAF or your project library to run native pitch analysis.",
     val errorMessage: String? = null
 )

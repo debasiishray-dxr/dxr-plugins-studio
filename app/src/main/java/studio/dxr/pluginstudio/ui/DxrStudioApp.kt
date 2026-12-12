@@ -148,6 +148,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     val globalTransportState by viewModel.globalTransportState.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val autoTuneInputMode by viewModel.autoTuneInputMode.collectAsStateWithLifecycle()
+    val autoTuneQuantizerConfig by viewModel.autoTuneQuantizerConfig.collectAsStateWithLifecycle()
     val autoTuneTunerState by viewModel.autoTuneTunerState.collectAsStateWithLifecycle()
     val autoTuneFileState by viewModel.autoTuneFileState.collectAsStateWithLifecycle()
     val autoTuneQuickPickFiles by viewModel.autoTuneQuickPickFiles.collectAsStateWithLifecycle()
@@ -811,10 +812,20 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
 
                         AppDestination.AUTOTUNE_TUNER -> AutoTuneTunerScreen(
                             inputMode = autoTuneInputMode,
+                            quantizerConfig = autoTuneQuantizerConfig,
                             state = autoTuneTunerState,
                             fileState = autoTuneFileState,
                             quickPickFiles = autoTuneQuickPickFiles,
                             onSelectInputMode = { viewModel.selectAutoTuneInputMode(it) },
+                            onSelectRootNote = { viewModel.updateAutoTuneRootNote(it) },
+                            onSelectScaleType = { viewModel.updateAutoTuneScaleType(it) },
+                            onToggleCustomScaleInterval = { viewModel.toggleAutoTuneCustomScaleInterval(it) },
+                            onUpdateA4Reference = { viewModel.updateAutoTuneA4Reference(it) },
+                            onUpdateOctaveRange = { minOct, maxOct ->
+                                viewModel.updateAutoTuneOctaveRange(minOct, maxOct)
+                            },
+                            onUpdateMinConfidence = { viewModel.updateAutoTuneMinConfidence(it) },
+                            onResetQuantizerDefaults = { viewModel.resetAutoTuneQuantizerDefaults() },
                             onBackClick = {
                                 viewModel.stopAutoTuneTuner()
                                 currentDestination = previousNonMixerDestination
@@ -829,7 +840,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onStopClick = { viewModel.stopAutoTuneTuner() },
                             onImportFileClick = {
                                 autoTuneAudioFileSafLauncher.launch(
-                                    arrayOf("audio/wav", "audio/x-wav", "audio/wave", "audio/*", "*/*")
+                                    studio.dxr.pluginstudio.autotune.decoder.DxrAudioFormat.SAF_SUPPORTED_MIME_TYPES
                                 )
                             },
                             onSelectQuickPickFile = { file ->

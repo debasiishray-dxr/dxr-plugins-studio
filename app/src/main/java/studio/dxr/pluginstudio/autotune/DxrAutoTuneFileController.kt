@@ -19,6 +19,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import studio.dxr.pluginstudio.arrangement.ArrangementWavImporter
 import studio.dxr.pluginstudio.audio.WavPlaybackStatus
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioDecoderFactory
 import studio.dxr.pluginstudio.playback.StudioPlaybackHost
 import java.io.File
 import java.io.FileInputStream
@@ -51,6 +52,13 @@ class DxrAutoTuneFileController(
     val uiState: StateFlow<AutoTuneFileUiState> = _uiState.asStateFlow()
 
     private var activeAnalysisJob: Job? = null
+    private var requantizeJob: Job? = null
+
+    @Volatile
+    private var currentQuantizerConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig()
+
+    @Volatile
+    private var lastCacheKey: AutoTuneFileAnalysisCache.CacheKey? = null
 
     init {
         // Synchronize preview playback position & status strictly from the existing StudioPlaybackHost.wavPlayer
@@ -100,21 +108,28 @@ class DxrAutoTuneFileController(
             cancelAnalysis()
             val cachedForNewProject = cache.findLatestForProject(projectId)
             if (cachedForNewProject != null) {
+                val activeCfg = currentQuantizerConfig.sanitized()
+                val synced = if (cachedForNewProject.quantizerConfig != activeCfg) {
+                    DxrAutoTuneFileAnalyzer.requantizeAnalysis(cachedForNewProject, activeCfg)
+                        .getOrDefault(cachedForNewProject)
+                } else {
+                    cachedForNewProject
+                }
                 _uiState.update {
                     it.copy(
                         activeProjectId = projectId,
                         activeProjectName = projectName,
                         status = AutoTuneFileAnalysisStatus.READY,
-                        selectedSourceUri = cachedForNewProject.sourceUri,
-                        selectedFileName = cachedForNewProject.displayName,
+                        selectedSourceUri = synced.sourceUri,
+                        selectedFileName = synced.displayName,
                         progress = 1f,
-                        framesProcessed = cachedForNewProject.totalFrames,
-                        totalFrames = cachedForNewProject.totalFrames,
-                        analysis = cachedForNewProject,
+                        framesProcessed = synced.totalFrames,
+                        totalFrames = synced.totalFrames,
+                        analysis = synced,
                         previewPositionMs = 0L,
                         isPreviewPlaying = false,
                         isPreviewPaused = false,
-                        statusMessage = "Restored pitch analysis for ${cachedForNewProject.displayName}.",
+                        statusMessage = "Restored pitch analysis for ${synced.displayName} (${synced.quantizerConfig.compactKeyScaleLabel}).",
                         errorMessage = null
                     )
                 }
@@ -178,6 +193,40 @@ class DxrAutoTuneFileController(
         val uri = st.selectedSourceUri ?: return
         val name = st.selectedFileName ?: "Imported.wav"
         selectExistingSourceAndAnalyze(uri, name, forceReanalyze = true)
+    }
+
+    /**
+     * Applies a new Stage 2 Key, Scale, Custom Mask, Tuning Reference, or Octave Range immediately
+     * to any loaded audio file analysis using the native C++ quantizer without re-decoding or
+     * interrupting preview playback.
+     */
+    fun updateQuantizerConfig(config: AutoTuneQuantizerConfig) {
+        val clean = config.sanitized()
+        if (currentQuantizerConfig == clean && _uiState.value.analysis?.quantizerConfig == clean) {
+            return
+        }
+        currentQuantizerConfig = clean
+
+        val existing = _uiState.value.analysis ?: return
+        requantizeJob?.cancel()
+        requantizeJob = controllerScope.launch {
+            val result = DxrAutoTuneFileAnalyzer.requantizeAnalysis(existing, clean)
+            if (!isActive) return@launch
+            result.onSuccess { updated ->
+                lastCacheKey?.let { key ->
+                    if (key.sourceUri == updated.sourceUri && key.projectId == updated.projectId) {
+                        cache.put(key, updated)
+                    }
+                }
+                _uiState.update { st ->
+                    if (st.selectedSourceUri != updated.sourceUri) return@update st
+                    st.copy(
+                        analysis = updated,
+                        statusMessage = "Quantized ${updated.displayName} to ${clean.displayKeyScaleLabel} (${updated.summary.quantizedPointCount} target points)."
+                    )
+                }
+            }
+        }
     }
 
     fun cancelAnalysis() {
@@ -257,6 +306,8 @@ class DxrAutoTuneFileController(
     fun release() {
         activeAnalysisJob?.cancel()
         activeAnalysisJob = null
+        requantizeJob?.cancel()
+        requantizeJob = null
         controllerScope.cancel()
     }
 
@@ -287,7 +338,7 @@ class DxrAutoTuneFileController(
                 previewPositionMs = 0L,
                 isPreviewPlaying = false,
                 isPreviewPaused = false,
-                statusMessage = "Inspecting WAV header for $displayName...",
+                statusMessage = "Inspecting audio format for $displayName...",
                 errorMessage = null
             )
         }
@@ -313,14 +364,23 @@ class DxrAutoTuneFileController(
                 )
                 if (!forceReanalyze) {
                     cache.get(cacheKey)?.let { cached ->
+                        val activeCfg = currentQuantizerConfig.sanitized()
+                        val synced = if (cached.quantizerConfig != activeCfg) {
+                            DxrAutoTuneFileAnalyzer.requantizeAnalysis(cached, activeCfg)
+                                .getOrDefault(cached)
+                        } else {
+                            cached
+                        }
+                        cache.put(cacheKey, synced)
+                        lastCacheKey = cacheKey
                         _uiState.update {
                             it.copy(
                                 status = AutoTuneFileAnalysisStatus.READY,
                                 progress = 1f,
-                                framesProcessed = cached.totalFrames,
-                                totalFrames = cached.totalFrames,
-                                analysis = cached,
-                                statusMessage = "Loaded cached pitch contour for ${cached.displayName} (${cached.noteSegments.size} note segments).",
+                                framesProcessed = synced.totalFrames,
+                                totalFrames = synced.totalFrames,
+                                analysis = synced,
+                                statusMessage = "Loaded ${synced.sourceFormat.displayLabel} pitch contour for ${synced.displayName} · ${synced.quantizerConfig.compactKeyScaleLabel}.",
                                 errorMessage = null
                             )
                         }
@@ -328,28 +388,34 @@ class DxrAutoTuneFileController(
                     }
                 }
 
+                // Step 3: Detect format & open unified streaming PCM decoder (WAV, MP3, or FLAC)
+                val decoderResult = DxrAudioDecoderFactory.openFromUri(appContext, sourceUri)
+                val decoder = decoderResult.getOrElse { err ->
+                    emitFileError(err.message ?: "Unsupported or corrupt audio file.")
+                    return@launch
+                }
+
+                val formatLabel = decoder.info.format.displayLabel
                 _uiState.update {
                     it.copy(
                         status = AutoTuneFileAnalysisStatus.ANALYZING,
-                        statusMessage = "Streaming $displayName through native C++ FFT-YIN engine..."
+                        statusMessage = "Streaming $formatLabel ($displayName) through native C++ FFT-YIN & Quantizer..."
                     )
                 }
 
-                // Step 3: Stream audio incrementally through the shared native C++ pitch engine
-                val stream = openReadOnlyStream(sourceUri)
-                    ?: run {
-                        emitFileError("Could not open read-only stream for $displayName.")
-                        return@launch
-                    }
-
+                val activeQuantizer = currentQuantizerConfig.sanitized()
                 var lastUiPublishNs = 0L
-                val result = stream.use { input ->
-                    DxrAutoTuneFileAnalyzer.analyzeWavStream(
-                        inputStream = input,
+                val result = decoder.use { dec ->
+                    DxrAutoTuneFileAnalyzer.analyzeDecodedStream(
+                        decoder = dec,
                         sourceUri = sourceUri,
                         displayName = displayName,
                         projectId = projectId,
                         hasPersistablePermission = hasPersistablePermission,
+                        options = DxrAutoTuneFileAnalyzer.AnalysisOptions(
+                            a4ReferenceHz = activeQuantizer.a4ReferenceHz,
+                            quantizerConfig = activeQuantizer
+                        ),
                         isCancelled = { !isActive },
                         onProgress = { upd ->
                             val now = System.nanoTime()
@@ -364,7 +430,7 @@ class DxrAutoTuneFileController(
                                         framesProcessed = upd.framesProcessed,
                                         totalFrames = upd.totalFrames,
                                         liveDetectedPitch = upd.latestPitch,
-                                        statusMessage = "Analyzing $displayName · $pct%"
+                                        statusMessage = "Analyzing $formatLabel · $displayName · $pct%"
                                     )
                                 }
                             }
@@ -376,17 +442,25 @@ class DxrAutoTuneFileController(
 
                 result.fold(
                     onSuccess = { analysis ->
-                        cache.put(cacheKey, analysis)
+                        val latestCfg = currentQuantizerConfig.sanitized()
+                        val finalAnalysis = if (analysis.quantizerConfig != latestCfg) {
+                            DxrAutoTuneFileAnalyzer.requantizeAnalysis(analysis, latestCfg)
+                                .getOrDefault(analysis)
+                        } else {
+                            analysis
+                        }
+                        cache.put(cacheKey, finalAnalysis)
+                        lastCacheKey = cacheKey
                         _uiState.update { st ->
                             if (st.selectedSourceUri != sourceUri) return@update st
                             st.copy(
                                 status = AutoTuneFileAnalysisStatus.READY,
                                 progress = 1f,
-                                framesProcessed = analysis.totalFrames,
-                                totalFrames = analysis.totalFrames,
-                                analysis = analysis,
+                                framesProcessed = finalAnalysis.totalFrames,
+                                totalFrames = finalAnalysis.totalFrames,
+                                analysis = finalAnalysis,
                                 previewPositionMs = 0L,
-                                statusMessage = "Analyzed ${analysis.displayName} in ${analysis.summary.analysisElapsedMs} ms · ${analysis.noteSegments.size} note transitions detected.",
+                                statusMessage = "Analyzed ${finalAnalysis.displayName} in ${finalAnalysis.summary.analysisElapsedMs} ms · ${finalAnalysis.quantizerConfig.compactKeyScaleLabel} (${finalAnalysis.noteSegments.size} note segments).",
                                 errorMessage = null
                             )
                         }
@@ -423,17 +497,6 @@ class DxrAutoTuneFileController(
         }
     }
 
-    private fun openReadOnlyStream(sourceUri: String): InputStream? {
-        return if (sourceUri.startsWith("file://")) {
-            val path = Uri.parse(sourceUri).path ?: return null
-            val file = File(path)
-            if (!file.exists() || !file.canRead()) return null
-            FileInputStream(file)
-        } else {
-            appContext.contentResolver.openInputStream(Uri.parse(sourceUri))
-        }
-    }
-
     private fun takeOrVerifyPersistableReadPermission(uri: Uri): Boolean {
         if (uri.scheme != "content") return true
         return try {
@@ -458,7 +521,7 @@ class DxrAutoTuneFileController(
             ?.substringAfterLast('/')
             ?.substringAfterLast(':')
             ?.takeIf { it.isNotBlank() }
-            ?: "Imported.wav"
+            ?: "Imported Audio"
         return try {
             appContext.contentResolver.query(
                 uri,

@@ -36,7 +36,8 @@ class DxrAutoTuneTunerController(private val appContext: Context) {
     val uiState: StateFlow<AutoTuneTunerUiState> = _uiState.asStateFlow()
 
     @Volatile private var running = false
-    @Volatile private var a4ReferenceHz = 440.0f
+    @Volatile private var currentQuantizerConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig()
+    @Volatile private var pendingQuantizerConfig: AutoTuneQuantizerConfig? = null
 
     private var nativeSession: NativeAutoTuneSession? = null
     private var audioRecord: AudioRecord? = null
@@ -159,11 +160,14 @@ class DxrAutoTuneTunerController(private val appContext: Context) {
             return
         }
 
+        val activeQuantizer = currentQuantizerConfig.sanitized()
+        pendingQuantizerConfig = null
         val session = NativeAutoTuneSession(
-            PitchEngineConfig(
+            initialConfig = PitchEngineConfig(
                 sampleRate = chosenRate,
-                a4ReferenceHz = a4ReferenceHz
-            )
+                a4ReferenceHz = activeQuantizer.a4ReferenceHz
+            ),
+            initialQuantizerConfig = activeQuantizer
         )
         if (!session.isReady) {
             runCatching { recorder.release() }
@@ -244,15 +248,23 @@ class DxrAutoTuneTunerController(private val appContext: Context) {
             }
             var lastUiPublishNs = 0L
             while (running) {
+                val pending = pendingQuantizerConfig
+                var forcePublish = false
+                if (pending != null) {
+                    pendingQuantizerConfig = null
+                    session.configureQuantizer(pending)
+                    forcePublish = true
+                }
+
                 val (drained, result) = session.drainRingAndAnalyze()
                 val nowNs = System.nanoTime()
-                if (result != null && (nowNs - lastUiPublishNs >= UI_PUBLISH_INTERVAL_NS)) {
+                if (result != null && (forcePublish || (nowNs - lastUiPublishNs >= UI_PUBLISH_INTERVAL_NS))) {
                     lastUiPublishNs = nowNs
                     _uiState.update { st ->
                         if (st.isRunning) st.copy(latestResult = result) else st
                     }
                 }
-                if (drained == 0) {
+                if (drained == 0 && pendingQuantizerConfig == null) {
                     try {
                         Thread.sleep(6L)
                     } catch (_: InterruptedException) {
@@ -261,6 +273,24 @@ class DxrAutoTuneTunerController(private val appContext: Context) {
                 }
             }
         }, "DXR-AutoTune-PitchWorker").apply { start() }
+    }
+
+    /**
+     * Updates Key, Scale, Custom Scale, Octave Range, Tuning Reference, and stability settings
+     * lock-free so live microphone audio capture is never blocked.
+     */
+    fun updateQuantizerConfig(config: AutoTuneQuantizerConfig) {
+        val clean = config.sanitized()
+        currentQuantizerConfig = clean
+        if (running) {
+            pendingQuantizerConfig = clean
+        }
+        _uiState.update {
+            it.copy(
+                a4ReferenceHz = clean.a4ReferenceHz,
+                quantizerConfig = clean
+            )
+        }
     }
 
     /**

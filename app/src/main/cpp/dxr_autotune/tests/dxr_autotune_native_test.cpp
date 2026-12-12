@@ -1,13 +1,18 @@
 #include "dxr_autotune_engine.h"
+#include "dxr_audio_decoder.h"
 
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <iomanip>
 #include <iostream>
 #include <random>
+#include <string>
 #include <vector>
 
+using dxr::autotune::AudioCodecFormat;
+using dxr::autotune::DxrAudioDecoder;
 using dxr::autotune::DxrAutoTuneEngine;
 using dxr::autotune::PitchAnalysisResult;
 using dxr::autotune::PitchEngineConfig;
@@ -167,6 +172,82 @@ int main() {
         ++passed;
     }
 
-    std::cout << "[PASS] Native C++ DXR AutoTune checks passed: " << passed << "/4\n";
+    // 5. Stage 2.5 Native C++ Streaming MP3 & FLAC Decoder (real files + corrupt rejection + bounded RAM)
+    {
+        DxrAudioDecoder decoder;
+        // Missing & invalid paths must fail cleanly without crashing
+        assert(!decoder.openFromFilePath("/nonexistent/dxr_missing.mp3", AudioCodecFormat::MP3));
+        assert(!decoder.isOpen());
+
+        auto findFixture = [](const std::string& name) -> std::string {
+            const char* prefixes[] = {
+                "app/src/test/resources/autotune_fixtures/",
+                "src/test/resources/autotune_fixtures/"
+            };
+            for (const char* prefix : prefixes) {
+                std::string p = std::string(prefix) + name;
+                if (FILE* f = std::fopen(p.c_str(), "rb")) {
+                    std::fclose(f);
+                    return p;
+                }
+            }
+            return {};
+        };
+
+        const std::string mp3_path = findFixture("tone_a4_44100_mono.mp3");
+        const std::string flac_path = findFixture("tone_a4_44100_mono.flac");
+        assert(!mp3_path.empty());
+        assert(!flac_path.empty());
+
+        // Real MP3 streaming decode + seek + bounded heap check
+        assert(decoder.openFromFilePath(mp3_path.c_str(), AudioCodecFormat::MP3));
+        const auto mp3_info = decoder.info();
+        assert(mp3_info.sample_rate == 44100);
+        assert(mp3_info.channels == 1);
+        assert(mp3_info.is_seekable == 1);
+        assert(mp3_info.total_pcm_frames > 60000);
+
+        std::vector<float> chunk(4096);
+        int64_t mp3_frames = 0;
+        while (true) {
+            const int64_t n = decoder.readInterleavedFloat(chunk.data(), 4096);
+            if (n <= 0) break;
+            mp3_frames += n;
+        }
+        assert(mp3_frames > 60000);
+        assert(decoder.seekToFrame(22050));
+        assert(decoder.readInterleavedFloat(chunk.data(), 1024) == 1024);
+        const auto mp3_after = decoder.info();
+        assert(mp3_after.peak_heap_bytes > 0 && mp3_after.peak_heap_bytes < 524288);
+        decoder.close();
+        assert(!decoder.isOpen());
+
+        // Real FLAC streaming decode + exact frame count + seek + bounded heap check
+        assert(decoder.openFromFilePath(flac_path.c_str(), AudioCodecFormat::FLAC));
+        const auto flac_info = decoder.info();
+        assert(flac_info.sample_rate == 44100);
+        assert(flac_info.channels == 1);
+        assert(flac_info.bits_per_sample == 16);
+        assert(flac_info.total_pcm_frames == 66150);
+
+        int64_t flac_frames = 0;
+        while (true) {
+            const int64_t n = decoder.readInterleavedFloat(chunk.data(), 4096);
+            if (n <= 0) break;
+            flac_frames += n;
+        }
+        assert(flac_frames == 66150);
+        assert(decoder.seekToFrame(33075));
+        assert(decoder.readInterleavedFloat(chunk.data(), 1024) == 1024);
+        const auto flac_after = decoder.info();
+        assert(flac_after.peak_heap_bytes > 0 && flac_after.peak_heap_bytes < 524288);
+        decoder.close();
+
+        std::cout << "[BENCH] Native MP3 Peak Heap: " << mp3_after.peak_heap_bytes
+                  << " B | Native FLAC Peak Heap: " << flac_after.peak_heap_bytes << " B\n";
+        ++passed;
+    }
+
+    std::cout << "[PASS] Native C++ DXR AutoTune checks passed: " << passed << "/5\n";
     return 0;
 }

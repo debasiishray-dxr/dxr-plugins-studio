@@ -130,9 +130,10 @@ interface MidiProjectDao {
         AudioClipEntity::class,
         ProjectMixerSettingsEntity::class,
         MixerBusEntity::class,
-        MixerAuxSendEntity::class
+        MixerAuxSendEntity::class,
+        ProjectAutoTuneSettingsEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class StudioDatabase : RoomDatabase() {
@@ -145,6 +146,7 @@ abstract class StudioDatabase : RoomDatabase() {
     abstract fun projectMixerSettingsDao(): ProjectMixerSettingsDao
     abstract fun mixerBusDao(): MixerBusDao
     abstract fun mixerAuxSendDao(): MixerAuxSendDao
+    abstract fun projectAutoTuneSettingsDao(): ProjectAutoTuneSettingsDao
 
     companion object {
         @Volatile private var INSTANCE: StudioDatabase? = null
@@ -353,6 +355,36 @@ abstract class StudioDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Explicit non-destructive migration from schema v5 -> v6 (DXR Custom AutoTune Stage 2).
+         * Creates `project_autotune_settings` with cascading foreign key to `projects(id)` so each
+         * project persists its selected musical root note, scale, custom 12-semitone mask,
+         * A4 tuning reference, octave range, and stability parameters while preserving all
+         * existing v5 projects, tracks, clips, mixer settings, buses, and aux sends untouched.
+         */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `project_autotune_settings` (
+                        `projectId` TEXT NOT NULL,
+                        `rootNote` INTEGER NOT NULL,
+                        `scaleTypeName` TEXT NOT NULL,
+                        `customScaleMask` INTEGER NOT NULL,
+                        `a4ReferenceHz` REAL NOT NULL,
+                        `minOctave` INTEGER NOT NULL,
+                        `maxOctave` INTEGER NOT NULL,
+                        `minConfidence` REAL NOT NULL,
+                        `hysteresisCents` REAL NOT NULL,
+                        `stabilityHoldHops` INTEGER NOT NULL,
+                        PRIMARY KEY(`projectId`),
+                        FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): StudioDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -360,7 +392,13 @@ abstract class StudioDatabase : RoomDatabase() {
                     StudioDatabase::class.java,
                     "dxr_plugin_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6
+                    )
                     .build()
                     .also { INSTANCE = it }
             }
