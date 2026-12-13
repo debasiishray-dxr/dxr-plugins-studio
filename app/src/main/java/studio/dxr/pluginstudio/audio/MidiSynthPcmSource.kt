@@ -312,8 +312,9 @@ class MidiSynthPcmSource(
                 1.0
             }
 
-            // 3. Render active polyphonic synth / sampler voices
-            var synthMix = 0f
+            // 3. Render active polyphonic synth / sampler voices (stereo-aware for WAV/MP3/FLAC Sampler)
+            var synthMixL = 0f
+            var synthMixR = 0f
             var vIdx = voices.size - 1
             while (vIdx >= 0) {
                 val v = voices[vIdx]
@@ -321,31 +322,64 @@ class MidiSynthPcmSource(
                 if (v.envStage == EnvelopeStage.DONE) {
                     voices.removeAt(vIdx)
                 } else {
-                    val osc = renderVoiceSample(v, sr, pitchRatio * vibMod, modAmt)
-                    synthMix += osc * env * v.velocity * 0.34f
+                    val voiceGain = env * v.velocity * 0.34f
+                    val smp = v.sample
+                    if (v.engineType == InstrumentEngineType.WAV_SAMPLER && smp != null && smp.isStereo) {
+                        val lArr = smp.leftSamples!!
+                        val rArr = smp.rightSamples!!
+                        val semiOffset = (v.midiNote - 60) + pitchBendSemitones
+                        val playbackStep = 2.0.pow(semiOffset / 12.0) * (smp.sampleRate.toDouble() / sr)
+                        val idx = v.sampleIndex.toInt()
+                        if (idx >= lArr.size - 1) {
+                            v.envStage = EnvelopeStage.DONE
+                        } else {
+                            val frac = (v.sampleIndex - idx).toFloat()
+                            val sL = lArr[idx] + (lArr[idx + 1] - lArr[idx]) * frac
+                            val sR = rArr[idx] + (rArr[idx + 1] - rArr[idx]) * frac
+                            v.sampleIndex += playbackStep
+                            synthMixL += sL * voiceGain
+                            synthMixR += sR * voiceGain
+                        }
+                    } else {
+                        val osc = renderVoiceSample(v, sr, pitchRatio * vibMod, modAmt)
+                        val weighted = osc * voiceGain
+                        synthMixL += weighted
+                        synthMixR += weighted
+                    }
                 }
                 vIdx--
             }
             if (voices.size > peakVoicesInBlock) peakVoicesInBlock = voices.size
 
-            // 4. Optional one-shot WAV preview on instrument channel
-            var previewSample = 0f
+            // 4. Optional one-shot WAV/MP3/FLAC preview on instrument channel (stereo-preserving)
+            var previewL = 0f
+            var previewR = 0f
             val prev = activePreview
             if (prev != null) {
                 val idx = prev.index.toInt()
-                if (idx >= prev.sample.monoSamples.size - 1) {
+                val smp = prev.sample
+                if (idx >= smp.monoSamples.size - 1) {
                     activePreview = null
                 } else {
                     val frac = (prev.index - idx).toFloat()
-                    val s0 = prev.sample.monoSamples[idx]
-                    val s1 = prev.sample.monoSamples[idx + 1]
-                    previewSample = (s0 + (s1 - s0) * frac) * prev.volume
-                    prev.index += prev.sample.sampleRate.toDouble() / sr
+                    if (smp.isStereo) {
+                        val lArr = smp.leftSamples!!
+                        val rArr = smp.rightSamples!!
+                        previewL = (lArr[idx] + (lArr[idx + 1] - lArr[idx]) * frac) * prev.volume
+                        previewR = (rArr[idx] + (rArr[idx + 1] - rArr[idx]) * frac) * prev.volume
+                    } else {
+                        val s0 = smp.monoSamples[idx]
+                        val s1 = smp.monoSamples[idx + 1]
+                        val m = (s0 + (s1 - s0) * frac) * prev.volume
+                        previewL = m
+                        previewR = m
+                    }
+                    prev.index += smp.sampleRate.toDouble() / sr
                 }
             }
 
-            outLeft[i] = synthMix * instVol * panLeft + previewSample
-            outRight[i] = synthMix * instVol * panRight + previewSample
+            outLeft[i] = synthMixL * instVol * panLeft + previewL
+            outRight[i] = synthMixR * instVol * panRight + previewR
 
             // 5. Render sample-accurate metronome clicks into separate metronome channel buffer
             var metroSig = 0f

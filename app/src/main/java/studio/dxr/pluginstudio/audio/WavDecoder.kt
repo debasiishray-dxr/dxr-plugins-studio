@@ -1,10 +1,10 @@
 package studio.dxr.pluginstudio.audio
 
 import android.content.Context
-import android.net.Uri
+import studio.dxr.pluginstudio.audio.decoder.DxrSharedAudioDecoder
+import studio.dxr.pluginstudio.autotune.decoder.DxrPcmAudioDecoder
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -28,20 +28,29 @@ data class DecodedWavSample(
     val uriString: String,
     val sampleRate: Int,
     val monoSamples: FloatArray,
-    val metadata: WavMetadata
+    val metadata: WavMetadata,
+    val leftSamples: FloatArray? = null,
+    val rightSamples: FloatArray? = null,
+    val formatName: String = "WAV",
+    val wasTruncatedByMemoryCap: Boolean = false
 ) {
+    val isStereo: Boolean
+        get() = leftSamples != null && rightSamples != null &&
+            leftSamples.size == rightSamples.size && leftSamples.size >= 2
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is DecodedWavSample) return false
-        return uriString == other.uriString && sampleRate == other.sampleRate
+        return uriString == other.uriString && sampleRate == other.sampleRate && formatName == other.formatName
     }
 
-    override fun hashCode(): Int = uriString.hashCode()
+    override fun hashCode(): Int = 31 * uriString.hashCode() + formatName.hashCode()
 }
 
 object WavDecoder {
 
-    private const val MAX_DECODE_SAMPLES = 44100 * 12 // Cap at ~12 seconds for responsive RAM usage
+    const val MAX_SAMPLER_FRAMES = 44100 * 12 // Cap at ~12 seconds @ 44.1 kHz (~4.2 MB stereo float max)
+    private const val STREAM_READ_CHUNK_FRAMES = 4096
 
     fun parseMetadata(inputStream: InputStream): WavMetadata? {
         return try {
@@ -123,123 +132,160 @@ object WavDecoder {
         }
     }
 
-    fun decodeFromUri(context: Context, uriString: String, displayName: String): Result<DecodedWavSample> {
-        return runCatching {
-            val stream: InputStream = if (uriString.startsWith("file://")) {
-                FileInputStream(File(Uri.parse(uriString).path ?: error("Invalid file path")))
-            } else {
-                context.contentResolver.openInputStream(Uri.parse(uriString))
-                    ?: error("Unable to open WAV audio stream")
-            }
-            stream.use { input ->
-                decodeStream(input, uriString, displayName)
-            }
+    /**
+     * Decodes a supported WAV, MP3, or FLAC audio URI into a bounded [DecodedWavSample] for the
+     * DXR Sampler using the shared [DxrSharedAudioDecoder] architecture.
+     */
+    fun decodeFromUri(
+        context: Context,
+        uriString: String,
+        displayName: String,
+        maxFrames: Int = MAX_SAMPLER_FRAMES
+    ): Result<DecodedWavSample> {
+        return DxrSharedAudioDecoder.openFromUri(context, uriString).mapCatching { decoder ->
+            decoder.use { decodeFromDecoder(it, uriString, displayName, maxFrames) }
         }
     }
 
-    private fun decodeStream(inputStream: InputStream, uriString: String, displayName: String): DecodedWavSample {
-        val header = ByteArray(12)
-        if (readFully(inputStream, header) < 12) error("File too short for WAV header")
-        val riff = String(header, 0, 4, Charsets.US_ASCII)
-        val wave = String(header, 8, 4, Charsets.US_ASCII)
-        if (riff != "RIFF" || wave != "WAVE") error("Invalid RIFF/WAVE signature")
+    /**
+     * Decodes a local WAV, MP3, or FLAC [File] into a bounded [DecodedWavSample] for the DXR Sampler
+     * (pure JVM + Host-JNI testable).
+     */
+    fun decodeFromFile(
+        file: File,
+        displayName: String = file.name,
+        maxFrames: Int = MAX_SAMPLER_FRAMES
+    ): Result<DecodedWavSample> {
+        return DxrSharedAudioDecoder.openFromFile(file).mapCatching { decoder ->
+            decoder.use { decodeFromDecoder(it, "file://${file.absolutePath}", displayName, maxFrames) }
+        }
+    }
 
-        var audioFormat = 1
-        var channels = 1
-        var sampleRate = 44100
-        var bitDepth = 16
-        var dataSize = 0
-        var foundFmt = false
-        var foundData = false
+    /**
+     * Decodes a WAV, MP3, or FLAC [InputStream] into a bounded [DecodedWavSample] via [DxrSharedAudioDecoder].
+     */
+    fun decodeFromStream(
+        inputStream: InputStream,
+        uriString: String,
+        displayName: String,
+        maxFrames: Int = MAX_SAMPLER_FRAMES
+    ): Result<DecodedWavSample> {
+        return DxrSharedAudioDecoder.openFromStream(inputStream).mapCatching { decoder ->
+            decoder.use { decodeFromDecoder(it, uriString, displayName, maxFrames) }
+        }
+    }
 
-        val chunkHeader = ByteArray(8)
-        while (readFully(inputStream, chunkHeader) == 8) {
-            val chunkId = String(chunkHeader, 0, 4, Charsets.US_ASCII)
-            val chunkSize = ByteBuffer.wrap(chunkHeader, 4, 4)
-                .order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(0)
+    /**
+     * Streams up to [maxFrames] float PCM frames from any [DxrPcmAudioDecoder] (WAV, MP3, or FLAC)
+     * in fixed-size chunks, preserving separate Left/Right stereo channels while also producing a
+     * mono mixdown in [DecodedWavSample.monoSamples].
+     */
+    fun decodeFromDecoder(
+        decoder: DxrPcmAudioDecoder,
+        uriString: String,
+        displayName: String,
+        maxFrames: Int = MAX_SAMPLER_FRAMES
+    ): DecodedWavSample {
+        val info = decoder.info
+        val channels = info.channels.coerceIn(1, 2)
+        val sampleRate = info.sampleRate.coerceIn(8_000, 192_000)
+        val capFrames = maxFrames.coerceIn(64, MAX_SAMPLER_FRAMES)
 
-            when (chunkId) {
-                "fmt " -> {
-                    val fmtBytes = ByteArray(min(chunkSize, 64))
-                    if (readFully(inputStream, fmtBytes) < 16) error("Truncated WAV fmt chunk")
-                    val bb = ByteBuffer.wrap(fmtBytes).order(ByteOrder.LITTLE_ENDIAN)
-                    audioFormat = bb.short.toInt() and 0xFFFF
-                    channels = bb.short.toInt() and 0xFFFF
-                    sampleRate = bb.int
-                    bb.int
-                    bb.short
-                    bitDepth = bb.short.toInt() and 0xFFFF
-                    val remaining = chunkSize - fmtBytes.size
-                    if (remaining > 0) skipFully(inputStream, remaining.toLong())
-                    foundFmt = true
+        val initialCapacity = if (info.totalFrames > 0L) {
+            min(info.totalFrames, capFrames.toLong()).toInt().coerceAtLeast(1)
+        } else {
+            min(capFrames, sampleRate * 2)
+        }
+
+        var monoBuf = FloatArray(initialCapacity)
+        var leftBuf = if (channels == 2) FloatArray(initialCapacity) else null
+        var rightBuf = if (channels == 2) FloatArray(initialCapacity) else null
+        val chunkBuf = FloatArray(STREAM_READ_CHUNK_FRAMES * channels)
+
+        var framesCollected = 0
+        var truncatedByCap = false
+
+        while (framesCollected < capFrames) {
+            val remainingCap = capFrames - framesCollected
+            val toRead = min(STREAM_READ_CHUNK_FRAMES, remainingCap)
+            val read = decoder.readInterleavedFloats(chunkBuf, toRead)
+            if (read <= 0) break
+
+            val needed = framesCollected + read
+            if (needed > monoBuf.size) {
+                val nextSize = min(capFrames, maxOf(needed, monoBuf.size * 2))
+                monoBuf = monoBuf.copyOf(nextSize)
+                if (leftBuf != null && rightBuf != null) {
+                    leftBuf = leftBuf.copyOf(nextSize)
+                    rightBuf = rightBuf.copyOf(nextSize)
                 }
-                "data" -> {
-                    dataSize = chunkSize
-                    foundData = true
-                    break
+            }
+
+            if (channels == 1) {
+                for (f in 0 until read) {
+                    val s = chunkBuf[f].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    monoBuf[framesCollected + f] = s
                 }
-                else -> {
-                    skipFully(inputStream, chunkSize.toLong() + (chunkSize and 1))
+            } else {
+                val lArr = leftBuf!!
+                val rArr = rightBuf!!
+                for (f in 0 until read) {
+                    val base = f * 2
+                    val l = chunkBuf[base].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    val r = chunkBuf[base + 1].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    lArr[framesCollected + f] = l
+                    rArr[framesCollected + f] = r
+                    monoBuf[framesCollected + f] = ((l + r) * 0.5f).coerceIn(-1f, 1f)
                 }
+            }
+            framesCollected += read
+        }
+
+        if (framesCollected == 0) {
+            error("Audio file contains no decodable PCM frames.")
+        }
+
+        // Detect if source exceeds the bounded sampler frame cap
+        if (framesCollected >= capFrames) {
+            truncatedByCap = if (info.totalFrames > 0L) {
+                info.totalFrames > capFrames.toLong()
+            } else {
+                decoder.readInterleavedFloats(chunkBuf, 1) > 0
             }
         }
 
-        if (!foundFmt || !foundData) error("Missing fmt or data chunk in WAV file")
-        if (audioFormat != 1 && audioFormat != 3) {
-            error("Unsupported WAV codec (format=$audioFormat). Standard PCM & Float WAV are supported.")
+        val finalMono = if (framesCollected == monoBuf.size) monoBuf else monoBuf.copyOf(framesCollected)
+        val finalLeft = leftBuf?.let { if (framesCollected == it.size) it else it.copyOf(framesCollected) }
+        val finalRight = rightBuf?.let { if (framesCollected == it.size) it else it.copyOf(framesCollected) }
+
+        val effectiveTotalFrames = if (info.totalFrames > 0L) info.totalFrames else framesCollected.toLong()
+        val durationMs = if (info.durationMs > 0L) {
+            info.durationMs
+        } else {
+            (effectiveTotalFrames * 1000L) / sampleRate.toLong()
         }
+        val bitDepth = info.bitDepth.coerceAtLeast(16)
+        val approxDataBytes = (effectiveTotalFrames * channels.toLong() * (bitDepth / 8).coerceAtLeast(2).toLong())
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
-        val bytesPerSample = (bitDepth / 8).coerceAtLeast(1)
-        val bytesPerFrame = bytesPerSample * channels.coerceAtLeast(1)
-        val totalFramesInFile = if (bytesPerFrame > 0) dataSize / bytesPerFrame else 0
-        val framesToRead = min(totalFramesInFile, MAX_DECODE_SAMPLES)
-        val rawBytes = ByteArray(framesToRead * bytesPerFrame)
-        val actuallyRead = readFully(inputStream, rawBytes)
-        val actualFrames = actuallyRead / bytesPerFrame
-
-        val mono = FloatArray(actualFrames)
-        val bb = ByteBuffer.wrap(rawBytes, 0, actualFrames * bytesPerFrame).order(ByteOrder.LITTLE_ENDIAN)
-
-        for (frame in 0 until actualFrames) {
-            var sum = 0f
-            for (ch in 0 until channels) {
-                val sample = when {
-                    audioFormat == 3 && bitDepth == 32 -> bb.float.coerceIn(-1f, 1f)
-                    bitDepth == 8 -> ((bb.get().toInt() and 0xFF) - 128) / 128f
-                    bitDepth == 16 -> bb.short.toFloat() / 32768f
-                    bitDepth == 24 -> {
-                        val b0 = bb.get().toInt() and 0xFF
-                        val b1 = bb.get().toInt() and 0xFF
-                        val b2 = bb.get().toInt()
-                        val value = (b2 shl 16) or (b1 shl 8) or b0
-                        value / 8388608f
-                    }
-                    bitDepth == 32 -> bb.int.toFloat() / 2147483648f
-                    else -> {
-                        repeat(bytesPerSample) { bb.get() }
-                        0f
-                    }
-                }
-                sum += sample
-            }
-            mono[frame] = (sum / channels.coerceAtLeast(1)).coerceIn(-1f, 1f)
-        }
-
-        val durationMs = if (sampleRate > 0) (totalFramesInFile.toLong() * 1000L) / sampleRate else 0L
         val metadata = WavMetadata(
             sampleRate = sampleRate,
             channels = channels,
             bitDepth = bitDepth,
-            audioFormat = audioFormat,
-            dataSizeBytes = dataSize,
+            audioFormat = info.audioFormatTag,
+            dataSizeBytes = approxDataBytes,
             durationMs = durationMs
         )
         return DecodedWavSample(
             name = displayName,
             uriString = uriString,
             sampleRate = sampleRate,
-            monoSamples = mono,
-            metadata = metadata
+            monoSamples = finalMono,
+            metadata = metadata,
+            leftSamples = finalLeft,
+            rightSamples = finalRight,
+            formatName = info.format.name,
+            wasTruncatedByMemoryCap = truncatedByCap
         )
     }
 

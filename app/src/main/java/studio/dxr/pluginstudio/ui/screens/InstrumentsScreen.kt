@@ -874,14 +874,14 @@ private fun SampleLibraryTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Playable WAV Library", style = MaterialTheme.typography.titleSmall)
+                Text("Playable Audio (WAV · MP3 · FLAC)", style = MaterialTheme.typography.titleSmall)
                 OutlinedButton(
                     onClick = onImportWav,
                     border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.6f))
                 ) {
                     Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Import WAV", color = ElectricBlueBright)
+                    Text("Import Audio", color = ElectricBlueBright)
                 }
             }
         }

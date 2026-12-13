@@ -2,6 +2,7 @@ package studio.dxr.pluginstudio.autotune.decoder
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import studio.dxr.pluginstudio.arrangement.StreamingWavClipReader
 import studio.dxr.pluginstudio.arrangement.WavStreamHeaderParser
 import studio.dxr.pluginstudio.arrangement.WavStreamSpec
@@ -11,6 +12,7 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -81,6 +83,8 @@ class WavPcmAudioDecoder private constructor(
     private val spec: WavStreamSpec,
     private val inputStream: InputStream?,
     private val randomAccessFile: RandomAccessFile?,
+    private val pfdStream: FileInputStream? = null,
+    private val parcelFileDescriptor: ParcelFileDescriptor? = null,
     override val info: DxrDecodedAudioInfo
 ) : DxrPcmAudioDecoder {
 
@@ -166,12 +170,23 @@ class WavPcmAudioDecoder private constructor(
     }
 
     override fun seekToFrame(frameIndex: Long): Boolean {
-        if (closed || randomAccessFile == null) return false
+        if (closed) return false
         val clamped = frameIndex.coerceIn(0L, spec.totalSourceFrames)
+        val bytePos = spec.dataOffsetBytes + clamped * spec.bytesPerFrame.toLong()
         return try {
-            randomAccessFile.seek(spec.dataOffsetBytes + clamped * spec.bytesPerFrame.toLong())
-            framesReadSoFar = clamped
-            true
+            when {
+                randomAccessFile != null -> {
+                    randomAccessFile.seek(bytePos)
+                    framesReadSoFar = clamped
+                    true
+                }
+                pfdStream != null -> {
+                    pfdStream.channel.position(bytePos)
+                    framesReadSoFar = clamped
+                    true
+                }
+                else -> false
+            }
         } catch (_: Exception) {
             false
         }
@@ -185,15 +200,20 @@ class WavPcmAudioDecoder private constructor(
         closed = true
         runCatching { inputStream?.close() }
         runCatching { randomAccessFile?.close() }
+        runCatching { pfdStream?.close() }
+        runCatching { parcelFileDescriptor?.close() }
     }
 
     private fun readRawBytes(dst: ByteArray, length: Int): Int {
         var total = 0
         while (total < length) {
-            val n = if (randomAccessFile != null) {
-                randomAccessFile.read(dst, total, length - total)
-            } else {
-                inputStream?.read(dst, total, length - total) ?: -1
+            val n = when {
+                randomAccessFile != null -> randomAccessFile.read(dst, total, length - total)
+                pfdStream != null -> {
+                    val bb = ByteBuffer.wrap(dst, total, length - total)
+                    pfdStream.channel.read(bb)
+                }
+                else -> inputStream?.read(dst, total, length - total) ?: -1
             }
             if (n <= 0) break
             total += n
@@ -236,6 +256,41 @@ class WavPcmAudioDecoder private constructor(
                 )
             } catch (err: Exception) {
                 runCatching { raf?.close() }
+                Result.failure(err)
+            }
+        }
+
+        fun openFromParcelFileDescriptor(pfd: ParcelFileDescriptor): Result<WavPcmAudioDecoder> {
+            var fis: FileInputStream? = null
+            return try {
+                fis = FileInputStream(pfd.fileDescriptor)
+                val spec = WavStreamHeaderParser.parse(fis).getOrElse {
+                    runCatching { fis.close() }
+                    runCatching { pfd.close() }
+                    return Result.failure(it)
+                }
+                validateSpec(spec)?.let {
+                    runCatching { fis.close() }
+                    runCatching { pfd.close() }
+                    return Result.failure(it)
+                }
+                val seekable = runCatching {
+                    fis.channel.position(spec.dataOffsetBytes)
+                    true
+                }.getOrDefault(false)
+                Result.success(
+                    WavPcmAudioDecoder(
+                        spec = spec,
+                        inputStream = if (seekable) null else fis,
+                        randomAccessFile = null,
+                        pfdStream = if (seekable) fis else null,
+                        parcelFileDescriptor = pfd,
+                        info = buildInfo(spec, isSeekable = seekable)
+                    )
+                )
+            } catch (err: Exception) {
+                runCatching { fis?.close() }
+                runCatching { pfd.close() }
                 Result.failure(err)
             }
         }
@@ -610,10 +665,15 @@ object DxrAudioDecoderFactory {
                 is DxrFormatDetectionResult.Unsupported -> Result.failure(IllegalArgumentException(detection.reason))
                 is DxrFormatDetectionResult.Supported -> when (detection.format) {
                     DxrAudioFormat.WAV -> {
-                        val stream = context.contentResolver.openInputStream(uri)
-                            ?: return Result.failure(FileNotFoundException("Unable to open WAV stream."))
-                        WavPcmAudioDecoder.openFromStream(stream).onFailure {
-                            runCatching { stream.close() }
+                        val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                        if (pfd != null) {
+                            WavPcmAudioDecoder.openFromParcelFileDescriptor(pfd)
+                        } else {
+                            val stream = context.contentResolver.openInputStream(uri)
+                                ?: return Result.failure(FileNotFoundException("Unable to open WAV stream."))
+                            WavPcmAudioDecoder.openFromStream(stream).onFailure {
+                                runCatching { stream.close() }
+                            }
                         }
                     }
                     DxrAudioFormat.MP3,
@@ -659,6 +719,24 @@ object DxrAudioDecoderFactory {
      */
     fun inspectUri(context: Context, uriString: String): Result<DxrDecodedAudioInfo> {
         return openFromUri(context, uriString).mapCatching { decoder ->
+            decoder.use { it.info }
+        }
+    }
+
+    /**
+     * Header-only inspection for a local [File] (WAV, MP3, or FLAC) without reading full audio payload.
+     */
+    fun inspectFile(file: File): Result<DxrDecodedAudioInfo> {
+        return openFromFile(file).mapCatching { decoder ->
+            decoder.use { it.info }
+        }
+    }
+
+    /**
+     * Header-only inspection for an [InputStream] (WAV, MP3, or FLAC) without reading full audio payload.
+     */
+    fun inspectStream(inputStream: InputStream): Result<DxrDecodedAudioInfo> {
+        return openFromStream(inputStream).mapCatching { decoder ->
             decoder.use { it.info }
         }
     }

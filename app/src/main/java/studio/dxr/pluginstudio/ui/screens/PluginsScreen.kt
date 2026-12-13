@@ -144,7 +144,7 @@ fun PluginsScreen(
                 )
                 if (!screenConfig.isCompactHeight) {
                     Text(
-                        text = ".wav · .sf2 · .sfz · .dll · .vst3 · .so Scanner",
+                        text = ".wav · .mp3 · .flac · .sf2 · .sfz · .dll · .vst3 · .so Scanner",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextSecondary,
                         maxLines = 1,
@@ -456,8 +456,8 @@ private fun PluginCatalogCard(
 ) {
     val status = runCatching { CompatibilityStatus.valueOf(plugin.statusName) }
         .getOrDefault(CompatibilityStatus.NOT_TESTED)
-    val isWavFile = plugin.formatName == "WAV"
-    val isPlayableWav = isWavFile && status == CompatibilityStatus.SUPPORTED
+    val isSupportedAudioFormat = plugin.formatName in setOf("WAV", "MP3", "FLAC")
+    val isPlayableWav = isSupportedAudioFormat && status == CompatibilityStatus.SUPPORTED
     val extDisplay = plugin.fileExtension.ifBlank { ".${plugin.formatName.lowercase()}" }
 
     Surface(
@@ -545,7 +545,7 @@ private fun PluginCatalogCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (isWavFile) {
+                    if (isPlayableWav) {
                         OutlinedButton(
                             onClick = onPreviewWav,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -556,7 +556,7 @@ private fun PluginCatalogCard(
                         ) {
                             Icon(
                                 imageVector = if (isPlayingThis) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (isPlayingThis) "Pause WAV" else "Play WAV",
+                                contentDescription = if (isPlayingThis) "Pause audio" else "Play audio",
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(Modifier.width(4.dp))

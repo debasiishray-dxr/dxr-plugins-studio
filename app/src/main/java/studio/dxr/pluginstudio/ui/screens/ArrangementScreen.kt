@@ -1597,7 +1597,7 @@ private fun ArrangementEmptyStateCard(
                 ) {
                     Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Import WAVs")
+                    Text("Import Audio")
                 }
                 if (hasLibraryWavs) {
                     OutlinedButton(
@@ -1635,7 +1635,7 @@ private fun LibraryWavPickerDialog(
         containerColor = StudioNavySurface,
         title = {
             Text(
-                text = "Add WAV from Library",
+                text = "Add Audio from Library",
                 style = MaterialTheme.typography.titleMedium,
                 color = StudioTextPrimary
             )
@@ -1650,7 +1650,7 @@ private fun LibraryWavPickerDialog(
 
                 if (playableWavs.isEmpty()) {
                     Text(
-                        text = "No supported WAV files in the studio library yet. Use Import WAVs to select one or multiple .wav files directly from your device.",
+                        text = "No supported WAV, MP3, or FLAC files in the studio library yet. Use Import Audio to select one or multiple .wav, .mp3, or .flac files from your device.",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextSecondary
                     )
@@ -1700,7 +1700,7 @@ private fun LibraryWavPickerDialog(
                                             wav.bitDepth?.let { bits -> add("${bits}-bit") }
                                         }.joinToString(" · ")
                                         Text(
-                                            text = metaText.ifEmpty { "WAV audio file" },
+                                            text = metaText.ifEmpty { "${wav.formatName} audio file" },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = StudioTextMuted
                                         )
@@ -1720,7 +1720,7 @@ private fun LibraryWavPickerDialog(
             ) {
                 Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(5.dp))
-                Text("Import WAVs")
+                Text("Import Audio")
             }
         },
         dismissButton = {

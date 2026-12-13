@@ -347,15 +347,15 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 CompatibilityPolicyRow(
-                    format = ".wav (16-bit PCM)",
+                    format = ".wav / .mp3 / .flac",
                     status = CompatibilityStatus.SUPPORTED,
-                    detail = "Native AudioTrack playback (Mono & Stereo) and pitched keyboard playback in DXR WAV Sampler."
+                    detail = "Shared DXR streaming decoder (Mono & Stereo): Audio Arrangement, DXR Sampler, Unified Mixer & Bus Routing, AutoTune, and AudioTrack playback."
                 )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = StudioBorderSubtle)
                 CompatibilityPolicyRow(
-                    format = ".sf2 / .sfz",
+                    format = ".ogg / .m4a / .aiff / .wma / .sf2 / .sfz",
                     status = CompatibilityStatus.RECOGNIZED,
-                    detail = "Headers and opcodes recognized and cataloged. Playback is not claimed until a dedicated SoundFont/SFZ engine is integrated."
+                    detail = "Headers and metadata recognized and cataloged in the library. Playback is not claimed until a dedicated engine is integrated."
                 )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = StudioBorderSubtle)
                 CompatibilityPolicyRow(
@@ -365,9 +365,9 @@ fun SettingsScreen(
                 )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = StudioBorderSubtle)
                 CompatibilityPolicyRow(
-                    format = ".dll / .vst3",
+                    format = ".dll / .vst3 / DRM",
                     status = CompatibilityStatus.UNSUPPORTED,
-                    detail = "Windows DLL and desktop VST3 binaries/bundles cannot run on Android. Inspected statically only — never executed."
+                    detail = "Windows DLL, desktop VST3 binaries/bundles, encrypted/DRM audio, and corrupted files cannot run on Android. Inspected statically only — never executed."
                 )
             }
         }

@@ -124,16 +124,31 @@ object DxrAudioFormatDetector {
      * [detectBytes] still validates the ID3v2 header).
      */
     fun detectAndRewind(inputStream: InputStream): Pair<DxrFormatDetectionResult, PushbackInputStream> {
-        val pushback = PushbackInputStream(
-            if (inputStream.markSupported()) inputStream else BufferedInputStream(inputStream, HEADER_PROBE_BYTES),
-            HEADER_PROBE_BYTES
-        )
+        val pushback = PushbackInputStream(inputStream, HEADER_PROBE_BYTES)
         val probe = ByteArray(HEADER_PROBE_BYTES)
         var total = 0
-        while (total < probe.size) {
-            val n = pushback.read(probe, total, probe.size - total)
+        // Fast magic peek (12 bytes) so RIFF/WAVE and fLaC header-only inspections
+        // never pull audio payload bytes from the underlying InputStream.
+        while (total < 12) {
+            val n = pushback.read(probe, total, 12 - total)
             if (n == -1) break
             total += n
+        }
+        val isRiffWave = total >= 12 &&
+            matchesAscii(probe, total, 0, "RIFF") &&
+            matchesAscii(probe, total, 8, "WAVE")
+        val isFlac = total >= 4 && matchesAscii(probe, total, 0, "fLaC")
+        val targetProbeBytes = when {
+            isRiffWave -> 12
+            isFlac -> 42
+            else -> probe.size
+        }
+        if (total < targetProbeBytes && total == 12) {
+            while (total < targetProbeBytes) {
+                val n = pushback.read(probe, total, targetProbeBytes - total)
+                if (n == -1) break
+                total += n
+            }
         }
         if (total > 0) {
             pushback.unread(probe, 0, total)

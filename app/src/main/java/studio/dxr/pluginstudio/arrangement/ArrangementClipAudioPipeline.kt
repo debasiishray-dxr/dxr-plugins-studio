@@ -1,5 +1,8 @@
 package studio.dxr.pluginstudio.arrangement
 
+import studio.dxr.pluginstudio.audio.decoder.DxrAudioDecoderOpener
+import studio.dxr.pluginstudio.audio.decoder.DxrStreamingPcmResampler
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioFormat
 import java.io.FileInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -291,94 +294,72 @@ class StereoFloatRingBuffer(requestedCapacityFrames: Int = DEFAULT_CAPACITY_FRAM
 }
 
 /**
- * Constant-memory streaming WAV clip reader with real-time linear-interpolation sample-rate
- * conversion and mono-to-stereo upmixing.
+ * Constant-memory streaming audio clip reader supporting **WAV, MP3, and FLAC** via the shared
+ * [DxrAudioDecoderOpener] + [DxrStreamingPcmResampler] with real-time linear-interpolation
+ * sample-rate conversion and mono-to-stereo upmixing.
  *
- * Uses a fixed ~8 KB read buffer and never loads entire WAV files into RAM.
+ * Uses bounded chunk buffers and never loads entire audio files into RAM.
+ * Retains the existing class name and [ClipStreamOpener] secondary constructor for 100%
+ * compatibility with Phase 3/4 callers and tests.
  */
 class StreamingWavClipReader(
-    private val streamOpener: ClipStreamOpener,
+    private val decoderOpener: DxrAudioDecoderOpener,
     private val uriString: String,
     private val outputSampleRate: Int
 ) {
-    private var inputStream: InputStream? = null
-    private var spec: WavStreamSpec? = null
+    constructor(
+        streamOpener: ClipStreamOpener,
+        uriString: String,
+        outputSampleRate: Int
+    ) : this(
+        decoderOpener = DxrAudioDecoderOpener.fromInputStreamProvider { streamOpener.open(it) },
+        uriString = uriString,
+        outputSampleRate = outputSampleRate
+    )
 
-    private var readBuffer: ByteArray = ByteArray(READ_CHUNK_BYTES)
-    private var bufferedBytes: Int = 0
-    private var bufferCursor: Int = 0
-    private var remainingDataBytes: Long = 0L
-
-    // Linear-interpolation resampler state across chunk boundaries
-    private var phaseRatio: Double = 1.0
-    private var sourcePhase: Double = 0.0
-    private var currentSourceFrameIndex: Long = -1L
-    private var currL: Float = 0f
-    private var currR: Float = 0f
-    private var hasNextFrame: Boolean = false
-    private var nextL: Float = 0f
-    private var nextR: Float = 0f
+    private var resampler: DxrStreamingPcmResampler? = null
+    private val scratchLeft = FloatArray(FILL_SCRATCH_FRAMES)
+    private val scratchRight = FloatArray(FILL_SCRATCH_FRAMES)
     private var isEof: Boolean = false
 
     val isSourceFinished: Boolean get() = isEof
-    val sourceSampleRate: Int get() = spec?.sampleRate ?: 0
-    val sourceChannels: Int get() = spec?.channels ?: 0
+    val sourceSampleRate: Int get() = resampler?.sourceSampleRate ?: 0
+    val sourceChannels: Int get() = resampler?.sourceChannels ?: 0
+    val sourceFormat: DxrAudioFormat? get() = resampler?.sourceInfo?.format
 
     /**
-     * Opens the WAV stream and seeks to the exact source sample position corresponding to
-     * [outputOffsetFrames] in the shared output clock.
+     * Opens the audio source (WAV, MP3, or FLAC) via the shared DXR decoder and seeks to the
+     * exact source sample position corresponding to [outputOffsetFrames] in the shared output clock.
      */
     fun openAtOutputOffset(outputOffsetFrames: Long): Boolean {
         close()
-        val stream = streamOpener.open(uriString) ?: return false
-        val parsed = WavStreamHeaderParser.parse(stream).getOrElse {
-            runCatching { stream.close() }
-            return false
-        }
-
-        inputStream = stream
-        spec = parsed
-        phaseRatio = parsed.sampleRate.toDouble() / outputSampleRate.coerceIn(8_000, 192_000).toDouble()
+        val decoder = decoderOpener.open(uriString).getOrElse { return false }
+        val activeResampler = DxrStreamingPcmResampler(
+            decoder = decoder,
+            outputSampleRate = outputSampleRate.coerceIn(8_000, 192_000),
+            sourceChunkFrames = SOURCE_CHUNK_FRAMES
+        )
+        resampler = activeResampler
 
         val safeOffset = outputOffsetFrames.coerceAtLeast(0L)
-        val exactStartSourcePos = safeOffset.toDouble() * phaseRatio
-        val startSourceFrame = floor(exactStartSourcePos).toLong()
+        val exactStartSourcePos = safeOffset.toDouble() * activeResampler.stepRatio
+        val totalFrames = activeResampler.sourceInfo.totalFrames
 
-        if (startSourceFrame >= parsed.totalSourceFrames) {
+        if (totalFrames > 0L && floor(exactStartSourcePos).toLong() >= totalFrames) {
             isEof = true
             close()
             return true
         }
 
-        val skipBytes = startSourceFrame * parsed.bytesPerFrame.toLong()
-        if (skipBytes > 0L) {
-            val actuallySkipped = WavStreamHeaderParser.skipExact(stream, skipBytes)
-            if (actuallySkipped < skipBytes) {
+        if (exactStartSourcePos > 0.0) {
+            val seekOk = activeResampler.seekToSourcePosition(exactStartSourcePos)
+            if (!seekOk || activeResampler.isEof) {
                 isEof = true
                 close()
                 return true
             }
         }
 
-        // Size byte buffer as a multiple of bytesPerFrame (~8 KB)
-        val framesPerChunk = (READ_CHUNK_BYTES / parsed.bytesPerFrame).coerceAtLeast(128)
-        val alignedChunkBytes = framesPerChunk * parsed.bytesPerFrame
-        if (readBuffer.size != alignedChunkBytes) {
-            readBuffer = ByteArray(alignedChunkBytes)
-        }
-        bufferedBytes = 0
-        bufferCursor = 0
-        remainingDataBytes = (parsed.dataSizeBytes - skipBytes).coerceAtLeast(0L)
-
-        // Prime curr & next frames for click-free fractional linear interpolation
-        sourcePhase = exactStartSourcePos
-        currentSourceFrameIndex = startSourceFrame
-        if (!readNextSourceFrameIntoCurr()) {
-            isEof = true
-            close()
-            return true
-        }
-        hasNextFrame = readNextSourceFrameIntoNext()
         isEof = false
         return true
     }
@@ -392,7 +373,7 @@ class StreamingWavClipReader(
             ringBuffer.endOfStream = true
             return 0
         }
-        val activeSpec = spec ?: run {
+        val activeResampler = resampler ?: run {
             isEof = true
             ringBuffer.endOfStream = true
             return 0
@@ -402,48 +383,25 @@ class StreamingWavClipReader(
         if (limit <= 0) return 0
 
         var written = 0
-        val sameSampleRate = activeSpec.sampleRate == outputSampleRate && abs(phaseRatio - 1.0) < 1e-9
-
         while (written < limit && !isEof) {
-            if (sameSampleRate) {
-                // Fast exact 1:1 path (zero interpolation overhead)
-                if (!ringBuffer.writeFrame(currL, currR)) break
+            val chunkTarget = min(limit - written, FILL_SCRATCH_FRAMES)
+            val decoded = activeResampler.readStereoResampled(
+                outLeft = scratchLeft,
+                outRight = scratchRight,
+                maxOutputFrames = chunkTarget
+            )
+            if (decoded <= 0) {
+                isEof = true
+                break
+            }
+            for (i in 0 until decoded) {
+                if (!ringBuffer.writeFrame(scratchLeft[i], scratchRight[i])) {
+                    return written
+                }
                 written++
-                sourcePhase += 1.0
-                if (hasNextFrame) {
-                    currL = nextL
-                    currR = nextR
-                    currentSourceFrameIndex++
-                    hasNextFrame = readNextSourceFrameIntoNext()
-                } else {
-                    isEof = true
-                }
-            } else {
-                // Real-time linear interpolation resampler (handles arbitrary source -> output rates)
-                val targetIndex = floor(sourcePhase).toLong()
-                while (currentSourceFrameIndex < targetIndex && !isEof) {
-                    if (hasNextFrame) {
-                        currL = nextL
-                        currR = nextR
-                        currentSourceFrameIndex++
-                        hasNextFrame = readNextSourceFrameIntoNext()
-                    } else {
-                        isEof = true
-                    }
-                }
-                if (isEof) break
-
-                val frac = (sourcePhase - currentSourceFrameIndex.toDouble()).toFloat().coerceIn(0f, 1f)
-                val outL = if (hasNextFrame) currL + (nextL - currL) * frac else currL
-                val outR = if (hasNextFrame) currR + (nextR - currR) * frac else currR
-
-                if (!ringBuffer.writeFrame(outL, outR)) break
-                written++
-                sourcePhase += phaseRatio
-
-                if (sourcePhase >= activeSpec.totalSourceFrames.toDouble()) {
-                    isEof = true
-                }
+            }
+            if (activeResampler.isEof) {
+                isEof = true
             }
         }
 
@@ -454,81 +412,17 @@ class StreamingWavClipReader(
         return written
     }
 
-    private fun readNextSourceFrameIntoCurr(): Boolean {
-        val activeSpec = spec ?: return false
-        if (!ensureFrameBytesAvailable(activeSpec.bytesPerFrame)) return false
-        val l = decodeSample(readBuffer, bufferCursor, activeSpec.audioFormat, activeSpec.bitDepth)
-        bufferCursor += activeSpec.bytesPerSample
-        val r = if (activeSpec.channels == 2) {
-            val rightSample = decodeSample(readBuffer, bufferCursor, activeSpec.audioFormat, activeSpec.bitDepth)
-            bufferCursor += activeSpec.bytesPerSample
-            rightSample
-        } else {
-            // Mono upmix: equal L/R stereo image
-            l
-        }
-        currL = l
-        currR = r
-        return true
-    }
-
-    private fun readNextSourceFrameIntoNext(): Boolean {
-        val activeSpec = spec ?: return false
-        if (!ensureFrameBytesAvailable(activeSpec.bytesPerFrame)) return false
-        val l = decodeSample(readBuffer, bufferCursor, activeSpec.audioFormat, activeSpec.bitDepth)
-        bufferCursor += activeSpec.bytesPerSample
-        val r = if (activeSpec.channels == 2) {
-            val rightSample = decodeSample(readBuffer, bufferCursor, activeSpec.audioFormat, activeSpec.bitDepth)
-            bufferCursor += activeSpec.bytesPerSample
-            rightSample
-        } else {
-            l
-        }
-        nextL = l
-        nextR = r
-        return true
-    }
-
-    private fun ensureFrameBytesAvailable(bytesPerFrame: Int): Boolean {
-        if (bufferedBytes - bufferCursor >= bytesPerFrame) return true
-
-        val leftover = (bufferedBytes - bufferCursor).coerceAtLeast(0)
-        if (leftover > 0 && bufferCursor > 0) {
-            System.arraycopy(readBuffer, bufferCursor, readBuffer, 0, leftover)
-        }
-        bufferedBytes = leftover
-        bufferCursor = 0
-
-        val stream = inputStream ?: return false
-        while (bufferedBytes < bytesPerFrame && remainingDataBytes > 0L) {
-            val space = readBuffer.size - bufferedBytes
-            val toRead = min(space.toLong(), remainingDataBytes).toInt()
-            if (toRead <= 0) break
-            val read = try {
-                stream.read(readBuffer, bufferedBytes, toRead)
-            } catch (_: Exception) {
-                -1
-            }
-            if (read <= 0) {
-                remainingDataBytes = 0L
-                break
-            }
-            bufferedBytes += read
-            remainingDataBytes -= read.toLong()
-        }
-        return (bufferedBytes - bufferCursor) >= bytesPerFrame
-    }
-
     fun close() {
-        val stream = inputStream
-        inputStream = null
-        if (stream != null) {
-            runCatching { stream.close() }
+        val active = resampler
+        resampler = null
+        if (active != null) {
+            runCatching { active.close() }
         }
     }
 
     companion object {
-        private const val READ_CHUNK_BYTES = 8_192
+        private const val SOURCE_CHUNK_FRAMES = 2048
+        private const val FILL_SCRATCH_FRAMES = 1024
 
         internal fun decodeSample(
             buffer: ByteArray,
@@ -595,11 +489,22 @@ data class MixBlockResult(
  *   single shared stereo float bus with soft-clipping protection before 16-bit PCM output.
  */
 class ArrangementMixKernel(
-    private val streamOpener: ClipStreamOpener,
+    private val decoderOpener: DxrAudioDecoderOpener,
     val outputSampleRate: Int = ArrangementTimelineScheduler.DEFAULT_OUTPUT_SAMPLE_RATE,
     val maxBlockSizeFrames: Int = DEFAULT_BLOCK_SIZE_FRAMES,
     private val ringCapacityFrames: Int = StereoFloatRingBuffer.DEFAULT_CAPACITY_FRAMES
 ) {
+    constructor(
+        streamOpener: ClipStreamOpener,
+        outputSampleRate: Int = ArrangementTimelineScheduler.DEFAULT_OUTPUT_SAMPLE_RATE,
+        maxBlockSizeFrames: Int = DEFAULT_BLOCK_SIZE_FRAMES,
+        ringCapacityFrames: Int = StereoFloatRingBuffer.DEFAULT_CAPACITY_FRAMES
+    ) : this(
+        decoderOpener = DxrAudioDecoderOpener.fromInputStreamProvider { streamOpener.open(it) },
+        outputSampleRate = outputSampleRate,
+        maxBlockSizeFrames = maxBlockSizeFrames,
+        ringCapacityFrames = ringCapacityFrames
+    )
     private data class StreamKey(
         val clipId: String,
         val sourceUri: String,
@@ -669,7 +574,7 @@ class ArrangementMixKernel(
                     key = key,
                     endOutputFrame = clip.endOutputFrame,
                     seekEpoch = seekEpoch,
-                    reader = StreamingWavClipReader(streamOpener, clip.sourceUri, outputSampleRate),
+                    reader = StreamingWavClipReader(decoderOpener, clip.sourceUri, outputSampleRate),
                     ring = StereoFloatRingBuffer(ringCapacityFrames),
                     nextExpectedOutputFrame = startFrame
                 )

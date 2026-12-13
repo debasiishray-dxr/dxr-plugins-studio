@@ -94,7 +94,7 @@ object BuiltInInstruments {
             id = "dxr_wav_sampler",
             name = "DXR WAV Sampler",
             category = "Sampler",
-            description = "Pitch-shifted PCM playback for imported & bundled WAV files",
+            description = "Pitch-shifted stereo/mono playback for imported & bundled WAV, MP3 & FLAC files",
             engineType = InstrumentEngineType.WAV_SAMPLER,
             supportsAdsr = true,
             defaultAdsr = AdsrParameters(attackMs = 5f, decayMs = 220f, sustainLevel = 0.90f, releaseMs = 240f)
@@ -128,7 +128,7 @@ data class AudioEngineState(
 enum class InstrumentLoadStatus(val label: String) {
     READY("Engine Ready"),
     LOADING("Loading..."),
-    NO_SAMPLE("No WAV Loaded"),
+    NO_SAMPLE("No Sample Loaded"),
     ENGINE_PAUSED("Engine Paused"),
     ERROR("Load Error")
 }
@@ -142,6 +142,13 @@ data class MidiActivitySignal(
 
 enum class PluginFormat(val badge: String, val displayName: String) {
     WAV("WAV", "Waveform Audio"),
+    MP3("MP3", "MPEG Layer III Audio"),
+    FLAC("FLAC", "Free Lossless Audio Codec"),
+    OGG("OGG", "Ogg Vorbis / Opus Audio"),
+    M4A("M4A", "MP4 / M4A / AAC Audio"),
+    AIFF("AIFF", "AIFF Audio"),
+    WMA("WMA", "Windows Media Audio"),
+    MIDI("MID", "Standard MIDI File"),
     SF2("SF2", "SoundFont 2 Bank"),
     SFZ("SFZ", "SFZ Instrument Definition"),
     DLL("DLL", "Windows Plugin Binary (DLL)"),

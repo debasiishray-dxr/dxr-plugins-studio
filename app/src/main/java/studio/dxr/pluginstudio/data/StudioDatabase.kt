@@ -68,7 +68,7 @@ interface PluginDao {
     @Query("SELECT * FROM plugins ORDER BY isFavorite DESC, importedAt DESC")
     fun observeAll(): Flow<List<PluginEntity>>
 
-    @Query("SELECT * FROM plugins WHERE formatName = 'WAV' AND statusName = 'SUPPORTED' ORDER BY isFavorite DESC, importedAt DESC")
+    @Query("SELECT * FROM plugins WHERE formatName IN ('WAV', 'MP3', 'FLAC') AND statusName = 'SUPPORTED' ORDER BY isFavorite DESC, importedAt DESC")
     fun observePlayableWavs(): Flow<List<PluginEntity>>
 
     @Query("SELECT COUNT(*) FROM plugins")

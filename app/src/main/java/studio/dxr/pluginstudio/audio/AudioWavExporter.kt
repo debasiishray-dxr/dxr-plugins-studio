@@ -1,15 +1,14 @@
 package studio.dxr.pluginstudio.audio
 
 import android.content.Context
-import android.net.Uri
+import studio.dxr.pluginstudio.audio.decoder.DxrSharedAudioDecoder
+import studio.dxr.pluginstudio.autotune.decoder.DxrPcmAudioDecoder
 import studio.dxr.pluginstudio.model.AdsrParameters
 import studio.dxr.pluginstudio.model.InstrumentEngineType
 import studio.dxr.pluginstudio.model.MidiNoteEvent
 import studio.dxr.pluginstudio.model.MidiNoteUtils
 import java.io.BufferedOutputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -192,9 +191,9 @@ object AudioWavExporter {
     }
 
     /**
-     * Reads a supported 16-bit PCM Mono/Stereo WAV source, processes every stereo frame through
-     * the live AudioMixerProcessor (Gain, 3-Band EQ, Stereo Balance, Master Volume, Mute),
-     * and writes a processed 16-bit PCM Stereo WAV file.
+     * Reads any supported WAV, MP3, or FLAC audio source via [DxrSharedAudioDecoder],
+     * processes every stereo frame through the live AudioMixerProcessor (Gain, 3-Band EQ,
+     * Stereo Balance, Master Volume, Mute), and writes a processed 16-bit PCM Stereo WAV file.
      */
     fun exportProcessedWavSource(
         context: Context,
@@ -203,136 +202,197 @@ object AudioWavExporter {
         outputStream: OutputStream,
         mixerConfig: AudioMixerConfig
     ): Result<WavExportReport> = runCatching {
-        val stream: InputStream = if (sourceUriString.startsWith("file://")) {
-            FileInputStream(File(Uri.parse(sourceUriString).path ?: error("Invalid source WAV path")))
-        } else {
-            context.contentResolver.openInputStream(Uri.parse(sourceUriString))
-                ?: error("Unable to open source WAV file.")
+        val decoder = DxrSharedAudioDecoder.openFromUri(context, sourceUriString).getOrThrow()
+        decoder.use { dec ->
+            exportProcessedFromDecoder(
+                decoder = dec,
+                sourceName = sourceName,
+                outputStream = outputStream,
+                mixerConfig = mixerConfig
+            )
+        }
+    }
+
+    /**
+     * Pure JVM + Host-JNI testable overload exporting a local WAV, MP3, or FLAC [File]
+     * through [AudioMixerProcessor] into a 16-bit PCM Stereo WAV stream.
+     */
+    fun exportProcessedAudioFile(
+        sourceFile: File,
+        sourceName: String = sourceFile.name,
+        outputStream: OutputStream,
+        mixerConfig: AudioMixerConfig
+    ): Result<WavExportReport> = runCatching {
+        val decoder = DxrSharedAudioDecoder.openFromFile(sourceFile).getOrThrow()
+        decoder.use { dec ->
+            exportProcessedFromDecoder(
+                decoder = dec,
+                sourceName = sourceName,
+                outputStream = outputStream,
+                mixerConfig = mixerConfig
+            )
+        }
+    }
+
+    private fun exportProcessedFromDecoder(
+        decoder: DxrPcmAudioDecoder,
+        sourceName: String,
+        outputStream: OutputStream,
+        mixerConfig: AudioMixerConfig
+    ): WavExportReport {
+        val info = decoder.info
+        val sampleRate = info.sampleRate.coerceIn(8_000, 192_000)
+        val channels = info.channels.coerceIn(1, 2)
+        val knownTotalFrames = info.totalFrames
+        if (knownTotalFrames > 50_000_000L) {
+            error("Source audio exceeds maximum export limit (50M frames).")
         }
 
-        stream.use { input ->
-            val header = ByteArray(12)
-            if (readExact(input, header, 12) < 12) error("Invalid source WAV header.")
-            if (String(header, 0, 4, Charsets.US_ASCII) != "RIFF" ||
-                String(header, 8, 4, Charsets.US_ASCII) != "WAVE"
-            ) {
-                error("Source is not a standard RIFF/WAVE file.")
-            }
+        val mixer = AudioMixerProcessor().apply { updateConfig(mixerConfig, sampleRate) }
+        val outStereo = FloatArray(2)
+        val chunkFrames = 1024
+        val inFloatChunk = FloatArray(chunkFrames * channels)
+        val outChunk = ByteArray(chunkFrames * 4)
+        var peakLin = 0f
+        var clipped = 0
+        var framesWritten = 0L
 
-            var audioFormat = -1
-            var channels = -1
-            var sampleRate = 44100
-            var bitDepth = -1
-            var dataSize = 0
-            var foundFmt = false
-            var foundData = false
-
-            val chHdr = ByteArray(8)
-            while (readExact(input, chHdr, 8) == 8) {
-                val id = String(chHdr, 0, 4, Charsets.US_ASCII)
-                val size = ByteBuffer.wrap(chHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(0)
-                when (id) {
-                    "fmt " -> {
-                        val fmt = ByteArray(min(size, 64))
-                        if (readExact(input, fmt, fmt.size) < 16) error("Truncated WAV fmt chunk.")
-                        val bb = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
-                        audioFormat = bb.short.toInt() and 0xFFFF
-                        channels = bb.short.toInt() and 0xFFFF
-                        sampleRate = bb.int
-                        bb.int
-                        bb.short
-                        bitDepth = bb.short.toInt() and 0xFFFF
-                        val rem = (size - fmt.size) + (size and 1)
-                        if (rem > 0) skipExact(input, rem.toLong())
-                        foundFmt = true
-                    }
-                    "data" -> {
-                        dataSize = size
-                        foundData = true
-                        break
-                    }
-                    else -> skipExact(input, size.toLong() + (size and 1))
-                }
-            }
-
-            if (!foundFmt || !foundData || audioFormat != 1 || bitDepth != 16 || (channels != 1 && channels != 2)) {
-                error("Only 16-bit PCM Mono/Stereo WAV sources are supported for Mixer WAV export.")
-            }
-
-            val bytesPerInFrame = channels * 2
-            val totalFrames = dataSize / bytesPerInFrame
-            if (totalFrames <= 0) error("Source WAV has zero audio frames.")
-            if (totalFrames > 50_000_000) error("Source WAV exceeds maximum export limit (50M frames).")
-
-            val mixer = AudioMixerProcessor().apply { updateConfig(mixerConfig, sampleRate) }
-            val outDataBytes = totalFrames * 4 // Stereo 16-bit output
-            val outStereo = FloatArray(2)
-            var peakLin = 0f
-            var clipped = 0
-
+        if (knownTotalFrames > 0L) {
+            val outDataBytes = (knownTotalFrames * 4L).toInt()
             BufferedOutputStream(outputStream, 16384).use { bos ->
                 writeStereoPcm16Header(bos, sampleRate, outDataBytes)
-                val inChunk = ByteArray(bytesPerInFrame * 1024)
-                val outChunk = ByteArray(4 * 1024)
-                var remainingFrames = totalFrames
-
-                while (remainingFrames > 0) {
-                    val framesThisRead = min(remainingFrames, 1024)
-                    val bytesToRead = framesThisRead * bytesPerInFrame
-                    val read = readExact(input, inChunk, bytesToRead)
-                    val actualFrames = read / bytesPerInFrame
+                var remaining = knownTotalFrames
+                while (remaining > 0L) {
+                    val toRead = min(remaining, chunkFrames.toLong()).toInt()
+                    val actualFrames = decoder.readInterleavedFloats(inFloatChunk, toRead)
                     if (actualFrames <= 0) break
 
-                    val bb = ByteBuffer.wrap(inChunk, 0, actualFrames * bytesPerInFrame)
-                        .order(ByteOrder.LITTLE_ENDIAN)
-                    var outOff = 0
-                    for (f in 0 until actualFrames) {
-                        val inL: Float
-                        val inR: Float
-                        if (channels == 1) {
-                            val mono = bb.short.toFloat() / 32768f
-                            inL = mono
-                            inR = mono
-                        } else {
-                            inL = bb.short.toFloat() / 32768f
-                            inR = bb.short.toFloat() / 32768f
+                    val outOff = processChunkThroughMixer(
+                        inFloatChunk = inFloatChunk,
+                        actualFrames = actualFrames,
+                        channels = channels,
+                        mixer = mixer,
+                        outStereo = outStereo,
+                        outChunk = outChunk,
+                        onStats = { absMax ->
+                            if (absMax > peakLin) peakLin = absMax
+                            if (absMax >= 0.995f) clipped++
                         }
-
-                        mixer.processStereoFrame(
-                            instLeft = inL,
-                            instRight = inR,
-                            metroLeft = 0f,
-                            metroRight = 0f,
-                            duckFactor = 1f,
-                            outFrame = outStereo
-                        )
-
-                        val absMax = max(abs(outStereo[0]), abs(outStereo[1]))
-                        if (absMax > peakLin) peakLin = absMax
-                        if (absMax >= 0.995f) clipped++
-
-                        val sL = (outStereo[0].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                        val sR = (outStereo[1].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                        outChunk[outOff++] = (sL.toInt() and 0xFF).toByte()
-                        outChunk[outOff++] = ((sL.toInt() shr 8) and 0xFF).toByte()
-                        outChunk[outOff++] = (sR.toInt() and 0xFF).toByte()
-                        outChunk[outOff++] = ((sR.toInt() shr 8) and 0xFF).toByte()
-                    }
+                    )
                     bos.write(outChunk, 0, outOff)
-                    remainingFrames -= actualFrames
+                    remaining -= actualFrames.toLong()
+                    framesWritten += actualFrames.toLong()
+                }
+                // Pad any remaining declared header frames with digital silence to keep RIFF byte-exact
+                while (remaining > 0L) {
+                    val padFrames = min(remaining, chunkFrames.toLong()).toInt()
+                    outChunk.fill(0, 0, padFrames * 4)
+                    bos.write(outChunk, 0, padFrames * 4)
+                    remaining -= padFrames.toLong()
+                    framesWritten += padFrames.toLong()
                 }
                 bos.flush()
             }
-
-            WavExportReport(
+            return WavExportReport(
                 sourceLabel = sourceName,
                 sampleRate = sampleRate,
-                durationMs = (totalFrames.toLong() * 1000L) / sampleRate,
-                bytesWritten = outDataBytes.toLong() + 44L,
+                durationMs = (framesWritten * 1000L) / sampleRate.toLong(),
+                bytesWritten = (framesWritten * 4L) + 44L,
                 peakDb = AudioMixerProcessor.linearToDb(peakLin),
                 clippedSamples = clipped
             )
+        } else {
+            // Unknown-length stream fallback: stream to temporary file or bounded pass
+            val tempPcm = File.createTempFile("dxr_export_", ".pcm")
+            try {
+                BufferedOutputStream(tempPcm.outputStream(), 16384).use { tmpOut ->
+                    while (framesWritten < 50_000_000L) {
+                        val actualFrames = decoder.readInterleavedFloats(inFloatChunk, chunkFrames)
+                        if (actualFrames <= 0) break
+                        val outOff = processChunkThroughMixer(
+                            inFloatChunk = inFloatChunk,
+                            actualFrames = actualFrames,
+                            channels = channels,
+                            mixer = mixer,
+                            outStereo = outStereo,
+                            outChunk = outChunk,
+                            onStats = { absMax ->
+                                if (absMax > peakLin) peakLin = absMax
+                                if (absMax >= 0.995f) clipped++
+                            }
+                        )
+                        tmpOut.write(outChunk, 0, outOff)
+                        framesWritten += actualFrames.toLong()
+                    }
+                    tmpOut.flush()
+                }
+                if (framesWritten <= 0L) error("Source audio has zero decodable frames.")
+                val outDataBytes = (framesWritten * 4L).toInt()
+                BufferedOutputStream(outputStream, 16384).use { bos ->
+                    writeStereoPcm16Header(bos, sampleRate, outDataBytes)
+                    tempPcm.inputStream().use { tmpIn ->
+                        val copyBuf = ByteArray(16384)
+                        while (true) {
+                            val r = tmpIn.read(copyBuf)
+                            if (r <= 0) break
+                            bos.write(copyBuf, 0, r)
+                        }
+                    }
+                    bos.flush()
+                }
+                return WavExportReport(
+                    sourceLabel = sourceName,
+                    sampleRate = sampleRate,
+                    durationMs = (framesWritten * 1000L) / sampleRate.toLong(),
+                    bytesWritten = (framesWritten * 4L) + 44L,
+                    peakDb = AudioMixerProcessor.linearToDb(peakLin),
+                    clippedSamples = clipped
+                )
+            } finally {
+                runCatching { tempPcm.delete() }
+            }
         }
+    }
+
+    private inline fun processChunkThroughMixer(
+        inFloatChunk: FloatArray,
+        actualFrames: Int,
+        channels: Int,
+        mixer: AudioMixerProcessor,
+        outStereo: FloatArray,
+        outChunk: ByteArray,
+        onStats: (Float) -> Unit
+    ): Int {
+        var outOff = 0
+        for (f in 0 until actualFrames) {
+            val inL: Float
+            val inR: Float
+            if (channels == 1) {
+                val m = inFloatChunk[f]
+                inL = m
+                inR = m
+            } else {
+                val base = f * 2
+                inL = inFloatChunk[base]
+                inR = inFloatChunk[base + 1]
+            }
+            mixer.processStereoFrame(
+                instLeft = inL,
+                instRight = inR,
+                metroLeft = 0f,
+                metroRight = 0f,
+                duckFactor = 1f,
+                outFrame = outStereo
+            )
+            onStats(max(abs(outStereo[0]), abs(outStereo[1])))
+            val sL = (outStereo[0].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            val sR = (outStereo[1].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            outChunk[outOff++] = (sL.toInt() and 0xFF).toByte()
+            outChunk[outOff++] = ((sL.toInt() shr 8) and 0xFF).toByte()
+            outChunk[outOff++] = (sR.toInt() and 0xFF).toByte()
+            outChunk[outOff++] = ((sR.toInt() shr 8) and 0xFF).toByte()
+        }
+        return outOff
     }
 
     private fun writeStereoPcm16Header(out: OutputStream, sampleRate: Int, dataSizeBytes: Int) {
@@ -436,29 +496,6 @@ object AudioWavExporter {
                         sample.monoSamples[idx] + (sample.monoSamples[idx + 1] - sample.monoSamples[idx]) * frac
                     }
                 }
-            }
-        }
-    }
-
-    private fun readExact(input: InputStream, buf: ByteArray, count: Int): Int {
-        var total = 0
-        while (total < count) {
-            val r = input.read(buf, total, count - total)
-            if (r == -1) break
-            total += r
-        }
-        return total
-    }
-
-    private fun skipExact(input: InputStream, bytes: Long) {
-        var rem = bytes
-        while (rem > 0L) {
-            val s = input.skip(rem)
-            if (s <= 0L) {
-                if (input.read() == -1) break
-                rem--
-            } else {
-                rem -= s
             }
         }
     }

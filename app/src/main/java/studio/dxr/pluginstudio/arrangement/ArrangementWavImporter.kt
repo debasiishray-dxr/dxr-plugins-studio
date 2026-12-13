@@ -6,20 +6,26 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import studio.dxr.pluginstudio.audio.WavDecoder
+import studio.dxr.pluginstudio.audio.decoder.DxrSharedAudioDecoder
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioFormat
+import studio.dxr.pluginstudio.autotune.decoder.DxrDecodedAudioInfo
+import studio.dxr.pluginstudio.autotune.decoder.DxrPcmAudioDecoder
 import studio.dxr.pluginstudio.model.ArrangementClipImportSpec
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
 
 /**
- * Streaming, header-only WAV inspector and multi-file SAF importer for the Audio Arrangement.
+ * Streaming audio inspector and multi-file SAF importer for the Audio Arrangement.
+ *
+ * Supports WAV (8/16/24/32-bit PCM & 32-bit float), MP3, and FLAC via DXR's single shared
+ * [DxrSharedAudioDecoder] architecture.
  *
  * Guarantees:
  * - Uses Android Storage Access Framework URIs (ACTION_OPEN_DOCUMENT / OpenMultipleDocuments).
  * - Preserves persistable read URI permissions whenever the document provider grants them.
- * - Reads only RIFF/WAVE header & fmt/data chunk metadata — NEVER loads full audio files into RAM.
- * - Handles invalid, non-WAV, unsupported-codec, empty, missing, or inaccessible files gracefully.
+ * - Reads bounded header/stream metadata — NEVER loads full audio files into RAM.
+ * - Handles invalid, unsupported, corrupt, empty, missing, or inaccessible files gracefully.
  */
 object ArrangementWavImporter {
 
@@ -34,65 +40,223 @@ object ArrangementWavImporter {
     )
 
     private val SUPPORTED_BIT_DEPTHS = setOf(8, 16, 24, 32)
+    private const val STREAM_COUNT_CHUNK_FRAMES = 4096
 
     /**
-     * Pure JVM-testable header inspection on any [InputStream].
-     * Parses only RIFF/WAVE header chunks via [WavDecoder.parseMetadata] and validates format support
-     * without reading PCM audio payload bytes into memory.
+     * Pure JVM-testable streaming inspection on any [InputStream] (WAV, MP3, or FLAC).
+     * Preserves the existing method name for full compatibility with existing callers and tests.
      */
     fun inspectWavStream(
         inputStream: InputStream,
         fileName: String,
         uriString: String,
         hasPersistablePermission: Boolean
+    ): InspectionOutcome = inspectAudioStream(
+        inputStream = inputStream,
+        fileName = fileName,
+        uriString = uriString,
+        hasPersistablePermission = hasPersistablePermission
+    )
+
+    /**
+     * Inspects any WAV, MP3, or FLAC [InputStream] through [DxrSharedAudioDecoder] without
+     * loading the audio payload into memory.
+     */
+    fun inspectAudioStream(
+        inputStream: InputStream,
+        fileName: String,
+        uriString: String,
+        hasPersistablePermission: Boolean
     ): InspectionOutcome {
-        val safeName = fileName.trim().ifEmpty { "Imported.wav" }
-        val meta = WavDecoder.parseMetadata(inputStream)
-            ?: return InspectionOutcome.Invalid(
-                fileName = safeName,
-                uriString = uriString,
-                reason = "Not a valid RIFF/WAVE audio file or header is corrupted."
-            )
-
-        if (meta.audioFormat != 1 && meta.audioFormat != 3) {
+        val safeName = fileName.trim().ifEmpty { "Imported_Audio" }
+        val openResult = DxrSharedAudioDecoder.openFromStream(inputStream)
+        val decoder = openResult.getOrElse { err ->
             return InspectionOutcome.Invalid(
                 fileName = safeName,
                 uriString = uriString,
-                reason = "Unsupported compressed WAV codec (format tag ${meta.audioFormat}). Uncompressed PCM/Float WAV required."
+                reason = normalizeFailureReason(err.message)
+            )
+        }
+        return decoder.use { dec ->
+            validateDecoderAndBuildSpec(
+                decoder = dec,
+                fileName = safeName,
+                uriString = uriString,
+                hasPersistablePermission = hasPersistablePermission
+            )
+        }
+    }
+
+    /**
+     * Inspects a local WAV, MP3, or FLAC [File] through [DxrSharedAudioDecoder].
+     */
+    fun inspectFile(
+        file: File,
+        fileName: String = file.name,
+        uriString: String = "file://${file.absolutePath}",
+        hasPersistablePermission: Boolean = true
+    ): InspectionOutcome {
+        val safeName = fileName.trim().ifEmpty { file.name.ifBlank { "Imported_Audio" } }
+        if (!file.exists() || !file.canRead()) {
+            return InspectionOutcome.Invalid(
+                fileName = safeName,
+                uriString = uriString,
+                reason = "Source file was moved, deleted, or cannot be read."
+            )
+        }
+        val openResult = DxrSharedAudioDecoder.openFromFile(file)
+        val decoder = openResult.getOrElse { err ->
+            return InspectionOutcome.Invalid(
+                fileName = safeName,
+                uriString = uriString,
+                reason = normalizeFailureReason(err.message)
+            )
+        }
+        return decoder.use { dec ->
+            validateDecoderAndBuildSpec(
+                decoder = dec,
+                fileName = safeName,
+                uriString = uriString,
+                hasPersistablePermission = hasPersistablePermission
+            )
+        }
+    }
+
+    /**
+     * Inspects an Android SAF `content://` or `file://` URI through [DxrSharedAudioDecoder]
+     * using POSIX FD access when available for accurate MP3/FLAC/WAV duration without temp copies.
+     */
+    fun inspectUri(
+        context: Context,
+        uriString: String,
+        fileName: String,
+        hasPersistablePermission: Boolean
+    ): InspectionOutcome {
+        val safeName = fileName.trim().ifEmpty { "Imported_Audio" }
+        val openResult = DxrSharedAudioDecoder.openFromUri(context, uriString)
+        val decoder = openResult.getOrElse { err ->
+            return InspectionOutcome.Invalid(
+                fileName = safeName,
+                uriString = uriString,
+                reason = when (err) {
+                    is SecurityException -> "Read permission denied or revoked for this file."
+                    is FileNotFoundException -> "Source file was moved or deleted."
+                    else -> normalizeFailureReason(err.message)
+                }
+            )
+        }
+        return decoder.use { dec ->
+            validateDecoderAndBuildSpec(
+                decoder = dec,
+                fileName = safeName,
+                uriString = uriString,
+                hasPersistablePermission = hasPersistablePermission
+            )
+        }
+    }
+
+    private fun validateDecoderAndBuildSpec(
+        decoder: DxrPcmAudioDecoder,
+        fileName: String,
+        uriString: String,
+        hasPersistablePermission: Boolean
+    ): InspectionOutcome {
+        val info: DxrDecodedAudioInfo = decoder.info
+
+        if (info.format == DxrAudioFormat.UNSUPPORTED) {
+            return InspectionOutcome.Invalid(
+                fileName = fileName,
+                uriString = uriString,
+                reason = "Unsupported audio format. Supported formats: WAV, MP3, and FLAC."
             )
         }
 
-        if (meta.bitDepth !in SUPPORTED_BIT_DEPTHS) {
+        if (info.format == DxrAudioFormat.WAV && info.audioFormatTag != 1 && info.audioFormatTag != 3) {
             return InspectionOutcome.Invalid(
-                fileName = safeName,
+                fileName = fileName,
                 uriString = uriString,
-                reason = "Unsupported WAV bit depth (${meta.bitDepth}-bit)."
+                reason = "Unsupported compressed WAV codec (format tag ${info.audioFormatTag}). Uncompressed PCM/Float WAV required."
             )
         }
 
-        if (meta.dataSizeBytes <= 0 || meta.durationMs <= 0L) {
+        if (info.channels !in 1..2) {
             return InspectionOutcome.Invalid(
-                fileName = safeName,
+                fileName = fileName,
                 uriString = uriString,
-                reason = "WAV file contains no audio sample data (0 ms duration)."
+                reason = "Unsupported channel count (${info.channels} ch). Mono and stereo audio are supported."
+            )
+        }
+
+        if (info.sampleRate !in 8_000..192_000) {
+            return InspectionOutcome.Invalid(
+                fileName = fileName,
+                uriString = uriString,
+                reason = "Unsupported sample rate (${info.sampleRate} Hz). Supported range: 8 kHz – 192 kHz."
+            )
+        }
+
+        val normalizedBitDepth = if (info.bitDepth in SUPPORTED_BIT_DEPTHS) info.bitDepth else 16
+        if (info.format == DxrAudioFormat.WAV && info.bitDepth !in SUPPORTED_BIT_DEPTHS) {
+            return InspectionOutcome.Invalid(
+                fileName = fileName,
+                uriString = uriString,
+                reason = "Unsupported WAV bit depth (${info.bitDepth}-bit)."
+            )
+        }
+
+        var totalFrames = info.totalFrames
+        var durationMs = info.durationMs
+
+        // For non-seekable streams (e.g., ByteArrayInputStream MP3 without Xing header),
+        // count decoded frames in bounded chunks so duration is exact without loading PCM into RAM.
+        if (totalFrames <= 0L && info.format != DxrAudioFormat.WAV) {
+            val scratch = FloatArray(STREAM_COUNT_CHUNK_FRAMES * info.channels)
+            var counted = 0L
+            while (true) {
+                val read = decoder.readInterleavedFloats(scratch, STREAM_COUNT_CHUNK_FRAMES)
+                if (read <= 0) break
+                counted += read.toLong()
+            }
+            totalFrames = counted
+            durationMs = if (info.sampleRate > 0) (totalFrames * 1000L) / info.sampleRate.toLong() else 0L
+        }
+
+        if (totalFrames <= 0L || durationMs <= 0L) {
+            return InspectionOutcome.Invalid(
+                fileName = fileName,
+                uriString = uriString,
+                reason = "${info.format.displayLabel} file contains no decodable audio frames (0 ms duration)."
             )
         }
 
         return InspectionOutcome.Valid(
             ArrangementClipImportSpec(
-                name = safeName,
+                name = fileName,
                 sourceUri = uriString,
-                durationMs = meta.durationMs,
-                sampleRate = meta.sampleRate,
-                channels = meta.channels,
-                bitDepth = meta.bitDepth,
+                durationMs = durationMs,
+                sampleRate = info.sampleRate,
+                channels = info.channels,
+                bitDepth = normalizedBitDepth,
                 hasPersistablePermission = hasPersistablePermission
             )
         )
     }
 
+    private fun normalizeFailureReason(rawMessage: String?): String {
+        val msg = rawMessage?.trim().orEmpty()
+        if (msg.isEmpty()) return "Not a valid WAV, MP3, or FLAC audio file or header is corrupted."
+        // Preserve clear 'codec' terminology for compressed WAV rejection
+        if (msg.contains("format tag", ignoreCase = true) ||
+            msg.contains("format=", ignoreCase = true) ||
+            msg.contains("encoding", ignoreCase = true)
+        ) {
+            return if (msg.contains("codec", ignoreCase = true)) msg else "Unsupported WAV codec: $msg"
+        }
+        return msg
+    }
+
     /**
-     * Imports one or multiple SAF document URIs off the main thread.
+     * Imports one or multiple SAF document URIs (WAV, MP3, FLAC) off the main thread.
      * Continues processing all selected URIs even if individual files fail validation or access checks.
      */
     suspend fun importFromUris(
@@ -108,23 +272,12 @@ object ArrangementWavImporter {
             val displayName = queryDisplayName(context, uri)
 
             val outcome = try {
-                val stream = context.contentResolver.openInputStream(uri)
-                if (stream == null) {
-                    InspectionOutcome.Invalid(
-                        fileName = displayName,
-                        uriString = uriStr,
-                        reason = "Unable to open file stream (file missing or inaccessible)."
-                    )
-                } else {
-                    stream.use { input ->
-                        inspectWavStream(
-                            inputStream = input,
-                            fileName = displayName,
-                            uriString = uriStr,
-                            hasPersistablePermission = persisted
-                        )
-                    }
-                }
+                inspectUri(
+                    context = context,
+                    uriString = uriStr,
+                    fileName = displayName,
+                    hasPersistablePermission = persisted
+                )
             } catch (_: SecurityException) {
                 InspectionOutcome.Invalid(
                     fileName = displayName,
@@ -141,7 +294,7 @@ object ArrangementWavImporter {
                 InspectionOutcome.Invalid(
                     fileName = displayName,
                     uriString = uriStr,
-                    reason = err.message?.takeIf { it.isNotBlank() } ?: "Failed to read WAV metadata."
+                    reason = err.message?.takeIf { it.isNotBlank() } ?: "Failed to read audio metadata."
                 )
             }
 
@@ -207,7 +360,7 @@ object ArrangementWavImporter {
             ?.substringAfterLast('/')
             ?.substringAfterLast(':')
             ?.takeIf { it.isNotBlank() }
-            ?: "Imported.wav"
+            ?: "Imported_Audio"
         return try {
             context.contentResolver.query(
                 uri,

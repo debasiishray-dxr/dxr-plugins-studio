@@ -6,6 +6,10 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import studio.dxr.pluginstudio.audio.WavDecoder
 import studio.dxr.pluginstudio.audio.WavMetadata
+import studio.dxr.pluginstudio.audio.decoder.DxrAudioSupportTier
+import studio.dxr.pluginstudio.audio.decoder.DxrSharedAudioDecoder
+import studio.dxr.pluginstudio.autotune.decoder.DxrAudioFormat
+import studio.dxr.pluginstudio.autotune.decoder.DxrDecodedAudioInfo
 import studio.dxr.pluginstudio.model.CompatibilityStatus
 import studio.dxr.pluginstudio.model.PluginFormat
 import studio.dxr.pluginstudio.model.PluginScanResult
@@ -16,12 +20,21 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Static read-only file-import & compatibility scanner using Android Storage Access Framework.
+ * Static read-only file-import & compatibility scanner using Android Storage Access Framework
+ * and DXR's shared audio format classification policy ([DxrSharedAudioDecoder]).
  *
- * Recognizes: .wav, .sf2, .sfz, .dll, .vst3, .so (and .vst3 directory bundles).
+ * Strictly enforces compatibility tiers:
+ * - **SUPPORTED**: Verified `.wav`, `.mp3`, and `.flac` files decoded by DXR's shared streaming decoder.
+ * - **RECOGNIZED**: `.sf2`, `.sfz`, `.ogg`, `.m4a`/`.mp4`/`.aac`, `.aiff`, `.wma`, `.webm`, `.mid`
+ *   (header recognized and cataloged; playback engine NOT integrated — never reported as SUPPORTED).
+ * - **UNSUPPORTED**: Encrypted/DRM files, corrupt/truncated audio, compressed WAV codecs, `.dll`, desktop `.vst3`, Mach-O.
+ * - **NOT_TESTED**: ARM ELF `.so` libraries (never loaded or executed) and unrecognized file extensions.
+ *
  * SECURITY GUARANTEE: Never executes, loads, or invokes imported files or native libraries.
  */
 object PluginScanner {
+
+    private val AUDIO_PROBE_EXTENSIONS = setOf(".wav", ".wave", ".mp3", ".flac")
 
     fun scanUri(
         context: Context,
@@ -30,22 +43,36 @@ object PluginScanner {
     ): Result<PluginScanResult> {
         return runCatching {
             val (displayName, sizeBytes) = queryFileMeta(context, uri)
-            val headerBytes = ByteArray(512)
+            val headerBytes = ByteArray(4096)
             val bytesRead = context.contentResolver.openInputStream(uri)?.use { stream ->
                 readUpTo(stream, headerBytes)
             } ?: error("Cannot open selected file via Storage Access Framework")
+            val headerSlice = headerBytes.copyOf(bytesRead)
 
-            val wavMeta = if (displayName.lowercase().endsWith(".wav")) {
+            val ext = extractExtension(displayName)
+            val headerClass = DxrSharedAudioDecoder.classifyHeader(headerSlice)
+            val shouldInspectAudio = ext in AUDIO_PROBE_EXTENSIONS ||
+                headerClass.tier == DxrAudioSupportTier.SUPPORTED
+
+            val decodedInfo = if (shouldInspectAudio) {
+                DxrSharedAudioDecoder.inspectUri(context, uri.toString()).getOrNull()
+            } else {
+                null
+            }
+            val wavMeta = if (ext == ".wav" || decodedInfo?.format == DxrAudioFormat.WAV) {
                 context.contentResolver.openInputStream(uri)?.use { WavDecoder.parseMetadata(it) }
-            } else null
+            } else {
+                null
+            }
 
             analyzeBytes(
                 displayName = displayName,
                 uriString = uri.toString(),
                 sizeBytes = sizeBytes,
-                header = headerBytes.copyOf(bytesRead),
+                header = headerSlice,
                 wavMeta = wavMeta,
-                hasPersistablePermission = hasPersistablePermission
+                hasPersistablePermission = hasPersistablePermission,
+                decodedInfo = decodedInfo
             )
         }
     }
@@ -116,7 +143,7 @@ object PluginScanner {
                     fileSizeBytes = if (estimatedSize > 0L) estimatedSize else -1L,
                     architecture = "Folder (${childNames.size} entries)",
                     status = CompatibilityStatus.NOT_TESTED,
-                    scanNotes = "Selected directory is not a recognized VST3 bundle. Use Import Files to select .wav, .sf2, .sfz, .dll, .vst3, or .so files directly.",
+                    scanNotes = "Selected directory is not a recognized VST3 bundle. Use Import Files to select .wav, .mp3, .flac, .sf2, .sfz, .dll, .vst3, or .so files directly.",
                     headerSignatureHex = "DIR",
                     hasPersistablePermission = hasPersistablePermission
                 )
@@ -126,19 +153,37 @@ object PluginScanner {
 
     fun scanLocalFile(file: File): Result<PluginScanResult> {
         return runCatching {
-            val headerBytes = ByteArray(512)
+            val headerBytes = ByteArray(4096)
             val bytesRead = FileInputStream(file).use { readUpTo(it, headerBytes) }
-            val wavMeta = if (file.name.lowercase().endsWith(".wav")) {
+            val headerSlice = headerBytes.copyOf(bytesRead)
+
+            val ext = extractExtension(file.name)
+            val headerClass = DxrSharedAudioDecoder.classifyHeader(headerSlice)
+            val shouldInspectAudio = ext in AUDIO_PROBE_EXTENSIONS ||
+                headerClass.tier == DxrAudioSupportTier.SUPPORTED
+
+            val decodedInfo = if (shouldInspectAudio) {
+                DxrSharedAudioDecoder.inspectFile(file).getOrNull()
+            } else {
+                null
+            }
+            val wavMeta = if (ext == ".wav" || decodedInfo?.format == DxrAudioFormat.WAV) {
                 FileInputStream(file).use { WavDecoder.parseMetadata(it) }
-            } else null
+            } else {
+                null
+            }
+
+            val uriStr = runCatching { Uri.fromFile(file).toString() }
+                .getOrElse { "file://${file.absolutePath}" }
 
             analyzeBytes(
                 displayName = file.name,
-                uriString = Uri.fromFile(file).toString(),
+                uriString = uriStr,
                 sizeBytes = file.length(),
-                header = headerBytes.copyOf(bytesRead),
+                header = headerSlice,
                 wavMeta = wavMeta,
-                hasPersistablePermission = true
+                hasPersistablePermission = true,
+                decodedInfo = decodedInfo
             )
         }
     }
@@ -149,7 +194,8 @@ object PluginScanner {
         sizeBytes: Long,
         header: ByteArray,
         wavMeta: WavMetadata?,
-        hasPersistablePermission: Boolean
+        hasPersistablePermission: Boolean,
+        decodedInfo: DxrDecodedAudioInfo? = null
     ): PluginScanResult {
         val ext = extractExtension(displayName)
         val hexSig = header.take(8).joinToString(" ") { String.format("%02X", it) }
@@ -166,45 +212,62 @@ object PluginScanner {
                 (header[0] == 0xCA.toByte() && header[1] == 0xFE.toByte() && header[2] == 0xBA.toByte() && header[3] == 0xBE.toByte())
             )
 
+        // Check decoded audio info first if the shared DXR decoder successfully verified MP3 or FLAC
+        if (decodedInfo != null &&
+            (decodedInfo.format == DxrAudioFormat.MP3 || decodedInfo.format == DxrAudioFormat.FLAC)
+        ) {
+            return buildSupportedCompressedAudioResult(
+                displayName = displayName,
+                uriString = uriString,
+                ext = ext.ifEmpty { ".${decodedInfo.format.extension}" },
+                sizeBytes = sizeBytes,
+                hexSig = hexSig,
+                hasPersistablePermission = hasPersistablePermission,
+                info = decodedInfo
+            )
+        }
+
+        val headerClass = DxrSharedAudioDecoder.classifyHeader(header)
+
         return when {
-            ext == ".wav" -> {
+            ext == ".wav" || ext == ".wave" || (isRiff && riffType == "WAVE") -> {
                 if (isRiff && riffType == "WAVE" && wavMeta != null) {
-                    val chLabel = when (wavMeta.channels) {
-                        1 -> "Mono"
-                        2 -> "Stereo"
-                        else -> "${wavMeta.channels}ch"
-                    }
-                    val isPcm16Supported = wavMeta.audioFormat == 1 &&
-                        wavMeta.bitDepth == 16 &&
+                    val chLabel = channelLabel(wavMeta.channels)
+                    val isSupportedWav = ((wavMeta.audioFormat == 1 && wavMeta.bitDepth in setOf(8, 16, 24, 32)) ||
+                        (wavMeta.audioFormat == 3 && wavMeta.bitDepth == 32)) &&
                         (wavMeta.channels == 1 || wavMeta.channels == 2) &&
-                        wavMeta.sampleRate in 8000..192000
+                        wavMeta.sampleRate in 8000..192000 &&
+                        wavMeta.dataSizeBytes > 0
 
                     when {
-                        isPcm16Supported -> PluginScanResult(
-                            name = displayName,
-                            uriString = uriString,
-                            fileExtension = ext,
-                            format = PluginFormat.WAV,
-                            fileSizeBytes = sizeBytes,
-                            architecture = "PCM WAV (${wavMeta.sampleRate} Hz · 16-bit · $chLabel)",
-                            status = CompatibilityStatus.SUPPORTED,
-                            scanNotes = "Compatible 16-bit PCM WAV verified. Supported by the DXR AudioTrack playback engine and pitched WAV Sampler.",
-                            headerSignatureHex = hexSig,
-                            hasPersistablePermission = hasPersistablePermission,
-                            sampleRate = wavMeta.sampleRate,
-                            channels = wavMeta.channels,
-                            bitDepth = wavMeta.bitDepth,
-                            durationMs = wavMeta.durationMs
-                        )
+                        isSupportedWav -> {
+                            val encLabel = if (wavMeta.audioFormat == 3) "32-bit Float" else "${wavMeta.bitDepth}-bit PCM"
+                            PluginScanResult(
+                                name = displayName,
+                                uriString = uriString,
+                                fileExtension = ext.ifEmpty { ".wav" },
+                                format = PluginFormat.WAV,
+                                fileSizeBytes = sizeBytes,
+                                architecture = "WAV (${wavMeta.sampleRate} Hz · $encLabel · $chLabel)",
+                                status = CompatibilityStatus.SUPPORTED,
+                                scanNotes = "Verified $encLabel WAV supported by DXR's shared streaming decoder (Arrangement, Sampler, Unified Mixer, AutoTune & AudioTrack playback).",
+                                headerSignatureHex = hexSig,
+                                hasPersistablePermission = hasPersistablePermission,
+                                sampleRate = wavMeta.sampleRate,
+                                channels = wavMeta.channels,
+                                bitDepth = wavMeta.bitDepth,
+                                durationMs = wavMeta.durationMs
+                            )
+                        }
                         wavMeta.audioFormat == 1 || wavMeta.audioFormat == 3 -> PluginScanResult(
                             name = displayName,
                             uriString = uriString,
-                            fileExtension = ext,
+                            fileExtension = ext.ifEmpty { ".wav" },
                             format = PluginFormat.WAV,
                             fileSizeBytes = sizeBytes,
                             architecture = "WAV (${wavMeta.sampleRate} Hz · ${wavMeta.bitDepth}-bit · $chLabel)",
                             status = CompatibilityStatus.RECOGNIZED,
-                            scanNotes = "Valid WAV file recognized (${wavMeta.bitDepth}-bit, $chLabel), but the current AudioTrack engine requires 16-bit PCM Mono or Stereo WAV for direct playback.",
+                            scanNotes = "Valid WAV header recognized (${wavMeta.sampleRate} Hz, ${wavMeta.bitDepth}-bit, $chLabel), but outside DXR's supported mono/stereo 8–192 kHz playback profile.",
                             headerSignatureHex = hexSig,
                             hasPersistablePermission = hasPersistablePermission,
                             sampleRate = wavMeta.sampleRate,
@@ -215,12 +278,12 @@ object PluginScanner {
                         else -> PluginScanResult(
                             name = displayName,
                             uriString = uriString,
-                            fileExtension = ext,
+                            fileExtension = ext.ifEmpty { ".wav" },
                             format = PluginFormat.WAV,
                             fileSizeBytes = sizeBytes,
                             architecture = "Compressed WAV (Codec #${wavMeta.audioFormat})",
                             status = CompatibilityStatus.UNSUPPORTED,
-                            scanNotes = "WAV container uses non-PCM compression (format tag ${wavMeta.audioFormat}). Uncompressed 16-bit PCM WAV is required.",
+                            scanNotes = "WAV container uses non-PCM compression (format tag ${wavMeta.audioFormat}). Standard PCM/Float WAV, MP3, or FLAC is required.",
                             headerSignatureHex = hexSig,
                             hasPersistablePermission = hasPersistablePermission
                         )
@@ -229,12 +292,72 @@ object PluginScanner {
                     PluginScanResult(
                         name = displayName,
                         uriString = uriString,
-                        fileExtension = ext,
+                        fileExtension = ext.ifEmpty { ".wav" },
                         format = PluginFormat.WAV,
                         fileSizeBytes = sizeBytes,
-                        architecture = "Invalid or Unreadable WAV Header",
+                        architecture = "Invalid or Corrupted WAV Header",
                         status = CompatibilityStatus.UNSUPPORTED,
-                        scanNotes = "File uses .wav extension, but a valid RIFF/WAVE PCM header could not be parsed. File was not executed.",
+                        scanNotes = "File uses .wav extension, but a valid RIFF/WAVE header could not be parsed. File was not executed.",
+                        headerSignatureHex = hexSig,
+                        hasPersistablePermission = hasPersistablePermission
+                    )
+                }
+            }
+
+            ext == ".mp3" || headerClass.supportedFormat == DxrAudioFormat.MP3 -> {
+                if (headerClass.supportedFormat == DxrAudioFormat.MP3) {
+                    PluginScanResult(
+                        name = displayName,
+                        uriString = uriString,
+                        fileExtension = ext.ifEmpty { ".mp3" },
+                        format = PluginFormat.MP3,
+                        fileSizeBytes = sizeBytes,
+                        architecture = "MP3 (MPEG Layer III Audio)",
+                        status = CompatibilityStatus.SUPPORTED,
+                        scanNotes = "Verified MP3 stream supported by DXR's shared streaming decoder (Arrangement, Sampler, Unified Mixer, AutoTune & AudioTrack playback).",
+                        headerSignatureHex = hexSig,
+                        hasPersistablePermission = hasPersistablePermission
+                    )
+                } else {
+                    PluginScanResult(
+                        name = displayName,
+                        uriString = uriString,
+                        fileExtension = ext.ifEmpty { ".mp3" },
+                        format = PluginFormat.MP3,
+                        fileSizeBytes = sizeBytes,
+                        architecture = "Invalid or Corrupted MP3 Stream",
+                        status = CompatibilityStatus.UNSUPPORTED,
+                        scanNotes = headerClass.reason,
+                        headerSignatureHex = hexSig,
+                        hasPersistablePermission = hasPersistablePermission
+                    )
+                }
+            }
+
+            ext == ".flac" || headerClass.supportedFormat == DxrAudioFormat.FLAC -> {
+                if (headerClass.supportedFormat == DxrAudioFormat.FLAC) {
+                    PluginScanResult(
+                        name = displayName,
+                        uriString = uriString,
+                        fileExtension = ext.ifEmpty { ".flac" },
+                        format = PluginFormat.FLAC,
+                        fileSizeBytes = sizeBytes,
+                        architecture = "FLAC (Lossless Audio)",
+                        status = CompatibilityStatus.SUPPORTED,
+                        scanNotes = "Verified FLAC lossless stream supported by DXR's shared streaming decoder (Arrangement, Sampler, Unified Mixer, AutoTune & AudioTrack playback).",
+                        headerSignatureHex = hexSig,
+                        hasPersistablePermission = hasPersistablePermission
+                    )
+                } else {
+                    PluginScanResult(
+                        name = displayName,
+                        uriString = uriString,
+                        fileExtension = ext.ifEmpty { ".flac" },
+                        format = PluginFormat.FLAC,
+                        fileSizeBytes = sizeBytes,
+                        architecture = "Invalid or Corrupted FLAC Stream",
+                        status = CompatibilityStatus.UNSUPPORTED,
+                        scanNotes = headerClass.reason,
                         headerSignatureHex = hexSig,
                         hasPersistablePermission = hasPersistablePermission
                     )
@@ -281,6 +404,50 @@ object PluginScanner {
                     } else {
                         "File uses .sfz extension without recognizable SFZ opcodes in the opening header. Not executed."
                     },
+                    headerSignatureHex = hexSig,
+                    hasPersistablePermission = hasPersistablePermission
+                )
+            }
+
+            headerClass.tier == DxrAudioSupportTier.RECOGNIZED ||
+                ext in setOf(".ogg", ".opus", ".m4a", ".mp4", ".aac", ".aif", ".aiff", ".wma", ".webm", ".mid", ".midi") -> {
+                val mappedFormat = when {
+                    headerClass.formatCode == "OGG" || ext in setOf(".ogg", ".opus") -> PluginFormat.OGG
+                    headerClass.formatCode == "M4A" || ext in setOf(".m4a", ".mp4", ".aac") -> PluginFormat.M4A
+                    headerClass.formatCode == "AIFF" || ext in setOf(".aif", ".aiff") -> PluginFormat.AIFF
+                    headerClass.formatCode == "WMA" || ext == ".wma" -> PluginFormat.WMA
+                    headerClass.formatCode == "MID" || ext in setOf(".mid", ".midi") -> PluginFormat.MIDI
+                    else -> PluginFormat.OTHER
+                }
+                val isVerifiedHeader = headerClass.tier == DxrAudioSupportTier.RECOGNIZED
+                PluginScanResult(
+                    name = displayName,
+                    uriString = uriString,
+                    fileExtension = ext.ifEmpty { ".${mappedFormat.badge.lowercase()}" },
+                    format = mappedFormat,
+                    fileSizeBytes = sizeBytes,
+                    architecture = if (isVerifiedHeader) headerClass.formatLabel else "${mappedFormat.displayName} (Unverified Header)",
+                    status = if (isVerifiedHeader) CompatibilityStatus.RECOGNIZED else CompatibilityStatus.UNSUPPORTED,
+                    scanNotes = if (isVerifiedHeader) {
+                        headerClass.reason
+                    } else {
+                        "File uses $ext extension, but a valid ${mappedFormat.displayName} header was not detected. Supported playback formats: WAV, MP3, and FLAC."
+                    },
+                    headerSignatureHex = hexSig,
+                    hasPersistablePermission = hasPersistablePermission
+                )
+            }
+
+            headerClass.formatCode == "DRM" -> {
+                PluginScanResult(
+                    name = displayName,
+                    uriString = uriString,
+                    fileExtension = ext.ifEmpty { "(drm)" },
+                    format = PluginFormat.OTHER,
+                    fileSizeBytes = sizeBytes,
+                    architecture = "Encrypted / DRM Protected Audio",
+                    status = CompatibilityStatus.UNSUPPORTED,
+                    scanNotes = headerClass.reason,
                     headerSignatureHex = hexSig,
                     hasPersistablePermission = hasPersistablePermission
                 )
@@ -414,13 +581,72 @@ object PluginScanner {
                     scanNotes = if (isDesktopBinary) {
                         "Desktop binary or plugin format ($ext) cannot run natively on Android. Inspected statically only — never executed."
                     } else {
-                        "Extension \"$ext\" has not been tested in DXR Plugin Studio. Import 16-bit PCM .wav files for active audio playback. Never executed."
+                        "Extension \"$ext\" has not been tested in DXR Plugin Studio. Import .wav, .mp3, or .flac files for active audio playback. Never executed."
                     },
                     headerSignatureHex = hexSig,
                     hasPersistablePermission = hasPersistablePermission
                 )
             }
         }
+    }
+
+    private fun buildSupportedCompressedAudioResult(
+        displayName: String,
+        uriString: String,
+        ext: String,
+        sizeBytes: Long,
+        hexSig: String,
+        hasPersistablePermission: Boolean,
+        info: DxrDecodedAudioInfo
+    ): PluginScanResult {
+        val pluginFormat = when (info.format) {
+            DxrAudioFormat.MP3 -> PluginFormat.MP3
+            DxrAudioFormat.FLAC -> PluginFormat.FLAC
+            else -> PluginFormat.WAV
+        }
+        val chLabel = channelLabel(info.channels)
+        val validProfile = info.channels in 1..2 && info.sampleRate in 8_000..192_000 && info.totalFrames > 0L
+        return if (validProfile) {
+            PluginScanResult(
+                name = displayName,
+                uriString = uriString,
+                fileExtension = ext,
+                format = pluginFormat,
+                fileSizeBytes = sizeBytes,
+                architecture = "${info.encodingLabel} (${info.sampleRate} Hz · $chLabel)",
+                status = CompatibilityStatus.SUPPORTED,
+                scanNotes = "Verified ${info.format.displayLabel} stream (${info.sampleRate} Hz, $chLabel, ${info.bitDepth}-bit) supported by DXR's shared streaming decoder across Arrangement, Sampler, Unified Mixer, AutoTune & AudioTrack playback.",
+                headerSignatureHex = hexSig,
+                hasPersistablePermission = hasPersistablePermission,
+                sampleRate = info.sampleRate,
+                channels = info.channels,
+                bitDepth = info.bitDepth,
+                durationMs = info.durationMs
+            )
+        } else {
+            PluginScanResult(
+                name = displayName,
+                uriString = uriString,
+                fileExtension = ext,
+                format = pluginFormat,
+                fileSizeBytes = sizeBytes,
+                architecture = "${info.encodingLabel} (${info.sampleRate} Hz · $chLabel)",
+                status = CompatibilityStatus.UNSUPPORTED,
+                scanNotes = "${info.format.displayLabel} stream is empty or outside supported mono/stereo 8–192 kHz profile.",
+                headerSignatureHex = hexSig,
+                hasPersistablePermission = hasPersistablePermission,
+                sampleRate = info.sampleRate,
+                channels = info.channels,
+                bitDepth = info.bitDepth,
+                durationMs = info.durationMs
+            )
+        }
+    }
+
+    private fun channelLabel(channels: Int): String = when (channels) {
+        1 -> "Mono"
+        2 -> "Stereo"
+        else -> "${channels}ch"
     }
 
     private data class ElfInfo(val label: String, val isArmAndroidCompatible: Boolean)

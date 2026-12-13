@@ -1,24 +1,28 @@
 package studio.dxr.pluginstudio.arrangement
 
+import android.content.Context
+import studio.dxr.pluginstudio.audio.decoder.DxrSharedAudioDecoder
+import studio.dxr.pluginstudio.autotune.decoder.DxrPcmAudioDecoder
 import studio.dxr.pluginstudio.model.WaveformChannelPeaks
 import studio.dxr.pluginstudio.model.WaveformPeakData
+import java.io.File
 import java.io.InputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
+import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Streaming, constant-memory PCM WAV waveform peak generator.
+ * Streaming, constant-memory waveform peak generator supporting **WAV, MP3, and FLAC**
+ * through DXR's single shared [DxrSharedAudioDecoder] architecture.
  *
- * Reads WAV audio sequentially using a fixed-size ~16 KB read buffer so arbitrarily large files
- * (tens or hundreds of megabytes) are processed without loading full audio payloads into RAM.
- *
- * Supported formats (actually decoded & verified):
- * - Uncompressed PCM (`audioFormat == 1`): 8-bit unsigned, 16-bit signed LE, 24-bit signed LE, 32-bit signed LE
- * - IEEE 754 Float (`audioFormat == 3`): 32-bit float LE
- * - `WAVE_FORMAT_EXTENSIBLE` (`audioFormat == 0xFFFE`) resolving to PCM (1) or IEEE Float (3)
- * - Channels: Mono (1 ch) and Stereo (2 ch, preserving separate Left and Right channel peaks)
+ * Guarantees:
+ * - Reads decoded float PCM sequentially in fixed-size chunks ([CHUNK_FRAMES] = 4096 frames,
+ *   ~32 KB float buffer) so arbitrarily long WAV/MP3/FLAC files never load full PCM into RAM.
+ * - Preserves Mono (1 ch) and Stereo (2 ch, separate Left & Right min/max channel peaks).
+ * - Handles both known-length seekable sources (`totalFrames > 0`) and unknown-length sequential
+ *   streams (`totalFrames <= 0`, e.g., streamed MP3 without Xing header) in strictly bounded O(buckets) RAM
+ *   via hierarchical summary-block compaction.
+ * - Supports cooperative cancellation checked on every chunk read.
  */
 object ArrangementWaveformGenerator {
 
@@ -26,209 +30,22 @@ object ArrangementWaveformGenerator {
     const val MIN_BUCKET_COUNT = 16
     const val MAX_BUCKET_COUNT = 2048
 
-    private const val TARGET_READ_BUFFER_BYTES = 16_384
-    private const val MAX_SUPPORTED_CHANNELS = 2
-
-    private val SUPPORTED_PCM_BIT_DEPTHS = setOf(8, 16, 24, 32)
+    private const val CHUNK_FRAMES = 4096
 
     /**
-     * Pure JVM-testable streaming waveform peak extraction from any RIFF/WAVE [InputStream].
-     *
-     * @param inputStream Open stream positioned at byte 0 of the WAV file.
-     * @param bucketCount Desired number of peak buckets across the clip duration.
-     * @param isCancelled Cooperative cancellation check polled on every ~16 KB chunk read.
+     * Generates waveform peak data from an Android SAF `content://` or local `file://` URI
+     * for WAV, MP3, or FLAC using [DxrSharedAudioDecoder.openFromUri].
      */
-    fun generateFromStream(
-        inputStream: InputStream,
+    fun generateFromUri(
+        context: Context,
+        uriString: String,
         bucketCount: Int = DEFAULT_BUCKET_COUNT,
         isCancelled: () -> Boolean = { false }
     ): Result<WaveformPeakData> {
         return try {
-            val targetBuckets = bucketCount.coerceIn(MIN_BUCKET_COUNT, MAX_BUCKET_COUNT)
-
-            val header = ByteArray(12)
-            if (readFully(inputStream, header) < 12) {
-                return Result.failure(IllegalArgumentException("File is too short to be a valid WAV file."))
-            }
-            val riff = String(header, 0, 4, Charsets.US_ASCII)
-            val wave = String(header, 8, 4, Charsets.US_ASCII)
-            if (riff != "RIFF" || wave != "WAVE") {
-                return Result.failure(IllegalArgumentException("Invalid RIFF/WAVE signature."))
-            }
-
-            var audioFormat = -1
-            var channels = 0
-            var sampleRate = 0
-            var bitDepth = 0
-            var dataSizeBytes = 0L
-            var foundFmt = false
-            var foundData = false
-
-            val chunkHeader = ByteArray(8)
-            while (readFully(inputStream, chunkHeader) == 8) {
-                if (isCancelled()) throw CancellationException("Waveform generation cancelled")
-                val chunkId = String(chunkHeader, 0, 4, Charsets.US_ASCII)
-                val chunkSize = ByteBuffer.wrap(chunkHeader, 4, 4)
-                    .order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
-                val paddedSize = chunkSize + (chunkSize and 1L)
-
-                when (chunkId) {
-                    "fmt " -> {
-                        if (chunkSize < 16L) {
-                            return Result.failure(IllegalArgumentException("Truncated WAV fmt chunk."))
-                        }
-                        val toRead = min(chunkSize, 64L).toInt()
-                        val fmtBytes = ByteArray(toRead)
-                        if (readFully(inputStream, fmtBytes) < 16) {
-                            return Result.failure(IllegalArgumentException("Truncated WAV fmt header."))
-                        }
-                        val bb = ByteBuffer.wrap(fmtBytes).order(ByteOrder.LITTLE_ENDIAN)
-                        var formatTag = bb.short.toInt() and 0xFFFF
-                        channels = bb.short.toInt() and 0xFFFF
-                        sampleRate = bb.int
-                        bb.int // byteRate
-                        bb.short // blockAlign
-                        bitDepth = bb.short.toInt() and 0xFFFF
-                        if (formatTag == 0xFFFE && fmtBytes.size >= 26) {
-                            formatTag = ByteBuffer.wrap(fmtBytes, 24, 2)
-                                .order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
-                        }
-                        audioFormat = formatTag
-                        val remaining = paddedSize - fmtBytes.size.toLong()
-                        if (remaining > 0L) skipFully(inputStream, remaining)
-                        foundFmt = true
-                    }
-                    "data" -> {
-                        if (!foundFmt) {
-                            return Result.failure(
-                                IllegalArgumentException("Unsupported WAV layout (data chunk precedes fmt chunk).")
-                            )
-                        }
-                        dataSizeBytes = chunkSize
-                        foundData = true
-                        break
-                    }
-                    else -> {
-                        if (paddedSize > 0L) skipFully(inputStream, paddedSize)
-                    }
-                }
-            }
-
-            if (!foundFmt || !foundData) {
-                return Result.failure(IllegalArgumentException("Missing fmt or data chunk in WAV file."))
-            }
-            if (channels !in 1..MAX_SUPPORTED_CHANNELS) {
-                return Result.failure(
-                    IllegalArgumentException("Unsupported channel count ($channels ch). Mono and stereo WAV are supported.")
-                )
-            }
-            if (sampleRate !in 4000..384000) {
-                return Result.failure(IllegalArgumentException("Unsupported sample rate ($sampleRate Hz)."))
-            }
-
-            val isSupportedEncoding = when (audioFormat) {
-                1 -> bitDepth in SUPPORTED_PCM_BIT_DEPTHS
-                3 -> bitDepth == 32
-                else -> false
-            }
-            if (!isSupportedEncoding) {
-                return Result.failure(
-                    IllegalArgumentException(
-                        "Unsupported WAV encoding (format=$audioFormat, ${bitDepth}-bit). Supported: PCM 8/16/24/32-bit and IEEE Float 32-bit."
-                    )
-                )
-            }
-
-            val bytesPerSample = bitDepth / 8
-            val bytesPerFrame = bytesPerSample * channels
-            val totalFrames = if (bytesPerFrame > 0) dataSizeBytes / bytesPerFrame.toLong() else 0L
-            if (totalFrames <= 0L) {
-                return Result.failure(IllegalArgumentException("WAV file contains no audio frames."))
-            }
-
-            val effectiveBuckets = min(targetBuckets.toLong(), totalFrames).toInt().coerceAtLeast(1)
-            val leftMins = FloatArray(effectiveBuckets) { Float.POSITIVE_INFINITY }
-            val leftMaxs = FloatArray(effectiveBuckets) { Float.NEGATIVE_INFINITY }
-            val rightMins = if (channels == 2) FloatArray(effectiveBuckets) { Float.POSITIVE_INFINITY } else null
-            val rightMaxs = if (channels == 2) FloatArray(effectiveBuckets) { Float.NEGATIVE_INFINITY } else null
-
-            // Frame-aligned constant-size streaming buffer (~16 KB)
-            val framesPerRead = (TARGET_READ_BUFFER_BYTES / bytesPerFrame).coerceAtLeast(256)
-            val buffer = ByteArray(framesPerRead * bytesPerFrame)
-
-            var remainingDataBytes = dataSizeBytes
-            var frameIndex = 0L
-            var leftoverBytes = 0
-
-            while (remainingDataBytes > 0L && frameIndex < totalFrames) {
-                if (isCancelled()) throw CancellationException("Waveform generation cancelled")
-
-                val spaceAvailable = buffer.size - leftoverBytes
-                val maxToRead = min(spaceAvailable.toLong(), remainingDataBytes).toInt()
-                if (maxToRead <= 0) break
-
-                val bytesRead = inputStream.read(buffer, leftoverBytes, maxToRead)
-                if (bytesRead <= 0) break
-
-                remainingDataBytes -= bytesRead.toLong()
-                val totalBuffered = leftoverBytes + bytesRead
-                val completeFrames = totalBuffered / bytesPerFrame
-                val bytesConsumed = completeFrames * bytesPerFrame
-
-                var byteOffset = 0
-                for (f in 0 until completeFrames) {
-                    if (frameIndex >= totalFrames) break
-                    val bucket = ((frameIndex * effectiveBuckets.toLong()) / totalFrames)
-                        .toInt()
-                        .coerceIn(0, effectiveBuckets - 1)
-
-                    val sampleL = decodeSample(buffer, byteOffset, audioFormat, bitDepth)
-                    byteOffset += bytesPerSample
-                    if (sampleL < leftMins[bucket]) leftMins[bucket] = sampleL
-                    if (sampleL > leftMaxs[bucket]) leftMaxs[bucket] = sampleL
-
-                    if (channels == 2 && rightMins != null && rightMaxs != null) {
-                        val sampleR = decodeSample(buffer, byteOffset, audioFormat, bitDepth)
-                        byteOffset += bytesPerSample
-                        if (sampleR < rightMins[bucket]) rightMins[bucket] = sampleR
-                        if (sampleR > rightMaxs[bucket]) rightMaxs[bucket] = sampleR
-                    }
-                    frameIndex++
-                }
-
-                // Shift any trailing partial frame bytes (< bytesPerFrame) to the start of buffer
-                leftoverBytes = totalBuffered - bytesConsumed
-                if (leftoverBytes > 0) {
-                    System.arraycopy(buffer, bytesConsumed, buffer, 0, leftoverBytes)
-                }
-            }
-
-            if (frameIndex == 0L) {
-                return Result.failure(IllegalArgumentException("WAV data chunk is empty or truncated."))
-            }
-
-            sanitizePeaks(leftMins, leftMaxs)
-            if (rightMins != null && rightMaxs != null) {
-                sanitizePeaks(rightMins, rightMaxs)
-            }
-
-            val durationMs = (totalFrames * 1000L) / sampleRate.toLong()
-            Result.success(
-                WaveformPeakData(
-                    bucketCount = effectiveBuckets,
-                    channelCount = channels,
-                    sampleRate = sampleRate,
-                    bitDepth = bitDepth,
-                    durationMs = durationMs,
-                    totalFrames = totalFrames,
-                    left = WaveformChannelPeaks(leftMins, leftMaxs),
-                    right = if (rightMins != null && rightMaxs != null) {
-                        WaveformChannelPeaks(rightMins, rightMaxs)
-                    } else {
-                        null
-                    }
-                )
-            )
+            val decoder = DxrSharedAudioDecoder.openFromUri(context, uriString)
+                .getOrElse { return Result.failure(it) }
+            decoder.use { generateFromDecoder(it, bucketCount, isCancelled) }
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: Exception) {
@@ -236,47 +53,330 @@ object ArrangementWaveformGenerator {
         }
     }
 
-    private fun decodeSample(
-        buffer: ByteArray,
-        offset: Int,
-        audioFormat: Int,
-        bitDepth: Int
-    ): Float {
-        return when {
-            audioFormat == 3 && bitDepth == 32 -> {
-                val bits = (buffer[offset].toInt() and 0xFF) or
-                    ((buffer[offset + 1].toInt() and 0xFF) shl 8) or
-                    ((buffer[offset + 2].toInt() and 0xFF) shl 16) or
-                    ((buffer[offset + 3].toInt() and 0xFF) shl 24)
-                val value = Float.fromBits(bits)
-                if (value.isFinite()) value.coerceIn(-1f, 1f) else 0f
-            }
-            bitDepth == 8 -> {
-                // RIFF WAV 8-bit PCM is unsigned [0..255] with silence at 128
-                (((buffer[offset].toInt() and 0xFF) - 128) / 128f).coerceIn(-1f, 1f)
-            }
-            bitDepth == 16 -> {
-                val lo = buffer[offset].toInt() and 0xFF
-                val hi = buffer[offset + 1].toInt()
-                val raw = (hi shl 8) or lo
-                (raw / 32768f).coerceIn(-1f, 1f)
-            }
-            bitDepth == 24 -> {
-                val b0 = buffer[offset].toInt() and 0xFF
-                val b1 = buffer[offset + 1].toInt() and 0xFF
-                val b2 = buffer[offset + 2].toInt() // sign-extended
-                val raw = (b2 shl 16) or (b1 shl 8) or b0
-                (raw / 8388608f).coerceIn(-1f, 1f)
-            }
-            bitDepth == 32 -> {
-                val raw = (buffer[offset].toInt() and 0xFF) or
-                    ((buffer[offset + 1].toInt() and 0xFF) shl 8) or
-                    ((buffer[offset + 2].toInt() and 0xFF) shl 16) or
-                    (buffer[offset + 3].toInt() shl 24)
-                (raw.toDouble() / 2147483648.0).toFloat().coerceIn(-1f, 1f)
-            }
-            else -> 0f
+    /**
+     * Generates waveform peak data from any local WAV, MP3, or FLAC [File].
+     */
+    fun generateFromFile(
+        file: File,
+        bucketCount: Int = DEFAULT_BUCKET_COUNT,
+        isCancelled: () -> Boolean = { false }
+    ): Result<WaveformPeakData> {
+        return try {
+            val decoder = DxrSharedAudioDecoder.openFromFile(file)
+                .getOrElse { return Result.failure(it) }
+            decoder.use { generateFromDecoder(it, bucketCount, isCancelled) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            Result.failure(err)
         }
+    }
+
+    /**
+     * Pure JVM-testable streaming waveform peak extraction from any WAV, MP3, or FLAC [InputStream].
+     * Routes directly through [DxrSharedAudioDecoder.openFromStream].
+     */
+    fun generateFromStream(
+        inputStream: InputStream,
+        bucketCount: Int = DEFAULT_BUCKET_COUNT,
+        isCancelled: () -> Boolean = { false }
+    ): Result<WaveformPeakData> {
+        return try {
+            val decoder = DxrSharedAudioDecoder.openFromStream(inputStream)
+                .getOrElse { return Result.failure(it) }
+            decoder.use { generateFromDecoder(it, bucketCount, isCancelled) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            Result.failure(err)
+        }
+    }
+
+    /**
+     * Streaming peak extraction from an already-open [DxrPcmAudioDecoder] (WAV, MP3, or FLAC).
+     * Never allocates memory proportional to file length.
+     */
+    fun generateFromDecoder(
+        decoder: DxrPcmAudioDecoder,
+        bucketCount: Int = DEFAULT_BUCKET_COUNT,
+        isCancelled: () -> Boolean = { false }
+    ): Result<WaveformPeakData> {
+        return try {
+            val targetBuckets = bucketCount.coerceIn(MIN_BUCKET_COUNT, MAX_BUCKET_COUNT)
+            val info = decoder.info
+            val channels = info.channels
+            val sampleRate = info.sampleRate
+            val bitDepth = info.bitDepth.coerceAtLeast(8)
+
+            if (channels !in 1..2) {
+                return Result.failure(
+                    IllegalArgumentException("Unsupported channel count ($channels ch). Mono and stereo audio are supported.")
+                )
+            }
+            if (sampleRate !in 4_000..384_000) {
+                return Result.failure(IllegalArgumentException("Unsupported sample rate ($sampleRate Hz)."))
+            }
+
+            if (isCancelled()) throw CancellationException("Waveform generation cancelled")
+
+            val interleavedBuf = FloatArray(CHUNK_FRAMES * channels)
+
+            return if (info.totalFrames > 0L) {
+                generateKnownLength(
+                    decoder = decoder,
+                    interleavedBuf = interleavedBuf,
+                    totalFrames = info.totalFrames,
+                    targetBuckets = targetBuckets,
+                    channels = channels,
+                    sampleRate = sampleRate,
+                    bitDepth = bitDepth,
+                    isCancelled = isCancelled
+                )
+            } else {
+                generateStreamingUnknownLength(
+                    decoder = decoder,
+                    interleavedBuf = interleavedBuf,
+                    targetBuckets = targetBuckets,
+                    channels = channels,
+                    sampleRate = sampleRate,
+                    bitDepth = bitDepth,
+                    isCancelled = isCancelled
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            Result.failure(err)
+        }
+    }
+
+    private fun generateKnownLength(
+        decoder: DxrPcmAudioDecoder,
+        interleavedBuf: FloatArray,
+        totalFrames: Long,
+        targetBuckets: Int,
+        channels: Int,
+        sampleRate: Int,
+        bitDepth: Int,
+        isCancelled: () -> Boolean
+    ): Result<WaveformPeakData> {
+        val effectiveBuckets = min(targetBuckets.toLong(), totalFrames).toInt().coerceAtLeast(1)
+        val leftMins = FloatArray(effectiveBuckets) { Float.POSITIVE_INFINITY }
+        val leftMaxs = FloatArray(effectiveBuckets) { Float.NEGATIVE_INFINITY }
+        val rightMins = if (channels == 2) FloatArray(effectiveBuckets) { Float.POSITIVE_INFINITY } else null
+        val rightMaxs = if (channels == 2) FloatArray(effectiveBuckets) { Float.NEGATIVE_INFINITY } else null
+
+        var frameIndex = 0L
+        while (true) {
+            if (isCancelled()) throw CancellationException("Waveform generation cancelled")
+            val readFrames = decoder.readInterleavedFloats(interleavedBuf, CHUNK_FRAMES)
+            if (readFrames <= 0) break
+
+            if (channels == 1) {
+                for (f in 0 until readFrames) {
+                    val bucket = ((frameIndex * effectiveBuckets.toLong()) / totalFrames)
+                        .toInt()
+                        .coerceIn(0, effectiveBuckets - 1)
+                    val s = interleavedBuf[f].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    if (s < leftMins[bucket]) leftMins[bucket] = s
+                    if (s > leftMaxs[bucket]) leftMaxs[bucket] = s
+                    frameIndex++
+                }
+            } else {
+                val rMins = rightMins!!
+                val rMaxs = rightMaxs!!
+                for (f in 0 until readFrames) {
+                    val bucket = ((frameIndex * effectiveBuckets.toLong()) / totalFrames)
+                        .toInt()
+                        .coerceIn(0, effectiveBuckets - 1)
+                    val base = f * 2
+                    val sL = interleavedBuf[base].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    val sR = interleavedBuf[base + 1].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    if (sL < leftMins[bucket]) leftMins[bucket] = sL
+                    if (sL > leftMaxs[bucket]) leftMaxs[bucket] = sL
+                    if (sR < rMins[bucket]) rMins[bucket] = sR
+                    if (sR > rMaxs[bucket]) rMaxs[bucket] = sR
+                    frameIndex++
+                }
+            }
+        }
+
+        if (frameIndex <= 0L) {
+            return Result.failure(IllegalArgumentException("Audio stream contains no decodable frames."))
+        }
+
+        sanitizePeaks(leftMins, leftMaxs)
+        if (rightMins != null && rightMaxs != null) {
+            sanitizePeaks(rightMins, rightMaxs)
+        }
+
+        val reportedFrames = max(totalFrames, frameIndex)
+        val durationMs = (reportedFrames * 1000L) / sampleRate.toLong()
+        return Result.success(
+            WaveformPeakData(
+                bucketCount = effectiveBuckets,
+                channelCount = channels,
+                sampleRate = sampleRate,
+                bitDepth = bitDepth,
+                durationMs = durationMs,
+                totalFrames = reportedFrames,
+                left = WaveformChannelPeaks(leftMins, leftMaxs),
+                right = if (rightMins != null && rightMaxs != null) {
+                    WaveformChannelPeaks(rightMins, rightMaxs)
+                } else {
+                    null
+                }
+            )
+        )
+    }
+
+    /**
+     * Bounded-memory hierarchical peak accumulator for sequential streams whose exact total frame
+     * count is unknown upfront (e.g., non-seekable MP3 `InputStream`).
+     *
+     * Stores at most `capacity = targetBuckets * 4` summary blocks (~64 KB max) and merges adjacent
+     * pairs in-place whenever full, guaranteeing O(targetBuckets) memory regardless of file length.
+     */
+    private fun generateStreamingUnknownLength(
+        decoder: DxrPcmAudioDecoder,
+        interleavedBuf: FloatArray,
+        targetBuckets: Int,
+        channels: Int,
+        sampleRate: Int,
+        bitDepth: Int,
+        isCancelled: () -> Boolean
+    ): Result<WaveformPeakData> {
+        val capacity = (targetBuckets * 4).coerceAtLeast(64)
+        val blkLMin = FloatArray(capacity)
+        val blkLMax = FloatArray(capacity)
+        val blkRMin = if (channels == 2) FloatArray(capacity) else null
+        val blkRMax = if (channels == 2) FloatArray(capacity) else null
+
+        var blockCount = 0
+        var framesPerBlock = 1L
+        var curBlockFrames = 0L
+        var curLMin = Float.POSITIVE_INFINITY
+        var curLMax = Float.NEGATIVE_INFINITY
+        var curRMin = Float.POSITIVE_INFINITY
+        var curRMax = Float.NEGATIVE_INFINITY
+        var totalFrames = 0L
+
+        fun compactBlocks() {
+            val newCount = blockCount / 2
+            for (i in 0 until newCount) {
+                val a = i * 2
+                val b = a + 1
+                blkLMin[i] = min(blkLMin[a], blkLMin[b])
+                blkLMax[i] = max(blkLMax[a], blkLMax[b])
+                if (blkRMin != null && blkRMax != null) {
+                    blkRMin[i] = min(blkRMin[a], blkRMin[b])
+                    blkRMax[i] = max(blkRMax[a], blkRMax[b])
+                }
+            }
+            if (blockCount % 2 == 1) {
+                val last = blockCount - 1
+                blkLMin[newCount] = blkLMin[last]
+                blkLMax[newCount] = blkLMax[last]
+                if (blkRMin != null && blkRMax != null) {
+                    blkRMin[newCount] = blkRMin[last]
+                    blkRMax[newCount] = blkRMax[last]
+                }
+                blockCount = newCount + 1
+            } else {
+                blockCount = newCount
+            }
+            framesPerBlock *= 2L
+        }
+
+        fun commitCurrentBlock() {
+            if (curBlockFrames <= 0L) return
+            if (blockCount >= capacity) compactBlocks()
+            blkLMin[blockCount] = curLMin
+            blkLMax[blockCount] = curLMax
+            if (blkRMin != null && blkRMax != null) {
+                blkRMin[blockCount] = curRMin
+                blkRMax[blockCount] = curRMax
+            }
+            blockCount++
+            curBlockFrames = 0L
+            curLMin = Float.POSITIVE_INFINITY
+            curLMax = Float.NEGATIVE_INFINITY
+            curRMin = Float.POSITIVE_INFINITY
+            curRMax = Float.NEGATIVE_INFINITY
+        }
+
+        while (true) {
+            if (isCancelled()) throw CancellationException("Waveform generation cancelled")
+            val readFrames = decoder.readInterleavedFloats(interleavedBuf, CHUNK_FRAMES)
+            if (readFrames <= 0) break
+
+            for (f in 0 until readFrames) {
+                if (channels == 1) {
+                    val s = interleavedBuf[f].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    if (s < curLMin) curLMin = s
+                    if (s > curLMax) curLMax = s
+                } else {
+                    val base = f * 2
+                    val sL = interleavedBuf[base].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    val sR = interleavedBuf[base + 1].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    if (sL < curLMin) curLMin = sL
+                    if (sL > curLMax) curLMax = sL
+                    if (sR < curRMin) curRMin = sR
+                    if (sR > curRMax) curRMax = sR
+                }
+                curBlockFrames++
+                totalFrames++
+                if (curBlockFrames >= framesPerBlock) {
+                    commitCurrentBlock()
+                }
+            }
+        }
+        commitCurrentBlock()
+
+        if (totalFrames <= 0L || blockCount <= 0) {
+            return Result.failure(IllegalArgumentException("Audio stream contains no decodable frames."))
+        }
+
+        val effectiveBuckets = min(targetBuckets, blockCount).coerceAtLeast(1)
+        val leftMins = FloatArray(effectiveBuckets) { Float.POSITIVE_INFINITY }
+        val leftMaxs = FloatArray(effectiveBuckets) { Float.NEGATIVE_INFINITY }
+        val rightMins = if (channels == 2) FloatArray(effectiveBuckets) { Float.POSITIVE_INFINITY } else null
+        val rightMaxs = if (channels == 2) FloatArray(effectiveBuckets) { Float.NEGATIVE_INFINITY } else null
+
+        for (i in 0 until blockCount) {
+            val bucket = ((i.toLong() * effectiveBuckets.toLong()) / blockCount.toLong())
+                .toInt()
+                .coerceIn(0, effectiveBuckets - 1)
+            if (blkLMin[i] < leftMins[bucket]) leftMins[bucket] = blkLMin[i]
+            if (blkLMax[i] > leftMaxs[bucket]) leftMaxs[bucket] = blkLMax[i]
+            if (blkRMin != null && blkRMax != null && rightMins != null && rightMaxs != null) {
+                if (blkRMin[i] < rightMins[bucket]) rightMins[bucket] = blkRMin[i]
+                if (blkRMax[i] > rightMaxs[bucket]) rightMaxs[bucket] = blkRMax[i]
+            }
+        }
+
+        sanitizePeaks(leftMins, leftMaxs)
+        if (rightMins != null && rightMaxs != null) {
+            sanitizePeaks(rightMins, rightMaxs)
+        }
+
+        val durationMs = (totalFrames * 1000L) / sampleRate.toLong()
+        return Result.success(
+            WaveformPeakData(
+                bucketCount = effectiveBuckets,
+                channelCount = channels,
+                sampleRate = sampleRate,
+                bitDepth = bitDepth,
+                durationMs = durationMs,
+                totalFrames = totalFrames,
+                left = WaveformChannelPeaks(leftMins, leftMaxs),
+                right = if (rightMins != null && rightMaxs != null) {
+                    WaveformChannelPeaks(rightMins, rightMaxs)
+                } else {
+                    null
+                }
+            )
+        )
     }
 
     private fun sanitizePeaks(mins: FloatArray, maxs: FloatArray) {
@@ -287,29 +387,6 @@ object ArrangementWaveformGenerator {
             } else {
                 mins[i] = mins[i].coerceIn(-1f, 1f)
                 maxs[i] = maxs[i].coerceIn(-1f, 1f)
-            }
-        }
-    }
-
-    private fun readFully(input: InputStream, buffer: ByteArray): Int {
-        var total = 0
-        while (total < buffer.size) {
-            val read = input.read(buffer, total, buffer.size - total)
-            if (read == -1) break
-            total += read
-        }
-        return total
-    }
-
-    private fun skipFully(input: InputStream, bytes: Long) {
-        var remaining = bytes
-        while (remaining > 0L) {
-            val skipped = input.skip(remaining)
-            if (skipped <= 0L) {
-                if (input.read() == -1) break
-                remaining -= 1L
-            } else {
-                remaining -= skipped
             }
         }
     }

@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import studio.dxr.pluginstudio.audio.decoder.DxrSharedAudioDecoder
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -626,7 +627,9 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onSeekWavTo = { viewModel.seekWavTo(it) },
                             onWavVolumeChange = { viewModel.setWavPlayerVolume(it) },
                             onLoadWavSampler = { viewModel.loadWavIntoSampler(it, switchToSampler = true) },
-                            onImportWavClick = { pluginSafLauncher.launch(arrayOf("audio/wav", "audio/x-wav", "*/*")) },
+                            onImportWavClick = {
+                                pluginSafLauncher.launch(DxrSharedAudioDecoder.SAF_AUDIO_MIME_TYPES + "*/*")
+                            },
                             onNoteOn = { note, vel -> viewModel.triggerNoteOn(note, vel, allowMidiRecord = false) },
                             onNoteOff = { note -> viewModel.triggerNoteOff(note) },
                             onOctaveShift = { viewModel.shiftKeyboardOctave(it) },
@@ -699,7 +702,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onSeekToMs = { viewModel.seekGlobalTransportToMs(it) },
                             onImportWavsClick = {
                                 arrangementWavImportLauncher.launch(
-                                    arrayOf("audio/wav", "audio/x-wav", "audio/*", "*/*")
+                                    DxrSharedAudioDecoder.SAF_AUDIO_MIME_TYPES + "*/*"
                                 )
                             },
                             onAddTrack = { viewModel.addArrangementTrack() },
@@ -732,7 +735,7 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onRelinkClip = { clipId ->
                                 pendingRelinkClipId = clipId
                                 relinkWavLauncher.launch(
-                                    arrayOf("audio/wav", "audio/x-wav", "audio/*", "*/*")
+                                    DxrSharedAudioDecoder.SAF_AUDIO_MIME_TYPES + "*/*"
                                 )
                             },
                             onOpenScreenMode = { showScreenModeDialog = true }

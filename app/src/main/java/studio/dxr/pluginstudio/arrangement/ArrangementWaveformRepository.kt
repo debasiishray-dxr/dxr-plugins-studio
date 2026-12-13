@@ -95,29 +95,24 @@ class ArrangementWaveformRepository(
 
         val ctx = currentCoroutineContext()
         try {
-            val stream = openSourceStream(sourceUri)
-                ?: return@withContext Result.failure(
-                    FileNotFoundException("Unable to open audio source for waveform decoding.")
-                )
-            stream.use { input ->
-                val result = ArrangementWaveformGenerator.generateFromStream(
-                    inputStream = input,
-                    bucketCount = bucketCount,
-                    isCancelled = { !ctx.isActive }
-                )
-                result.onSuccess { peaks ->
-                    cache.put(cacheKey, peaks)
-                }
-                result
+            val result = ArrangementWaveformGenerator.generateFromUri(
+                context = context,
+                uriString = sourceUri,
+                bucketCount = bucketCount,
+                isCancelled = { !ctx.isActive }
+            )
+            result.onSuccess { peaks ->
+                cache.put(cacheKey, peaks)
             }
+            result
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: SecurityException) {
             cache.invalidateUri(sourceUri)
-            Result.failure(SecurityException("Read permission denied or revoked for this WAV file."))
+            Result.failure(SecurityException("Read permission denied or revoked for this audio file."))
         } catch (_: FileNotFoundException) {
             cache.invalidateUri(sourceUri)
-            Result.failure(FileNotFoundException("Source WAV file was moved or deleted."))
+            Result.failure(FileNotFoundException("Source audio file was moved or deleted."))
         } catch (err: Exception) {
             Result.failure(err)
         }
@@ -125,17 +120,6 @@ class ArrangementWaveformRepository(
 
     fun invalidate(sourceUri: String) {
         cache.invalidateUri(sourceUri)
-    }
-
-    private fun openSourceStream(sourceUri: String): InputStream? {
-        return if (sourceUri.startsWith("file://")) {
-            val path = Uri.parse(sourceUri).path ?: return null
-            val file = File(path)
-            if (!file.exists() || !file.canRead()) return null
-            FileInputStream(file)
-        } else {
-            context.contentResolver.openInputStream(Uri.parse(sourceUri))
-        }
     }
 
     private fun querySourceFingerprint(sourceUri: String): SourceFingerprint {

@@ -237,7 +237,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     AutoTuneQuickPickFile(
                         sourceUri = wav.uriString,
                         displayName = wav.name,
-                        originLabel = if (wav.isBundled) "Factory WAV" else "Library WAV",
+                        originLabel = if (wav.isBundled) "Factory ${wav.formatName}" else "Library ${wav.formatName}",
                         durationMs = wav.durationMs,
                         sampleRate = wav.sampleRate,
                         channels = wav.channels,
@@ -824,8 +824,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun setWavPlayerVolume(volume: Float) = wavPlayer.setVolume(volume)
 
     fun loadWavIntoSampler(plugin: PluginEntity, switchToSampler: Boolean = true, announce: Boolean = true) {
-        if (plugin.formatName != "WAV" || plugin.statusName != "SUPPORTED") {
-            postStatus("Select a supported 16-bit PCM WAV file to load into DXR WAV Sampler.")
+        val playableFormats = setOf("WAV", "MP3", "FLAC")
+        if (plugin.formatName !in playableFormats || plugin.statusName != "SUPPORTED") {
+            postStatus("Select a supported WAV, MP3, or FLAC audio file to load into DXR Sampler.")
             return
         }
         viewModelScope.launch {
@@ -847,7 +848,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             selectedInstrument = samplerSpec,
                             loadedSampleUri = plugin.uriString,
                             loadedSampleName = plugin.name,
-                            activePresetName = "WAV: ${plugin.name}",
+                            activePresetName = "${decoded.formatName}: ${plugin.name}",
                             activePresetId = null,
                             isPresetModified = false,
                             loadStatus = InstrumentLoadStatus.READY,
@@ -867,17 +868,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     preferences.recordRecentInstrument(samplerSpec.id)
                 }
                 if (announce) {
-                    postStatus("Loaded ${plugin.name} into DXR WAV Sampler (Root C4)")
+                    val capNote = if (decoded.wasTruncatedByMemoryCap) " (capped to 12s)" else ""
+                    postStatus("Loaded ${plugin.name} (${decoded.formatName}) into DXR Sampler$capNote")
                 }
             }.onFailure { err ->
                 _instrumentState.update {
                     it.copy(
                         loadStatus = InstrumentLoadStatus.ERROR,
-                        loadStatusDetail = err.message ?: "WAV decode failed"
+                        loadStatusDetail = err.message ?: "Audio decode failed"
                     )
                 }
                 if (announce) {
-                    postStatus("Could not load WAV: ${err.message ?: "Decode error"}")
+                    postStatus("Could not load sample: ${err.message ?: "Decode error"}")
                 }
             }
         }
@@ -1452,7 +1454,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     } else {
                         ArrangementImportFeedback(
-                            title = "Imported $okCount WAV clips",
+                            title = "Imported $okCount audio clips",
                             detail = "Placed across tracks starting at ${ArrangementTimelineMath.formatBarBeat(first.startBeat)}."
                         )
                     }
@@ -1464,7 +1466,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     val detail = "Skipped ${firstFail.fileName}: ${firstFail.reason}" +
                         if (failCount > 1) " (+${failCount - 1} more)" else ""
                     val feedback = ArrangementImportFeedback(
-                        title = "Imported $okCount of ${okCount + failCount} WAV files ($failCount skipped)",
+                        title = "Imported $okCount of ${okCount + failCount} audio files ($failCount skipped)",
                         detail = detail,
                         isWarning = true
                     )
@@ -1476,7 +1478,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     val detail = "${firstFail.fileName}: ${firstFail.reason}" +
                         if (failCount > 1) " (+${failCount - 1} more)" else ""
                     val feedback = ArrangementImportFeedback(
-                        title = if (failCount == 1) "Could not import WAV file" else "Could not import $failCount files",
+                        title = if (failCount == 1) "Could not import audio file" else "Could not import $failCount files",
                         detail = detail,
                         isError = true
                     )
@@ -1494,7 +1496,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (!accessible) {
                 val feedback = ArrangementImportFeedback(
-                    title = "Source WAV unavailable",
+                    title = "Source audio unavailable",
                     detail = "\"${wav.name}\" could not be opened. The file may have been moved, deleted, or had its permission revoked.",
                     isError = true
                 )
@@ -1645,7 +1647,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 result.onSuccess { peaks ->
                     arrangementController.setWaveformState(uri, ClipWaveformState.Ready(peaks))
                 }.onFailure { err ->
-                    val reason = err.message?.takeIf { it.isNotBlank() } ?: "Unable to decode WAV waveform"
+                    val reason = err.message?.takeIf { it.isNotBlank() } ?: "Unable to decode audio waveform"
                     arrangementController.setWaveformState(uri, ClipWaveformState.Error(reason))
                 }
             } catch (ce: CancellationException) {

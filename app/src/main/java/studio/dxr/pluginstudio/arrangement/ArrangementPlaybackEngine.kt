@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import studio.dxr.pluginstudio.audio.PcmAudioSource
 import studio.dxr.pluginstudio.audio.UnifiedAudioMixer
+import studio.dxr.pluginstudio.audio.decoder.DxrAudioDecoderOpener
 import studio.dxr.pluginstudio.model.ArrangementState
 import java.io.File
 import java.io.FileInputStream
@@ -39,9 +40,7 @@ class ArrangementPlaybackEngine(
 
     private val appContext = context.applicationContext
 
-    private val streamOpener = ClipStreamOpener { uriString ->
-        openAudioInputStream(uriString)
-    }
+    private val decoderOpener = DxrAudioDecoderOpener.forAndroidContext(appContext)
 
     @Volatile
     var outputSampleRate: Int = initialSampleRate.coerceIn(8_000, 192_000)
@@ -49,7 +48,7 @@ class ArrangementPlaybackEngine(
 
     @Volatile
     private var mixKernel = ArrangementMixKernel(
-        streamOpener = streamOpener,
+        decoderOpener = decoderOpener,
         outputSampleRate = outputSampleRate,
         maxBlockSizeFrames = UnifiedAudioMixer.DEFAULT_MAX_BLOCK_FRAMES
     )
@@ -184,7 +183,7 @@ class ArrangementPlaybackEngine(
             outputSampleRate = safeRate
             mixKernel.closeAllStreams()
             mixKernel = ArrangementMixKernel(
-                streamOpener = streamOpener,
+                decoderOpener = decoderOpener,
                 outputSampleRate = safeRate,
                 maxBlockSizeFrames = UnifiedAudioMixer.DEFAULT_MAX_BLOCK_FRAMES
             )
