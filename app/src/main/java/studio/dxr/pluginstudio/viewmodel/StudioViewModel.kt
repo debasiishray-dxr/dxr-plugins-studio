@@ -2185,6 +2185,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         autoTuneFileController.seekPreviewTo(positionMs)
     }
 
+    // ---- DXR Custom AutoTune (Stage 3) Offline Pitch Correction, A-B Preview & SAF Export ----
+
+    fun processAutoTuneFileCorrection() {
+        autoTuneTunerController.stopTuner()
+        autoTuneFileController.processPitchCorrection()
+    }
+
+    fun cancelAutoTuneFileCorrection() {
+        autoTuneFileController.cancelPitchCorrection()
+    }
+
+    fun selectAutoTunePreviewSource(source: studio.dxr.pluginstudio.autotune.AutoTunePreviewSource) {
+        autoTuneTunerController.stopTuner()
+        autoTuneFileController.selectPreviewSource(source)
+    }
+
+    fun suggestedAutoTuneExportFileName(): String {
+        return autoTuneFileController.suggestedCorrectedExportFileName()
+    }
+
+    fun exportAutoTuneCorrectedWavToSaf(destinationUri: Uri) {
+        autoTuneFileController.exportCorrectedWavToSafUri(destinationUri) { result ->
+            result.fold(
+                onSuccess = { msg -> postStatus(msg) },
+                onFailure = { err -> postStatus(err.message ?: "Failed to export corrected WAV.") }
+            )
+        }
+    }
+
     // ---- DXR Custom AutoTune (Stage 2) Key, Scale & Quantization Controls ----
 
     private fun applyAutoTuneQuantizerConfig(

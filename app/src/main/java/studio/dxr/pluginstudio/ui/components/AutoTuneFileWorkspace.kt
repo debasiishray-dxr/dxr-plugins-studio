@@ -25,7 +25,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
@@ -67,8 +69,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import studio.dxr.pluginstudio.autotune.AudioFilePitchAnalysis
+import studio.dxr.pluginstudio.autotune.AutoTuneCorrectionStatus
+import studio.dxr.pluginstudio.autotune.AutoTuneExportStatus
 import studio.dxr.pluginstudio.autotune.AutoTuneFileAnalysisStatus
 import studio.dxr.pluginstudio.autotune.AutoTuneFileUiState
+import studio.dxr.pluginstudio.autotune.AutoTunePreviewSource
 import studio.dxr.pluginstudio.autotune.AutoTuneQuickPickFile
 import studio.dxr.pluginstudio.autotune.DetectedNoteSegment
 import studio.dxr.pluginstudio.autotune.PitchDetectionResult
@@ -114,6 +119,10 @@ fun AutoTuneFileWorkspaceSection(
     onTogglePlayPause: () -> Unit,
     onStopPlayback: () -> Unit,
     onSeekToMs: (Long) -> Unit,
+    onSelectPreviewSource: (AutoTunePreviewSource) -> Unit = {},
+    onProcessPitchCorrectionClick: () -> Unit = {},
+    onCancelPitchCorrectionClick: () -> Unit = {},
+    onExportCorrectedWavClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val screenConfig = LocalStudioScreenConfig.current
@@ -515,11 +524,98 @@ fun AutoTuneFileWorkspaceSection(
                         .testTag("autotune_file_seek_slider")
                 )
 
+                // Stage 3 A-B Original vs Corrected Audition Switcher
+                val hasCorrectedReady = state.correctionResult != null &&
+                    state.correctionStatus != AutoTuneCorrectionStatus.PROCESSING
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("autotune_ab_switcher_row"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val isOrig = state.previewSource == AutoTunePreviewSource.ORIGINAL
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelectPreviewSource(AutoTunePreviewSource.ORIGINAL) }
+                            .testTag("autotune_ab_original_button"),
+                        color = if (isOrig) ElectricBlueContainer else StudioNavyDeep,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.2.dp,
+                            if (isOrig) ElectricBlueBright else StudioBorderSubtle
+                        )
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                            Text(
+                                text = "A · Original (${analysis.sourceFormat.displayLabel})",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = if (isOrig) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (isOrig) Color.White else StudioTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    val isCorr = state.previewSource == AutoTunePreviewSource.CORRECTED
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = hasCorrectedReady) {
+                                onSelectPreviewSource(AutoTunePreviewSource.CORRECTED)
+                            }
+                            .testTag("autotune_ab_corrected_button"),
+                        color = when {
+                            isCorr && hasCorrectedReady -> StatusSupportedBg
+                            else -> StudioNavyDeep
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.2.dp,
+                            when {
+                                isCorr && hasCorrectedReady -> StatusSupported
+                                hasCorrectedReady -> StatusSupported.copy(alpha = 0.45f)
+                                else -> StudioBorderSubtle.copy(alpha = 0.5f)
+                            }
+                        )
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                            Text(
+                                text = if (hasCorrectedReady) "B · Corrected (WAV)" else "B · Corrected (Render First)",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = if (isCorr) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = when {
+                                    isCorr && hasCorrectedReady -> StatusSupported
+                                    hasCorrectedReady -> Color.White
+                                    else -> StudioTextMuted
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val playLabelPrefix = if (state.previewSource == AutoTunePreviewSource.CORRECTED) {
+                        "Corrected"
+                    } else {
+                        "Original"
+                    }
                     Button(
                         onClick = onTogglePlayPause,
                         modifier = Modifier
@@ -527,7 +623,11 @@ fun AutoTuneFileWorkspaceSection(
                             .heightIn(min = 48.dp)
                             .testTag("autotune_file_play_pause_button"),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (state.isPreviewPlaying) VividViolet else ElectricBlue
+                            containerColor = when {
+                                state.isPreviewPlaying -> VividViolet
+                                state.previewSource == AutoTunePreviewSource.CORRECTED -> StatusSupported.copy(alpha = 0.85f)
+                                else -> ElectricBlue
+                            }
                         )
                     ) {
                         Icon(
@@ -538,11 +638,12 @@ fun AutoTuneFileWorkspaceSection(
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = when {
-                                state.isPreviewPlaying -> "Pause Preview"
-                                state.isPreviewPaused -> "Resume Preview"
-                                else -> "Play Preview"
+                                state.isPreviewPlaying -> "Pause $playLabelPrefix"
+                                state.isPreviewPaused -> "Resume $playLabelPrefix"
+                                else -> "Play $playLabelPrefix"
                             },
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
@@ -578,7 +679,7 @@ fun AutoTuneFileWorkspaceSection(
                 }
             }
 
-            // 4. Playhead Pitch Readout + Stage 2 Export Preparation (2-column in landscape/wide, stacked in portrait)
+            // 4. Playhead Pitch Readout + Stage 3 Native Pitch Correction & Export Panel
             if (screenConfig.useMultiPanelLayout) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -588,11 +689,15 @@ fun AutoTuneFileWorkspaceSection(
                         point = activePoint,
                         segment = activeSegment,
                         analysis = analysis,
-                        modifier = Modifier.weight(1.1f)
+                        modifier = Modifier.weight(1.05f)
                     )
-                    Stage2PreparationPanel(
+                    Stage3PitchCorrectionPanel(
+                        state = state,
                         analysis = analysis,
-                        modifier = Modifier.weight(1f)
+                        onProcessClick = onProcessPitchCorrectionClick,
+                        onCancelClick = onCancelPitchCorrectionClick,
+                        onExportWavClick = onExportCorrectedWavClick,
+                        modifier = Modifier.weight(1.1f)
                     )
                 }
             } else {
@@ -602,8 +707,12 @@ fun AutoTuneFileWorkspaceSection(
                     analysis = analysis,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Stage2PreparationPanel(
+                Stage3PitchCorrectionPanel(
+                    state = state,
                     analysis = analysis,
+                    onProcessClick = onProcessPitchCorrectionClick,
+                    onCancelClick = onCancelPitchCorrectionClick,
+                    onExportWavClick = onExportCorrectedWavClick,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -1133,13 +1242,30 @@ private fun PlayheadPitchReadoutPanel(
 }
 
 @Composable
-private fun Stage2PreparationPanel(
+private fun Stage3PitchCorrectionPanel(
+    state: AutoTuneFileUiState,
     analysis: AudioFilePitchAnalysis,
+    onProcessClick: () -> Unit,
+    onCancelClick: () -> Unit,
+    onExportWavClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val prep = analysis.exportPreparation
+    val isProcessing = state.correctionStatus == AutoTuneCorrectionStatus.PROCESSING
+    val isExporting = state.exportStatus == AutoTuneExportStatus.EXPORTING
+    val corr = state.correctionResult
+    val canExport = corr != null && !isProcessing && !isExporting
+
+    val (chipBg, chipFg) = when (state.correctionStatus) {
+        AutoTuneCorrectionStatus.READY -> StatusSupportedBg to StatusSupported
+        AutoTuneCorrectionStatus.PROCESSING -> ElectricBlueContainer to ElectricBlueBright
+        AutoTuneCorrectionStatus.STALE -> VividVioletContainer to VividVioletBright
+        AutoTuneCorrectionStatus.ERROR -> StatusUnsupportedBg to StatusUnsupported
+        AutoTuneCorrectionStatus.CANCELLED -> VividVioletContainer to VividVioletBright
+        AutoTuneCorrectionStatus.IDLE -> StudioNavyContainer to StudioTextSecondary
+    }
+
     StudioPanel(
-        modifier = modifier.testTag("autotune_export_prep_card")
+        modifier = modifier.testTag("autotune_stage3_correction_panel")
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1148,29 +1274,32 @@ private fun Stage2PreparationPanel(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Verified,
+                    imageVector = Icons.Filled.AutoFixHigh,
                     contentDescription = null,
                     tint = StatusSupported,
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    text = "STAGE 3 CORRECTION PREP",
+                    text = "PITCH CORRECTION & WAV EXPORT",
                     style = MaterialTheme.typography.labelMedium,
-                    color = Color.White
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Surface(
-                color = StatusSupportedBg,
+                color = chipBg,
                 shape = RoundedCornerShape(6.dp),
-                border = BorderStroke(1.dp, StatusSupported.copy(alpha = 0.5f))
+                border = BorderStroke(1.dp, chipFg.copy(alpha = 0.5f))
             ) {
                 Text(
-                    text = "READ-ONLY",
+                    text = state.correctionStatus.label,
                     style = MaterialTheme.typography.labelSmall,
-                    color = StatusSupported,
+                    color = chipFg,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                 )
             }
@@ -1178,21 +1307,179 @@ private fun Stage2PreparationPanel(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            text = prep.statusLabel,
-            style = MaterialTheme.typography.titleSmall,
-            color = ElectricBlueBright
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = prep.detail,
+            text = state.correctionMessage,
             style = MaterialTheme.typography.bodySmall,
             color = StudioTextSecondary
         )
+
+        if (isProcessing) {
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { state.correctionProgress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .testTag("autotune_correction_progress_bar"),
+                color = StatusSupported,
+                trackColor = StudioNavyDeep
+            )
+        }
+
         Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isProcessing) {
+                OutlinedButton(
+                    onClick = onCancelClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("autotune_cancel_correction_button"),
+                    border = BorderStroke(1.dp, StatusUnsupported.copy(alpha = 0.7f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Cancel Pitch Correction",
+                        tint = StatusUnsupported,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Cancel Processing", color = StatusUnsupported, maxLines = 1)
+                }
+            } else {
+                Button(
+                    onClick = onProcessClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("autotune_process_correction_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.correctionStatus == AutoTuneCorrectionStatus.STALE) {
+                            VividViolet
+                        } else {
+                            ElectricBlue
+                        }
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoFixHigh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = when (state.correctionStatus) {
+                            AutoTuneCorrectionStatus.READY -> "Re-Process (${analysis.quantizerConfig.compactKeyScaleLabel})"
+                            AutoTuneCorrectionStatus.STALE -> "Update (${analysis.quantizerConfig.compactKeyScaleLabel})"
+                            else -> "Process Pitch Correction"
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        OutlinedButton(
+            onClick = onExportWavClick,
+            enabled = canExport,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("autotune_export_wav_button"),
+            border = BorderStroke(
+                1.dp,
+                if (canExport) StatusSupported.copy(alpha = 0.7f) else StudioBorderSubtle
+            )
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Download,
+                contentDescription = "Export Corrected WAV",
+                tint = if (canExport) StatusSupported else StudioTextMuted,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (isExporting) "Exporting WAV..." else "Export Corrected WAV (SAF)",
+                color = if (canExport) StatusSupported else StudioTextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (corr != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "${corr.channelLabel} ${corr.sampleRate} Hz 16-bit WAV · ${corr.outputFrames} frames (${formatTimeMs(corr.durationMs)}) · " +
+                    "Peak ${String.format(Locale.US, "%.1f", corr.peakDb)} dBFS · ${corr.elapsedMs} ms",
+                style = MaterialTheme.typography.labelSmall,
+                color = StudioTextMuted
+            )
+        }
+
+        if (!state.correctionError.isNullOrBlank() && state.correctionStatus == AutoTuneCorrectionStatus.ERROR) {
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("autotune_correction_error_banner"),
+                color = StatusUnsupportedBg,
+                shape = RoundedCornerShape(6.dp),
+                border = BorderStroke(1.dp, StatusUnsupported.copy(alpha = 0.55f))
+            ) {
+                Text(
+                    text = state.correctionError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier.padding(8.dp)
+                )
+            }
+        }
+
+        if (!state.exportMessage.isNullOrBlank() && state.exportStatus != AutoTuneExportStatus.IDLE) {
+            val expOk = state.exportStatus == AutoTuneExportStatus.SUCCESS
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("autotune_export_status_banner"),
+                color = if (expOk) StatusSupportedBg else if (state.exportStatus == AutoTuneExportStatus.ERROR) StatusUnsupportedBg else ElectricBlueContainer,
+                shape = RoundedCornerShape(6.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (expOk) StatusSupported.copy(alpha = 0.55f) else if (state.exportStatus == AutoTuneExportStatus.ERROR) StatusUnsupported.copy(alpha = 0.55f) else ElectricBlueBright.copy(alpha = 0.5f)
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (expOk) Icons.Filled.Verified else Icons.Filled.Warning,
+                        contentDescription = null,
+                        tint = if (expOk) StatusSupported else if (state.exportStatus == AutoTuneExportStatus.ERROR) StatusUnsupported else ElectricBlueBright,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = state.exportMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
         Text(
-            text = "Targets: ${analysis.summary.quantizedPointCount} pts · ${analysis.summary.targetTransitionCount} switches · " +
-                "Avg |Shift| ${String.format(Locale.US, "%.1f", analysis.summary.averageAbsCorrectionCents)}c · " +
-                "DSP ${(analysis.summary.nativeEngineMemoryBytes / 1024L)} KB",
+            text = "Non-destructive: original ${analysis.sourceFormat.displayLabel} file is strictly read-only and never overwritten.",
             style = MaterialTheme.typography.labelSmall,
             color = StudioTextMuted
         )

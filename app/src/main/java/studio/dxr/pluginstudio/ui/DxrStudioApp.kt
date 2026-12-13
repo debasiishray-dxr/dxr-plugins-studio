@@ -360,6 +360,13 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
         }
     }
 
+    // SAF launcher for exporting DXR Custom AutoTune Stage 3 Corrected PCM .wav (non-destructive)
+    val autoTuneCorrectedWavExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/wav")
+    ) { uri ->
+        uri?.let { viewModel.exportAutoTuneCorrectedWavToSaf(it) }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -851,6 +858,14 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                             onToggleFilePreviewPlayPause = { viewModel.toggleAutoTuneFilePreviewPlayPause() },
                             onStopFilePreview = { viewModel.stopAutoTuneFilePreview() },
                             onSeekFilePreviewToMs = { viewModel.seekAutoTuneFilePreviewTo(it) },
+                            onSelectPreviewSource = { viewModel.selectAutoTunePreviewSource(it) },
+                            onProcessPitchCorrectionClick = { viewModel.processAutoTuneFileCorrection() },
+                            onCancelPitchCorrectionClick = { viewModel.cancelAutoTuneFileCorrection() },
+                            onExportCorrectedWavClick = {
+                                autoTuneCorrectedWavExportLauncher.launch(
+                                    viewModel.suggestedAutoTuneExportFileName()
+                                )
+                            },
                             onOpenScreenMode = { showScreenModeDialog = true }
                         )
 

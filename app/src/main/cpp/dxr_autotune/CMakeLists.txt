@@ -11,6 +11,8 @@ add_library(
     src/dxr_autotune_jni.cpp
     src/dxr_audio_decoder.cpp
     src/dxr_audio_decoder_jni.cpp
+    src/dxr_pitch_shifter.cpp
+    src/dxr_pitch_shifter_jni.cpp
 )
 
 target_include_directories(

@@ -1,7 +1,9 @@
 #include "dxr_autotune_engine.h"
 #include "dxr_audio_decoder.h"
+#include "dxr_pitch_shifter.h"
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,8 +16,11 @@
 using dxr::autotune::AudioCodecFormat;
 using dxr::autotune::DxrAudioDecoder;
 using dxr::autotune::DxrAutoTuneEngine;
+using dxr::autotune::DxrPitchShifter;
 using dxr::autotune::PitchAnalysisResult;
+using dxr::autotune::PitchControlFrame;
 using dxr::autotune::PitchEngineConfig;
+using dxr::autotune::PitchShifterConfig;
 
 namespace {
 
@@ -248,6 +253,236 @@ int main() {
         ++passed;
     }
 
-    std::cout << "[PASS] Native C++ DXR AutoTune checks passed: " << passed << "/5\n";
+    // 6. Stage 3 Native C++17 DxrPitchShifter — Upward & Downward Pitch Accuracy, Latency Alignment & Speed
+    {
+        assert(std::abs(DxrPitchShifter::centsToRatio(0.0) - 1.0) < 1e-9);
+        assert(std::abs(DxrPitchShifter::centsToRatio(1200.0) - 2.0) < 1e-9);
+        assert(std::abs(DxrPitchShifter::centsToRatio(-1200.0) - 0.5) < 1e-9);
+        assert(std::abs(DxrPitchShifter::centsToRatio(100.0) - std::pow(2.0, 1.0 / 12.0)) < 1e-9);
+
+        constexpr int kSampleRate = 48000;
+        constexpr int kFrames = 48000;  // 1.0 second
+
+        DxrPitchShifter shifter;
+        PitchShifterConfig s_cfg{};
+        s_cfg.sample_rate = kSampleRate;
+        s_cfg.channels = 1;
+        assert(shifter.configure(s_cfg));
+        const int32_t lat = shifter.latencyFrames();
+        assert(lat > 0 && lat < 4096);
+
+        DxrAutoTuneEngine analyzer;
+        PitchEngineConfig a_cfg{};
+        a_cfg.sample_rate = kSampleRate;
+        analyzer.configure(a_cfg);
+
+        auto runShiftCase = [&](double src_hz, double target_hz, double& out_err_cents, double& out_rt_factor) {
+            shifter.reset();
+            analyzer.reset();
+            const double cents = 1200.0 * std::log2(target_hz / src_hz);
+            auto input = makeHarmonicDominant(src_hz, kSampleRate, kFrames);
+            std::vector<float> output;
+            output.reserve(kFrames);
+
+            PitchControlFrame ctrl{};
+            ctrl.source_freq_hz = static_cast<float>(src_hz);
+            ctrl.target_freq_hz = static_cast<float>(target_hz);
+            ctrl.correction_cents = static_cast<float>(cents);
+            ctrl.confidence = 0.98f;
+            ctrl.voiced = true;
+            ctrl.target_valid = true;
+
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<float> block_out(2048);
+            int64_t raw_emitted = 0;
+            auto emit = [&](const float* buf, size_t n) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (raw_emitted >= lat && output.size() < static_cast<size_t>(kFrames)) {
+                        output.push_back(buf[i]);
+                    }
+                    ++raw_emitted;
+                }
+            };
+            for (size_t pos = 0; pos < input.size(); pos += 2048) {
+                const size_t n = std::min<size_t>(2048, input.size() - pos);
+                shifter.processBlock(input.data() + pos, block_out.data(), n, ctrl);
+                emit(block_out.data(), n);
+            }
+            std::vector<float> zeros(static_cast<size_t>(lat), 0.0f);
+            for (size_t pos = 0; pos < zeros.size(); pos += 2048) {
+                const size_t n = std::min<size_t>(2048, zeros.size() - pos);
+                shifter.processBlock(zeros.data() + pos, block_out.data(), n, ctrl);
+                emit(block_out.data(), n);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double elapsed_s = std::chrono::duration<double>(t1 - t0).count();
+            out_rt_factor = (static_cast<double>(kFrames) / kSampleRate) / std::max(elapsed_s, 1e-6);
+
+            // Exact 1:1 frame preservation
+            assert(output.size() == static_cast<size_t>(kFrames));
+
+            // Analyze steady-state center region (0.35 s .. 0.85 s) with Stage 1 YIN
+            const size_t start = 16800;
+            const size_t count = 24000;
+            double max_jump = 0.0;
+            float peak = 0.0f;
+            for (size_t i = start; i < start + count; ++i) {
+                peak = std::max(peak, std::abs(output[i]));
+                if (i > start) {
+                    max_jump = std::max(max_jump, static_cast<double>(std::abs(output[i] - output[i - 1])));
+                }
+            }
+            assert(peak <= 1.0f);
+            assert(shifter.stats().clipped_samples == 0);
+            assert(max_jump < 0.35);
+
+            const auto& r = analyzer.processBlock(output.data() + start, count);
+            assert(r.voiced);
+            out_err_cents = std::abs(centsError(r.frequency_hz, target_hz));
+            if (out_err_cents >= 10.0) {
+                std::cerr << "Stage 3 shift error src=" << src_hz << " target=" << target_hz
+                          << " got=" << r.frequency_hz << " err=" << out_err_cents << " cents\n";
+                std::exit(1);
+            }
+        };
+
+        double err_up = 0.0, rt_up = 0.0;
+        double err_dn = 0.0, rt_dn = 0.0;
+        runShiftCase(415.3047, 440.0, err_up, rt_up);  // G#4 -> A4 (+100 cents)
+        runShiftCase(466.1638, 440.0, err_dn, rt_dn);  // A#4 -> A4 (-100 cents)
+
+        const size_t mem_bytes = shifter.memoryFootprintBytes();
+        assert(mem_bytes > 0 && mem_bytes < 65536);
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[BENCH] Stage 3 Native PSOLA Up (+100c) Err: " << err_up << " cents (" << rt_up << "x RT)\n"
+                  << "[BENCH] Stage 3 Native PSOLA Down (-100c) Err: " << err_dn << " cents (" << rt_dn << "x RT)\n"
+                  << "[BENCH] Stage 3 Shifter Latency: " << lat << " frames ("
+                  << (lat * 1000.0 / kSampleRate) << " ms) | Bounded Memory: " << mem_bytes << " bytes\n";
+        ++passed;
+    }
+
+    // 7. Stage 3 Native C++17 DxrPitchShifter — Silence, Unvoiced Bypass, Stereo Phase-Lock & Vibrato Preservation
+    {
+        constexpr int kSampleRate = 48000;
+        DxrPitchShifter mono_shifter;
+        PitchShifterConfig cfg{};
+        cfg.sample_rate = kSampleRate;
+        cfg.channels = 1;
+        assert(mono_shifter.configure(cfg));
+
+        // 7a. Digital silence stays exact digital silence
+        std::vector<float> sil_in(4096, 0.0f);
+        std::vector<float> sil_out(4096, 1.0f);
+        PitchControlFrame unvoiced_ctrl{};
+        unvoiced_ctrl.voiced = false;
+        unvoiced_ctrl.target_valid = false;
+        mono_shifter.processBlock(sil_in.data(), sil_out.data(), sil_in.size(), unvoiced_ctrl);
+        for (float s : sil_out) {
+            assert(s == 0.0f);
+        }
+
+        // 7b. Unvoiced fricative noise bypasses dry with exact sample fidelity after latency
+        mono_shifter.reset();
+        const int32_t lat = mono_shifter.latencyFrames();
+        std::mt19937 rng(1337);
+        std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+        std::vector<float> fric_in(8192);
+        for (float& s : fric_in) s = dist(rng);
+        std::vector<float> fric_out(8192);
+        mono_shifter.processBlock(fric_in.data(), fric_out.data(), fric_in.size(), unvoiced_ctrl);
+        double max_bypass_diff = 0.0;
+        for (size_t i = static_cast<size_t>(lat) + 256; i < fric_in.size(); ++i) {
+            max_bypass_diff = std::max(max_bypass_diff, static_cast<double>(std::abs(fric_out[i] - fric_in[i - lat])));
+        }
+        assert(max_bypass_diff < 1e-4);
+
+        // 7c. Stereo phase-locked shifting preserves L/R gain balance
+        DxrPitchShifter stereo_shifter;
+        PitchShifterConfig scfg{};
+        scfg.sample_rate = kSampleRate;
+        scfg.channels = 2;
+        assert(stereo_shifter.configure(scfg));
+        constexpr int kStereoFrames = 24000;
+        auto base_tone = makeHarmonicDominant(261.6256, kSampleRate, kStereoFrames);  // C4
+        std::vector<float> st_in(static_cast<size_t>(kStereoFrames * 2));
+        std::vector<float> st_out(static_cast<size_t>(kStereoFrames * 2));
+        for (int i = 0; i < kStereoFrames; ++i) {
+            st_in[static_cast<size_t>(i * 2)] = base_tone[static_cast<size_t>(i)] * 0.8f;      // L
+            st_in[static_cast<size_t>(i * 2 + 1)] = base_tone[static_cast<size_t>(i)] * 0.4f;  // R = 0.5 * L
+        }
+        PitchControlFrame st_ctrl{};
+        st_ctrl.source_freq_hz = 261.6256f;
+        st_ctrl.target_freq_hz = 293.6648f;  // D4 (+200 cents)
+        st_ctrl.correction_cents = 200.0f;
+        st_ctrl.confidence = 0.96f;
+        st_ctrl.voiced = true;
+        st_ctrl.target_valid = true;
+        stereo_shifter.processBlock(st_in.data(), st_out.data(), kStereoFrames, st_ctrl);
+        double max_ratio_err = 0.0;
+        for (int i = stereo_shifter.latencyFrames() + 2048; i < kStereoFrames; ++i) {
+            const double l = st_out[static_cast<size_t>(i * 2)];
+            const double r = st_out[static_cast<size_t>(i * 2 + 1)];
+            max_ratio_err = std::max(max_ratio_err, std::abs(l - 2.0 * r));
+        }
+        assert(max_ratio_err < 1e-4);
+
+        // 7d. Vibrato preservation: 430 Hz +/- 30 cents @ 5.5 Hz shifted onto 440 Hz retains modulation
+        mono_shifter.reset();
+        constexpr int kVibFrames = 96000;  // 2.0 seconds
+        std::vector<float> vib_in(kVibFrames);
+        double phase = 0.0;
+        for (int i = 0; i < kVibFrames; ++i) {
+            const double t = static_cast<double>(i) / kSampleRate;
+            const double inst_cents = 30.0 * std::sin(kTwoPi * 5.5 * t);
+            const double inst_hz = 430.0 * std::pow(2.0, inst_cents / 1200.0);
+            phase += kTwoPi * inst_hz / kSampleRate;
+            vib_in[static_cast<size_t>(i)] = static_cast<float>(
+                0.45 * std::sin(phase) + 0.25 * std::sin(2.0 * phase) + 0.12 * std::sin(3.0 * phase)
+            );
+        }
+        // Apply constant correction of +39.8 cents (430 Hz -> 440 Hz center)
+        const double center_corr_cents = 1200.0 * std::log2(440.0 / 430.0);
+        PitchControlFrame vib_ctrl{};
+        vib_ctrl.source_freq_hz = 430.0f;
+        vib_ctrl.target_freq_hz = 440.0f;
+        vib_ctrl.correction_cents = static_cast<float>(center_corr_cents);
+        vib_ctrl.confidence = 0.97f;
+        vib_ctrl.voiced = true;
+        vib_ctrl.target_valid = true;
+
+        std::vector<float> vib_out(kVibFrames);
+        mono_shifter.processBlock(vib_in.data(), vib_out.data(), kVibFrames, vib_ctrl);
+
+        DxrAutoTuneEngine vib_analyzer;
+        PitchEngineConfig va_cfg{};
+        va_cfg.sample_rate = kSampleRate;
+        va_cfg.hop_size = 512;
+        vib_analyzer.configure(va_cfg);
+
+        double min_hz = 1e9, max_hz = 0.0, sum_hz = 0.0;
+        int n_pts = 0;
+        for (int pos = 16000; pos + 512 < kVibFrames - 4000; pos += 512) {
+            const auto& r = vib_analyzer.processBlock(vib_out.data() + pos, 512);
+            if (r.voiced && r.frequency_hz > 380.0f && r.frequency_hz < 500.0f) {
+                min_hz = std::min(min_hz, static_cast<double>(r.frequency_hz));
+                max_hz = std::max(max_hz, static_cast<double>(r.frequency_hz));
+                sum_hz += r.frequency_hz;
+                ++n_pts;
+            }
+        }
+        assert(n_pts > 40);
+        const double mean_hz = sum_hz / n_pts;
+        const double vib_span_cents = 1200.0 * std::log2(max_hz / min_hz);
+        assert(std::abs(centsError(mean_hz, 440.0)) < 12.0);
+        assert(vib_span_cents > 28.0 && vib_span_cents < 80.0);
+
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[BENCH] Stage 3 Stereo Phase-Lock Max L-2R Error: " << max_ratio_err
+                  << " | Vibrato Center: " << mean_hz << " Hz, Span: " << vib_span_cents << " cents\n";
+        ++passed;
+    }
+
+    std::cout << "[PASS] Native C++ DXR AutoTune checks passed: " << passed << "/7\n";
     return 0;
 }

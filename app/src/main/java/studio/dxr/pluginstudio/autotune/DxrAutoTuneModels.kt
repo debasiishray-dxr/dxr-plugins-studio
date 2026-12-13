@@ -501,7 +501,89 @@ data class AutoTuneQuickPickFile(
 )
 
 /**
- * UI state published by [DxrAutoTuneFileController] for Path 2 (Audio File Analysis & Preview).
+ * Active A-B audition source for Path 2 (Audio File Mode).
+ */
+enum class AutoTunePreviewSource(val label: String) {
+    ORIGINAL("Original"),
+    CORRECTED("Corrected")
+}
+
+/**
+ * Status of Stage 3 offline native pitch correction rendering.
+ */
+enum class AutoTuneCorrectionStatus(val label: String) {
+    IDLE("Not Processed"),
+    PROCESSING("Processing"),
+    READY("Corrected Ready"),
+    STALE("Key Changed"),
+    CANCELLED("Cancelled"),
+    ERROR("Error")
+}
+
+/**
+ * Status of Stage 3 SAF Corrected WAV export.
+ */
+enum class AutoTuneExportStatus {
+    IDLE,
+    EXPORTING,
+    SUCCESS,
+    ERROR
+}
+
+/**
+ * Immutable summary of a completed Stage 3 offline native pitch-correction render.
+ * Points to a non-destructive cached WAV file (never overwrites the imported source).
+ */
+data class AutoTuneCorrectionResult(
+    val sourceUri: String,
+    val sourceDisplayName: String,
+    val sourceFormat: DxrAudioFormat,
+    val correctedFileUri: String,
+    val correctedFilePath: String,
+    val sampleRate: Int,
+    val channels: Int,
+    val bitDepth: Int = 16,
+    val inputFrames: Long,
+    val outputFrames: Long,
+    val durationMs: Long,
+    val elapsedMs: Long,
+    val voicedFramesShifted: Long,
+    val bypassedFrames: Long,
+    val peakLinear: Float,
+    val peakDb: Float,
+    val clippedSamples: Long,
+    val nativeMemoryBytes: Long,
+    val streamingBufferBytes: Long,
+    val bytesWritten: Long,
+    val quantizerConfig: AutoTuneQuantizerConfig,
+    val usedStreamingLookahead: Boolean = false
+) {
+    val voicedShiftedPercent: Int
+        get() {
+            val total = voicedFramesShifted + bypassedFrames
+            return if (total > 0L) ((voicedFramesShifted * 100L) / total).toInt().coerceIn(0, 100) else 0
+        }
+
+    val channelLabel: String
+        get() = if (channels == 1) "Mono" else "Stereo"
+
+    fun suggestedExportFileName(): String {
+        val base = sourceDisplayName
+            .substringBeforeLast('.')
+            .replace(Regex("[^A-Za-z0-9_\\-]+"), "_")
+            .trim('_')
+            .ifBlank { "dxr_vocal" }
+        val scaleTag = quantizerConfig.compactKeyScaleLabel
+            .replace(Regex("[^A-Za-z0-9#]+"), "_")
+            .replace("#", "sharp")
+            .trim('_')
+        return "${base}_autotuned_${scaleTag}.wav"
+    }
+}
+
+/**
+ * UI state published by [DxrAutoTuneFileController] for Path 2 (Audio File Analysis, Stage 3
+ * Offline Pitch Correction, A-B Preview, and SAF Corrected WAV Export).
  */
 data class AutoTuneFileUiState(
     val activeProjectId: String? = null,
@@ -518,5 +600,16 @@ data class AutoTuneFileUiState(
     val isPreviewPlaying: Boolean = false,
     val isPreviewPaused: Boolean = false,
     val statusMessage: String = "Select a WAV, MP3, or FLAC audio file via SAF or your project library to run native pitch analysis.",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    // ---- Stage 3: Offline Pitch Correction, A-B Preview & SAF WAV Export ----
+    val previewSource: AutoTunePreviewSource = AutoTunePreviewSource.ORIGINAL,
+    val correctionStatus: AutoTuneCorrectionStatus = AutoTuneCorrectionStatus.IDLE,
+    val correctionProgress: Float = 0f,
+    val correctionFramesProcessed: Long = 0L,
+    val correctionTotalFrames: Long = 0L,
+    val correctionResult: AutoTuneCorrectionResult? = null,
+    val correctionMessage: String = "Analyze an audio file, then tap Process Pitch Correction to render a corrected preview & WAV export.",
+    val correctionError: String? = null,
+    val exportStatus: AutoTuneExportStatus = AutoTuneExportStatus.IDLE,
+    val exportMessage: String? = null
 )

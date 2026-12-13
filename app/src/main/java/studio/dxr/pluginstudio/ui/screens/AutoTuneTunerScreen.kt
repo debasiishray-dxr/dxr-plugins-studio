@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import studio.dxr.pluginstudio.autotune.AutoTuneFileUiState
 import studio.dxr.pluginstudio.autotune.AutoTuneInputMode
+import studio.dxr.pluginstudio.autotune.AutoTunePreviewSource
 import studio.dxr.pluginstudio.autotune.AutoTuneQuantizerConfig
 import studio.dxr.pluginstudio.autotune.AutoTuneQuickPickFile
 import studio.dxr.pluginstudio.autotune.AutoTuneScaleType
@@ -120,6 +121,10 @@ fun AutoTuneTunerScreen(
     onToggleFilePreviewPlayPause: () -> Unit,
     onStopFilePreview: () -> Unit,
     onSeekFilePreviewToMs: (Long) -> Unit,
+    onSelectPreviewSource: (AutoTunePreviewSource) -> Unit = {},
+    onProcessPitchCorrectionClick: () -> Unit = {},
+    onCancelPitchCorrectionClick: () -> Unit = {},
+    onExportCorrectedWavClick: () -> Unit = {},
     onOpenScreenMode: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -189,7 +194,7 @@ fun AutoTuneTunerScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Stage 2 · Key, Scale & Note-Target Quantization (Mic + File)",
+                            text = "Stage 3 · Pitch Detection, Quantization & Native Pitch Shifting",
                             style = MaterialTheme.typography.labelSmall,
                             color = ElectricBlueBright,
                             maxLines = 1,
@@ -300,7 +305,11 @@ fun AutoTuneTunerScreen(
                     onCancelAnalysisClick = onCancelFileAnalysisClick,
                     onTogglePlayPause = onToggleFilePreviewPlayPause,
                     onStopPlayback = onStopFilePreview,
-                    onSeekToMs = onSeekFilePreviewToMs
+                    onSeekToMs = onSeekFilePreviewToMs,
+                    onSelectPreviewSource = onSelectPreviewSource,
+                    onProcessPitchCorrectionClick = onProcessPitchCorrectionClick,
+                    onCancelPitchCorrectionClick = onCancelPitchCorrectionClick,
+                    onExportCorrectedWavClick = onExportCorrectedWavClick
                 )
             }
         }

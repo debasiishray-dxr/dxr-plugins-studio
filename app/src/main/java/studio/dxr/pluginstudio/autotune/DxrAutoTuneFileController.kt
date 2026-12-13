@@ -53,6 +53,8 @@ class DxrAutoTuneFileController(
 
     private var activeAnalysisJob: Job? = null
     private var requantizeJob: Job? = null
+    private var activeCorrectionJob: Job? = null
+    private var activeExportJob: Job? = null
 
     @Volatile
     private var currentQuantizerConfig: AutoTuneQuantizerConfig = AutoTuneQuantizerConfig()
@@ -60,13 +62,18 @@ class DxrAutoTuneFileController(
     @Volatile
     private var lastCacheKey: AutoTuneFileAnalysisCache.CacheKey? = null
 
+    private val correctedCacheDir: File by lazy {
+        File(appContext.cacheDir, "dxr_autotune_corrected").apply { mkdirs() }
+    }
+
     init {
         // Synchronize preview playback position & status strictly from the existing StudioPlaybackHost.wavPlayer
+        // for BOTH Original and Corrected (Stage 3 A-B preview) without creating duplicate players.
         controllerScope.launch {
             playbackHost.wavPlayer.playbackState.collect { wav ->
                 _uiState.update { st ->
-                    val selectedUri = st.selectedSourceUri
-                    if (selectedUri != null && wav.uriString == selectedUri) {
+                    val activePreviewUri = activePreviewUriFor(st)
+                    if (activePreviewUri != null && wav.uriString == activePreviewUri) {
                         val isPlaying = wav.status == WavPlaybackStatus.PLAYING ||
                             wav.status == WavPlaybackStatus.LOADING
                         val isPaused = wav.status == WavPlaybackStatus.PAUSED
@@ -106,6 +113,7 @@ class DxrAutoTuneFileController(
         val switchedProject = current.activeProjectId != null && current.activeProjectId != projectId
         if (switchedProject) {
             cancelAnalysis()
+            cancelPitchCorrection()
             val cachedForNewProject = cache.findLatestForProject(projectId)
             if (cachedForNewProject != null) {
                 val activeCfg = currentQuantizerConfig.sanitized()
@@ -129,6 +137,15 @@ class DxrAutoTuneFileController(
                         previewPositionMs = 0L,
                         isPreviewPlaying = false,
                         isPreviewPaused = false,
+                        previewSource = AutoTunePreviewSource.ORIGINAL,
+                        correctionStatus = AutoTuneCorrectionStatus.IDLE,
+                        correctionProgress = 0f,
+                        correctionFramesProcessed = 0L,
+                        correctionTotalFrames = 0L,
+                        correctionResult = null,
+                        correctionError = null,
+                        exportStatus = AutoTuneExportStatus.IDLE,
+                        exportMessage = null,
                         statusMessage = "Restored pitch analysis for ${synced.displayName} (${synced.quantizerConfig.compactKeyScaleLabel}).",
                         errorMessage = null
                     )
@@ -220,8 +237,22 @@ class DxrAutoTuneFileController(
                 }
                 _uiState.update { st ->
                     if (st.selectedSourceUri != updated.sourceUri) return@update st
+                    val existingCorr = st.correctionResult
+                    val nextCorrStatus = when {
+                        st.correctionStatus == AutoTuneCorrectionStatus.PROCESSING -> st.correctionStatus
+                        existingCorr != null && existingCorr.quantizerConfig != clean -> AutoTuneCorrectionStatus.STALE
+                        existingCorr != null -> AutoTuneCorrectionStatus.READY
+                        else -> st.correctionStatus
+                    }
+                    val nextCorrMsg = if (nextCorrStatus == AutoTuneCorrectionStatus.STALE) {
+                        "Key/Scale changed to ${clean.compactKeyScaleLabel}. Tap Process Pitch Correction to update corrected audio."
+                    } else {
+                        st.correctionMessage
+                    }
                     st.copy(
                         analysis = updated,
+                        correctionStatus = nextCorrStatus,
+                        correctionMessage = nextCorrMsg,
                         statusMessage = "Quantized ${updated.displayName} to ${clean.displayKeyScaleLabel} (${updated.summary.quantizedPointCount} target points)."
                     )
                 }
@@ -245,12 +276,277 @@ class DxrAutoTuneFileController(
         }
     }
 
+    // ---- Stage 3: Offline Native Pitch Correction, A-B Preview & SAF WAV Export ----
+
+    /**
+     * Runs non-destructive Stage 3 native C++17 pitch correction off the UI thread on [Dispatchers.IO].
+     * Reuses Stage 2.5 decoder, Stage 1+2 pitch contour, and writes a cached corrected WAV file
+     * without ever modifying the original imported file.
+     */
+    fun processPitchCorrection() {
+        val st = _uiState.value
+        val analysis = st.analysis ?: return
+        val sourceUri = st.selectedSourceUri ?: return
+        val displayName = st.selectedFileName ?: analysis.displayName
+        val quantCfg = analysis.quantizerConfig.sanitized()
+
+        activeCorrectionJob?.cancel()
+        val previousCorrectedPath = st.correctionResult?.correctedFilePath
+
+        _uiState.update {
+            it.copy(
+                correctionStatus = AutoTuneCorrectionStatus.PROCESSING,
+                correctionProgress = 0f,
+                correctionFramesProcessed = 0L,
+                correctionTotalFrames = analysis.totalFrames,
+                correctionError = null,
+                exportStatus = AutoTuneExportStatus.IDLE,
+                exportMessage = null,
+                correctionMessage = "Processing ${analysis.sourceFormat.displayLabel} pitch correction (${quantCfg.compactKeyScaleLabel})..."
+            )
+        }
+
+        activeCorrectionJob = controllerScope.launch {
+            try {
+                // Pause corrected playback if we're replacing the active corrected file
+                val currentWav = playbackHost.wavPlayer.playbackState.value
+                if (previousCorrectedPath != null &&
+                    currentWav.uriString == "file://$previousCorrectedPath" &&
+                    currentWav.status == WavPlaybackStatus.PLAYING
+                ) {
+                    playbackHost.pauseWavFromUi()
+                }
+
+                val outFile = File(
+                    correctedCacheDir,
+                    "dxr_corrected_${System.currentTimeMillis()}.wav"
+                )
+                var lastUiNs = 0L
+                val result = DxrAutoTuneOfflineProcessor.processUriToWav(
+                    context = appContext,
+                    sourceUri = sourceUri,
+                    displayName = displayName,
+                    outputWavFile = outFile,
+                    quantizerConfig = quantCfg,
+                    contourPoints = analysis.pitchPoints,
+                    isCancelled = { !isActive },
+                    onProgress = { prog ->
+                        val now = System.nanoTime()
+                        if (prog.progress >= 1f || (now - lastUiNs) >= PROGRESS_UI_THROTTLE_NS) {
+                            lastUiNs = now
+                            val pct = (prog.progress * 100f).toInt().coerceIn(0, 100)
+                            _uiState.update { cur ->
+                                if (cur.selectedSourceUri != sourceUri) return@update cur
+                                cur.copy(
+                                    correctionStatus = AutoTuneCorrectionStatus.PROCESSING,
+                                    correctionProgress = prog.progress,
+                                    correctionFramesProcessed = prog.framesProcessed,
+                                    correctionTotalFrames = prog.totalFrames,
+                                    correctionMessage = "Correcting pitch · $displayName · $pct%"
+                                )
+                            }
+                        }
+                    }
+                )
+
+                if (!isActive) {
+                    outFile.delete()
+                    return@launch
+                }
+
+                result.fold(
+                    onSuccess = { corr ->
+                        // Clean up previous cached corrected file once replacement succeeds
+                        if (previousCorrectedPath != null && previousCorrectedPath != corr.correctedFilePath) {
+                            runCatching { File(previousCorrectedPath).delete() }
+                        }
+                        val wasPlayingCorrected = playbackHost.wavPlayer.playbackState.value.status == WavPlaybackStatus.PLAYING &&
+                            _uiState.value.previewSource == AutoTunePreviewSource.CORRECTED
+                        val currentPos = _uiState.value.previewPositionMs
+                        _uiState.update { cur ->
+                            if (cur.selectedSourceUri != sourceUri) return@update cur
+                            val nextStatus = if (cur.analysis?.quantizerConfig?.sanitized() == corr.quantizerConfig) {
+                                AutoTuneCorrectionStatus.READY
+                            } else {
+                                AutoTuneCorrectionStatus.STALE
+                            }
+                            cur.copy(
+                                correctionStatus = nextStatus,
+                                correctionProgress = 1f,
+                                correctionFramesProcessed = corr.outputFrames,
+                                correctionTotalFrames = corr.outputFrames,
+                                correctionResult = corr,
+                                correctionError = null,
+                                previewSource = AutoTunePreviewSource.CORRECTED,
+                                correctionMessage = "Corrected ${corr.channelLabel} ${corr.sampleRate} Hz WAV ready in ${corr.elapsedMs} ms (${corr.voicedShiftedPercent}% voiced shifted · peak ${String.format(java.util.Locale.US, "%.1f", corr.peakDb)} dBFS)."
+                            )
+                        }
+                        if (wasPlayingCorrected) {
+                            playbackHost.playWavFromUi(
+                                corr.correctedFileUri,
+                                "$displayName (Corrected)",
+                                startPositionMs = currentPos
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        outFile.delete()
+                        _uiState.update { cur ->
+                            if (cur.selectedSourceUri != sourceUri) return@update cur
+                            cur.copy(
+                                correctionStatus = AutoTuneCorrectionStatus.ERROR,
+                                correctionProgress = 0f,
+                                correctionError = err.message ?: "Pitch correction failed.",
+                                correctionMessage = err.message ?: "Pitch correction failed."
+                            )
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                // Handled cleanly in cancelPitchCorrection()
+            } catch (err: Exception) {
+                _uiState.update { cur ->
+                    if (cur.selectedSourceUri != sourceUri) return@update cur
+                    cur.copy(
+                        correctionStatus = AutoTuneCorrectionStatus.ERROR,
+                        correctionProgress = 0f,
+                        correctionError = err.message ?: "Pitch correction failed.",
+                        correctionMessage = err.message ?: "Pitch correction failed."
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelPitchCorrection() {
+        activeCorrectionJob?.cancel()
+        activeCorrectionJob = null
+        _uiState.update { st ->
+            if (st.correctionStatus == AutoTuneCorrectionStatus.PROCESSING) {
+                val hasPrior = st.correctionResult != null && File(st.correctionResult.correctedFilePath).isFile
+                st.copy(
+                    correctionStatus = if (hasPrior) AutoTuneCorrectionStatus.READY else AutoTuneCorrectionStatus.CANCELLED,
+                    correctionProgress = if (hasPrior) 1f else 0f,
+                    correctionError = null,
+                    correctionMessage = "Pitch correction cancelled."
+                )
+            } else {
+                st
+            }
+        }
+    }
+
+    /**
+     * Seamless A-B preview switching between [AutoTunePreviewSource.ORIGINAL] and
+     * [AutoTunePreviewSource.CORRECTED], preserving playhead position and reusing the single
+     * existing [StudioPlaybackHost.wavPlayer].
+     */
+    fun selectPreviewSource(source: AutoTunePreviewSource) {
+        val st = _uiState.value
+        if (st.previewSource == source) return
+        if (source == AutoTunePreviewSource.CORRECTED) {
+            val corr = st.correctionResult ?: return
+            if (!File(corr.correctedFilePath).isFile) return
+        }
+        val wasPlaying = st.isPreviewPlaying
+        val posMs = st.previewPositionMs.coerceAtLeast(0L)
+
+        _uiState.update { it.copy(previewSource = source) }
+
+        val targetUri = when (source) {
+            AutoTunePreviewSource.ORIGINAL -> st.selectedSourceUri
+            AutoTunePreviewSource.CORRECTED -> st.correctionResult?.correctedFileUri
+        } ?: return
+
+        val label = when (source) {
+            AutoTunePreviewSource.ORIGINAL -> st.selectedFileName ?: "Original Audio"
+            AutoTunePreviewSource.CORRECTED -> "${st.selectedFileName ?: "Audio"} (Corrected)"
+        }
+
+        if (wasPlaying) {
+            playbackHost.playWavFromUi(targetUri, label, startPositionMs = posMs)
+        } else if (st.isPreviewPaused) {
+            playbackHost.stopWavFromUi()
+            _uiState.update { it.copy(previewPositionMs = posMs, isPreviewPlaying = false, isPreviewPaused = false) }
+        }
+    }
+
+    fun suggestedCorrectedExportFileName(): String {
+        val st = _uiState.value
+        st.correctionResult?.let { return it.suggestedExportFileName() }
+        val base = (st.selectedFileName ?: "dxr_vocal")
+            .substringBeforeLast('.')
+            .replace(Regex("[^A-Za-z0-9_\\-]+"), "_")
+            .trim('_')
+            .ifBlank { "dxr_vocal" }
+        return "${base}_autotuned.wav"
+    }
+
+    /**
+     * Exports the non-destructive corrected WAV file to a user-chosen Android SAF URI on
+     * [Dispatchers.IO]. Strictly refuses to overwrite the original imported file.
+     */
+    fun exportCorrectedWavToSafUri(
+        destinationUri: Uri,
+        onComplete: (Result<String>) -> Unit = {}
+    ) {
+        val st = _uiState.value
+        val corr = st.correctionResult
+        if (corr == null || !File(corr.correctedFilePath).isFile) {
+            val msg = "Process pitch correction first before exporting a corrected WAV."
+            _uiState.update {
+                it.copy(exportStatus = AutoTuneExportStatus.ERROR, exportMessage = msg)
+            }
+            onComplete(Result.failure(IllegalStateException(msg)))
+            return
+        }
+
+        activeExportJob?.cancel()
+        _uiState.update {
+            it.copy(
+                exportStatus = AutoTuneExportStatus.EXPORTING,
+                exportMessage = "Exporting corrected WAV via SAF..."
+            )
+        }
+
+        activeExportJob = controllerScope.launch {
+            val res = DxrAutoTuneOfflineProcessor.exportCorrectedWavToSafUri(
+                context = appContext,
+                correctedWavFile = File(corr.correctedFilePath),
+                destinationUri = destinationUri,
+                originalSourceUri = st.selectedSourceUri
+            )
+            res.fold(
+                onSuccess = { bytes ->
+                    val kb = (bytes / 1024L).coerceAtLeast(1L)
+                    val msg = "Exported corrected ${corr.channelLabel} ${corr.sampleRate} Hz WAV ($kb KB). Original source untouched."
+                    _uiState.update {
+                        it.copy(exportStatus = AutoTuneExportStatus.SUCCESS, exportMessage = msg)
+                    }
+                    onComplete(Result.success(msg))
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Failed to export corrected WAV."
+                    _uiState.update {
+                        it.copy(exportStatus = AutoTuneExportStatus.ERROR, exportMessage = msg)
+                    }
+                    onComplete(Result.failure(err))
+                }
+            )
+        }
+    }
+
     // ---- Preview Playback via Existing StudioPlaybackHost.wavPlayer (Zero Duplicate Engines) ----
 
     fun togglePreviewPlayPause() {
         val st = _uiState.value
-        val uri = st.selectedSourceUri ?: return
-        val name = st.selectedFileName ?: st.analysis?.displayName ?: "Audio File"
+        val uri = activePreviewUriFor(st) ?: return
+        val baseName = st.selectedFileName ?: st.analysis?.displayName ?: "Audio File"
+        val name = if (st.previewSource == AutoTunePreviewSource.CORRECTED) {
+            "$baseName (Corrected)"
+        } else {
+            baseName
+        }
         val wav = playbackHost.wavPlayer.playbackState.value
 
         if (wav.uriString == uri && wav.status == WavPlaybackStatus.PLAYING) {
@@ -270,7 +566,7 @@ class DxrAutoTuneFileController(
 
     fun pausePreviewIfActive() {
         val st = _uiState.value
-        val uri = st.selectedSourceUri ?: return
+        val uri = activePreviewUriFor(st) ?: return
         val wav = playbackHost.wavPlayer.playbackState.value
         if (wav.uriString == uri && wav.status == WavPlaybackStatus.PLAYING) {
             playbackHost.pauseWavFromUi()
@@ -279,8 +575,9 @@ class DxrAutoTuneFileController(
 
     fun stopPreview() {
         val st = _uiState.value
-        val uri = st.selectedSourceUri
-        if (uri != null && playbackHost.wavPlayer.playbackState.value.uriString == uri) {
+        val uri = activePreviewUriFor(st)
+        val curUri = playbackHost.wavPlayer.playbackState.value.uriString
+        if (curUri != null && (curUri == uri || curUri == st.selectedSourceUri || curUri == st.correctionResult?.correctedFileUri)) {
             playbackHost.stopWavFromUi()
         }
         _uiState.update {
@@ -296,7 +593,7 @@ class DxrAutoTuneFileController(
 
         _uiState.update { it.copy(previewPositionMs = clamped) }
 
-        val uri = st.selectedSourceUri ?: return
+        val uri = activePreviewUriFor(st) ?: return
         val wav = playbackHost.wavPlayer.playbackState.value
         if (wav.uriString == uri && wav.status != WavPlaybackStatus.IDLE && wav.status != WavPlaybackStatus.ERROR) {
             playbackHost.wavPlayer.seekTo(clamped)
@@ -308,7 +605,22 @@ class DxrAutoTuneFileController(
         activeAnalysisJob = null
         requantizeJob?.cancel()
         requantizeJob = null
+        activeCorrectionJob?.cancel()
+        activeCorrectionJob = null
+        activeExportJob?.cancel()
+        activeExportJob = null
+        // Clean up temporary corrected preview cache files
+        runCatching {
+            correctedCacheDir.listFiles()?.forEach { it.delete() }
+        }
         controllerScope.cancel()
+    }
+
+    private fun activePreviewUriFor(st: AutoTuneFileUiState): String? {
+        return when (st.previewSource) {
+            AutoTunePreviewSource.ORIGINAL -> st.selectedSourceUri
+            AutoTunePreviewSource.CORRECTED -> st.correctionResult?.correctedFileUri ?: st.selectedSourceUri
+        }
     }
 
     private fun analyzeSource(
@@ -318,12 +630,18 @@ class DxrAutoTuneFileController(
         forceReanalyze: Boolean
     ) {
         activeAnalysisJob?.cancel()
+        activeCorrectionJob?.cancel()
+        activeExportJob?.cancel()
         val projectId = _uiState.value.activeProjectId
+        val oldCorrPath = _uiState.value.correctionResult?.correctedFilePath
 
         // Pause any preview of a different file cleanly
         val currentWav = playbackHost.wavPlayer.playbackState.value
         if (currentWav.status == WavPlaybackStatus.PLAYING && currentWav.uriString != sourceUri) {
             playbackHost.pauseWavFromUi()
+        }
+        if (oldCorrPath != null && sourceUri != _uiState.value.selectedSourceUri) {
+            runCatching { File(oldCorrPath).delete() }
         }
 
         _uiState.update {
@@ -338,6 +656,16 @@ class DxrAutoTuneFileController(
                 previewPositionMs = 0L,
                 isPreviewPlaying = false,
                 isPreviewPaused = false,
+                previewSource = AutoTunePreviewSource.ORIGINAL,
+                correctionStatus = AutoTuneCorrectionStatus.IDLE,
+                correctionProgress = 0f,
+                correctionFramesProcessed = 0L,
+                correctionTotalFrames = 0L,
+                correctionResult = null,
+                correctionError = null,
+                correctionMessage = "Analyze an audio file, then tap Process Pitch Correction to render a corrected preview & WAV export.",
+                exportStatus = AutoTuneExportStatus.IDLE,
+                exportMessage = null,
                 statusMessage = "Inspecting audio format for $displayName...",
                 errorMessage = null
             )
