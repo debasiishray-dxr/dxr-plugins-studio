@@ -23,11 +23,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import android.provider.DocumentsContract
+import java.io.File
+import java.io.FileInputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import studio.dxr.pluginstudio.arrangement.ArrangementExportPlan
+import studio.dxr.pluginstudio.arrangement.ArrangementExportPlanner
+import studio.dxr.pluginstudio.arrangement.ArrangementExportSettings
 import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackState
 import studio.dxr.pluginstudio.arrangement.ArrangementStateController
+import studio.dxr.pluginstudio.arrangement.ArrangementTrackExporter
 import studio.dxr.pluginstudio.arrangement.ArrangementWavImporter
 import studio.dxr.pluginstudio.arrangement.ArrangementWaveformRepository
+import studio.dxr.pluginstudio.audio.decoder.DxrAudioDecoderOpener
+import studio.dxr.pluginstudio.ui.components.ArrangementSelectedExportUiState
 import studio.dxr.pluginstudio.audio.AudioMixerConfig
 import studio.dxr.pluginstudio.audio.AudioWavExporter
 import studio.dxr.pluginstudio.audio.DspAudioEngine
@@ -169,6 +178,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         playbackHost.arrangementPlaybackEngine.playbackState
     private val waveformRepository = ArrangementWaveformRepository(appContext)
     private val waveformJobs = mutableMapOf<String, Job>()
+
+    // Selected Arrangement Tracks Export (offline, real-time-independent, isolated from live playback)
+    private val _arrangementExportUiState = MutableStateFlow(ArrangementSelectedExportUiState())
+    val arrangementExportUiState: StateFlow<ArrangementSelectedExportUiState> =
+        _arrangementExportUiState.asStateFlow()
+
+    val arrangementExportPlan: StateFlow<ArrangementExportPlan> = combine(
+        arrangementState,
+        mixerConfig,
+        mixerRoutingState,
+        _arrangementExportUiState
+    ) { arr, mix, routing, exportUi ->
+        ArrangementExportPlanner.buildPlan(
+            arrangement = arr,
+            mixerConfig = mix,
+            routingState = routing,
+            selectedTrackIds = exportUi.selectedTrackIds,
+            settings = exportUi.settings
+        )
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        ArrangementExportPlanner.buildPlan(
+            arrangement = arrangementState.value,
+            mixerConfig = mixerConfig.value,
+            routingState = mixerRoutingState.value,
+            selectedTrackIds = emptySet(),
+            settings = ArrangementExportSettings()
+        )
+    )
+
+    private var arrangementExportJob: Job? = null
+    private var arrangementExportCancelFlag = AtomicBoolean(false)
 
     // DXR Custom AutoTune (Stages 1 & 2) — Dual-Mode (Live Microphone + Audio File) Native Pitch & Quantization
     private val _autoTuneInputMode = MutableStateFlow(AutoTuneInputMode.MICROPHONE)
@@ -2286,8 +2328,266 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         applyAutoTuneQuantizerConfig { AutoTuneQuantizerConfig() }
     }
 
+    // ---- Selected Arrangement Tracks Export (WAV / FLAC / MP3) ----
+
+    fun openArrangementTrackExportDialog() {
+        val currentArrangement = arrangementState.value
+        val defaultName = ArrangementExportPlanner.defaultFileName(currentArrangement.projectName)
+        val initialPlan = ArrangementExportPlanner.buildPlan(
+            arrangement = currentArrangement,
+            mixerConfig = mixerConfig.value,
+            routingState = mixerRoutingState.value,
+            selectedTrackIds = emptySet(),
+            settings = _arrangementExportUiState.value.settings.copy(fileName = defaultName)
+        )
+        val eligibleIds = initialPlan.eligibleTracks.map { it.trackId }.toSet()
+        _arrangementExportUiState.update { prev ->
+            // Pre-select previously chosen eligible tracks if still valid, else all eligible audio tracks
+            val kept = prev.selectedTrackIds.intersect(eligibleIds)
+            val nextSelection = if (kept.isNotEmpty()) kept else eligibleIds
+            val nextSettings = if (prev.settings.fileName.isBlank() ||
+                prev.settings.fileName == "DXR_Project_SelectedTracks_Export"
+            ) {
+                prev.settings.copy(fileName = defaultName)
+            } else {
+                prev.settings
+            }
+            prev.copy(
+                isDialogOpen = true,
+                selectedTrackIds = nextSelection,
+                settings = nextSettings,
+                lastResult = null,
+                errorMessage = null,
+                wasCancelled = false
+            )
+        }
+    }
+
+    fun dismissArrangementTrackExportDialog() {
+        if (_arrangementExportUiState.value.isExporting) return
+        _arrangementExportUiState.update {
+            it.copy(
+                isDialogOpen = false,
+                progress = null,
+                errorMessage = null,
+                wasCancelled = false
+            )
+        }
+    }
+
+    fun toggleArrangementExportTrack(trackId: String) {
+        if (_arrangementExportUiState.value.isExporting) return
+        _arrangementExportUiState.update { state ->
+            val next = state.selectedTrackIds.toMutableSet()
+            if (!next.add(trackId)) {
+                next.remove(trackId)
+            }
+            state.copy(
+                selectedTrackIds = next,
+                lastResult = null,
+                errorMessage = null,
+                wasCancelled = false
+            )
+        }
+    }
+
+    fun selectAllArrangementExportTracks() {
+        if (_arrangementExportUiState.value.isExporting) return
+        val allEligible = arrangementExportPlan.value.eligibleTracks.map { it.trackId }.toSet()
+        _arrangementExportUiState.update {
+            it.copy(
+                selectedTrackIds = allEligible,
+                lastResult = null,
+                errorMessage = null,
+                wasCancelled = false
+            )
+        }
+    }
+
+    fun deselectAllArrangementExportTracks() {
+        if (_arrangementExportUiState.value.isExporting) return
+        _arrangementExportUiState.update {
+            it.copy(
+                selectedTrackIds = emptySet(),
+                lastResult = null,
+                errorMessage = null,
+                wasCancelled = false
+            )
+        }
+    }
+
+    fun updateArrangementExportSettings(transform: (ArrangementExportSettings) -> ArrangementExportSettings) {
+        if (_arrangementExportUiState.value.isExporting) return
+        _arrangementExportUiState.update { state ->
+            state.copy(
+                settings = transform(state.settings),
+                lastResult = null,
+                errorMessage = null,
+                wasCancelled = false
+            )
+        }
+    }
+
+    fun cancelArrangementSelectedTracksExport() {
+        arrangementExportCancelFlag.set(true)
+        arrangementExportJob?.cancel()
+    }
+
+    fun startArrangementSelectedTracksExportToSaf(destUri: Uri) {
+        val uiSnap = _arrangementExportUiState.value
+        if (uiSnap.isExporting) return
+
+        // Snapshot immutable arrangement + mixer + routing state so live editing/playback is never mutated
+        val arrSnap = arrangementState.value
+        val mixSnap = mixerConfig.value
+        val routingSnap = mixerRoutingState.value
+        val selectedIds = uiSnap.selectedTrackIds
+        val settings = uiSnap.settings
+
+        val plan = ArrangementExportPlanner.buildPlan(
+            arrangement = arrSnap,
+            mixerConfig = mixSnap,
+            routingState = routingSnap,
+            selectedTrackIds = selectedIds,
+            settings = settings
+        )
+        if (!plan.canExport) {
+            _arrangementExportUiState.update {
+                it.copy(errorMessage = plan.validationError ?: "Select at least one audio track to export.")
+            }
+            return
+        }
+
+        // Prevent overwriting any source clip URI
+        val destUriStr = destUri.toString()
+        val sourceUris = plan.selectedClips.map { it.sourceUri }.toSet()
+        if (destUriStr in sourceUris) {
+            _arrangementExportUiState.update {
+                it.copy(errorMessage = "Destination file matches an active source clip. Choose a new file name.")
+            }
+            return
+        }
+
+        val cancelFlag = AtomicBoolean(false)
+        arrangementExportCancelFlag = cancelFlag
+        arrangementExportJob?.cancel()
+
+        _arrangementExportUiState.update {
+            it.copy(
+                isExporting = true,
+                progress = null,
+                lastResult = null,
+                errorMessage = null,
+                wasCancelled = false
+            )
+        }
+
+        arrangementExportJob = viewModelScope.launch(Dispatchers.IO) {
+            val exportCacheDir = File(appContext.cacheDir, "dxr_exports").apply { mkdirs() }
+            val tempOutFile = File(
+                exportCacheDir,
+                "dxr_export_${System.currentTimeMillis()}.${settings.format.extension}"
+            )
+            var safWriteSucceeded = false
+            try {
+                val exporter = ArrangementTrackExporter(
+                    decoderOpener = DxrAudioDecoderOpener.forAndroidContext(appContext)
+                )
+                val renderResult = exporter.exportToFile(
+                    arrangement = arrSnap,
+                    mixerConfig = mixSnap,
+                    routingState = routingSnap,
+                    selectedTrackIds = selectedIds,
+                    settings = settings,
+                    outputFile = tempOutFile,
+                    cancelFlag = cancelFlag,
+                    onProgress = { progress ->
+                        _arrangementExportUiState.update { current ->
+                            if (current.isExporting) current.copy(progress = progress) else current
+                        }
+                    }
+                )
+
+                val report = renderResult.getOrElse { err ->
+                    throw err
+                }
+
+                if (cancelFlag.get()) {
+                    throw CancellationException("Export cancelled before saving file.")
+                }
+
+                // Stream finalized file in bounded 32 KB chunks to the SAF destination document
+                val outStream = appContext.contentResolver.openOutputStream(destUri, "wt")
+                    ?: throw IllegalStateException("Unable to open destination file for writing.")
+
+                outStream.use { os ->
+                    FileInputStream(tempOutFile).use { fis ->
+                        val copyBuf = ByteArray(32_768)
+                        while (true) {
+                            if (cancelFlag.get()) {
+                                throw CancellationException("Export cancelled while saving to storage.")
+                            }
+                            val n = fis.read(copyBuf)
+                            if (n <= 0) break
+                            os.write(copyBuf, 0, n)
+                        }
+                    }
+                    os.flush()
+                }
+                safWriteSucceeded = true
+
+                val finalizedReport = report.copy(outputTarget = destUriStr)
+                _arrangementExportUiState.update {
+                    it.copy(
+                        isExporting = false,
+                        progress = null,
+                        lastResult = finalizedReport,
+                        errorMessage = null,
+                        wasCancelled = false
+                    )
+                }
+                postStatus(
+                    "Exported ${finalizedReport.displayFileName} (${finalizedReport.format.displayName}, " +
+                        "${finalizedReport.selectedTrackCount} track(s))"
+                )
+            } catch (_: CancellationException) {
+                runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, destUri) }
+                _arrangementExportUiState.update {
+                    it.copy(
+                        isExporting = false,
+                        progress = null,
+                        lastResult = null,
+                        errorMessage = null,
+                        wasCancelled = true
+                    )
+                }
+            } catch (t: Throwable) {
+                if (!safWriteSucceeded) {
+                    runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, destUri) }
+                }
+                _arrangementExportUiState.update {
+                    it.copy(
+                        isExporting = false,
+                        progress = null,
+                        lastResult = null,
+                        errorMessage = t.message ?: "Selected tracks export failed.",
+                        wasCancelled = false
+                    )
+                }
+            } finally {
+                runCatching {
+                    if (tempOutFile.exists()) {
+                        tempOutFile.delete()
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
+        arrangementExportCancelFlag.set(true)
+        arrangementExportJob?.cancel()
         autoTuneTunerController.release()
         autoTuneFileController.release()
         waveformJobs.values.forEach { it.cancel() }

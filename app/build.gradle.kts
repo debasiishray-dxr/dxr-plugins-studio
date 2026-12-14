@@ -467,7 +467,10 @@ val buildDxrAutoTuneHostJni = tasks.register<BuildDxrAutoTuneHostJniTask>("build
     cppRoot.file("src/dxr_audio_decoder.cpp"),
     cppRoot.file("src/dxr_audio_decoder_jni.cpp"),
     cppRoot.file("src/dxr_pitch_shifter.cpp"),
-    cppRoot.file("src/dxr_pitch_shifter_jni.cpp")
+    cppRoot.file("src/dxr_pitch_shifter_jni.cpp"),
+    cppRoot.file("src/dxr_flac_encoder.cpp"),
+    cppRoot.file("src/dxr_mp3_encoder.cpp"),
+    cppRoot.file("src/dxr_audio_encoder_jni.cpp")
   )
   includeDir.set(cppRoot.dir("include"))
   ndkDirPath.set(resolvedNdkDirPath)
@@ -486,6 +489,8 @@ tasks.register<RunDxrAutoTuneNativeCppTestsTask>("runDxrAutoTuneNativeCppTests")
     cppRoot.file("src/dxr_autotune_engine.cpp"),
     cppRoot.file("src/dxr_audio_decoder.cpp"),
     cppRoot.file("src/dxr_pitch_shifter.cpp"),
+    cppRoot.file("src/dxr_flac_encoder.cpp"),
+    cppRoot.file("src/dxr_mp3_encoder.cpp"),
     cppRoot.file("tests/dxr_autotune_native_test.cpp")
   )
   includeDir.set(cppRoot.dir("include"))

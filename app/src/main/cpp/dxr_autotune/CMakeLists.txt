@@ -13,6 +13,9 @@ add_library(
     src/dxr_audio_decoder_jni.cpp
     src/dxr_pitch_shifter.cpp
     src/dxr_pitch_shifter_jni.cpp
+    src/dxr_flac_encoder.cpp
+    src/dxr_mp3_encoder.cpp
+    src/dxr_audio_encoder_jni.cpp
 )
 
 target_include_directories(

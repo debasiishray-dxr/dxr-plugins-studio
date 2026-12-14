@@ -1,10 +1,15 @@
 package studio.dxr.pluginstudio.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import studio.dxr.pluginstudio.audio.decoder.DxrSharedAudioDecoder
@@ -98,6 +103,24 @@ private data class NavTabSpec(
     val unselectedIcon: ImageVector
 )
 
+private data class SafAudioExportRequest(
+    val mimeType: String,
+    val suggestedFileName: String
+)
+
+private class CreateAudioDocumentContract : ActivityResultContract<SafAudioExportRequest, Uri?>() {
+    override fun createIntent(context: Context, input: SafAudioExportRequest): Intent {
+        return Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(input.mimeType)
+            .putExtra(Intent.EXTRA_TITLE, input.suggestedFileName)
+    }
+
+    override fun parseResult(resultCode: Int, intent: Intent?): Uri? {
+        return if (resultCode == Activity.RESULT_OK) intent?.data else null
+    }
+}
+
 private val StudioNavTabs = listOf(
     NavTabSpec(AppDestination.HOME, "Home", Icons.Filled.Home, Icons.Outlined.Home),
     NavTabSpec(AppDestination.PLUGINS, "Plugins", Icons.Filled.Extension, Icons.Outlined.Extension),
@@ -153,6 +176,8 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
     val autoTuneTunerState by viewModel.autoTuneTunerState.collectAsStateWithLifecycle()
     val autoTuneFileState by viewModel.autoTuneFileState.collectAsStateWithLifecycle()
     val autoTuneQuickPickFiles by viewModel.autoTuneQuickPickFiles.collectAsStateWithLifecycle()
+    val arrangementExportUiState by viewModel.arrangementExportUiState.collectAsStateWithLifecycle()
+    val arrangementExportPlan by viewModel.arrangementExportPlan.collectAsStateWithLifecycle()
     var hasRequestedNotificationPermission by rememberSaveable { mutableStateOf(false) }
 
     // Runtime RECORD_AUDIO permission launcher for DXR Custom AutoTune Stage 1 (Live Microphone mode only)
@@ -366,6 +391,13 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
         contract = ActivityResultContracts.CreateDocument("audio/wav")
     ) { uri ->
         uri?.let { viewModel.exportAutoTuneCorrectedWavToSaf(it) }
+    }
+
+    // SAF launcher for Selected Arrangement Tracks Export (dynamic MIME: audio/wav, audio/flac, audio/mpeg)
+    val arrangementSelectedTracksExportLauncher = rememberLauncherForActivityResult(
+        contract = CreateAudioDocumentContract()
+    ) { uri ->
+        uri?.let { viewModel.startArrangementSelectedTracksExportToSaf(it) }
     }
 
     BoxWithConstraints(
@@ -738,7 +770,25 @@ fun DxrStudioApp(viewModel: StudioViewModel) {
                                     DxrSharedAudioDecoder.SAF_AUDIO_MIME_TYPES + "*/*"
                                 )
                             },
-                            onOpenScreenMode = { showScreenModeDialog = true }
+                            onOpenScreenMode = { showScreenModeDialog = true },
+                            exportUiState = arrangementExportUiState,
+                            exportPlan = arrangementExportPlan,
+                            onOpenExportSelectedTracks = { viewModel.openArrangementTrackExportDialog() },
+                            onDismissExportSelectedTracks = { viewModel.dismissArrangementTrackExportDialog() },
+                            onToggleExportTrack = { viewModel.toggleArrangementExportTrack(it) },
+                            onSelectAllExportTracks = { viewModel.selectAllArrangementExportTracks() },
+                            onDeselectAllExportTracks = { viewModel.deselectAllArrangementExportTracks() },
+                            onUpdateExportSettings = { viewModel.updateArrangementExportSettings(it) },
+                            onConfirmExportSelectedTracks = {
+                                val settings = arrangementExportUiState.settings
+                                arrangementSelectedTracksExportLauncher.launch(
+                                    SafAudioExportRequest(
+                                        mimeType = settings.format.mimeType,
+                                        suggestedFileName = settings.fullFileName()
+                                    )
+                                )
+                            },
+                            onCancelExportSelectedTracks = { viewModel.cancelArrangementSelectedTracksExport() }
                         )
 
                         AppDestination.PROJECTS -> ProjectBrowserScreen(

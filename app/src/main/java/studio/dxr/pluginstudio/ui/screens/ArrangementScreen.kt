@@ -79,6 +79,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import studio.dxr.pluginstudio.arrangement.ArrangementExportPlan
+import studio.dxr.pluginstudio.arrangement.ArrangementExportSettings
 import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackState
 import studio.dxr.pluginstudio.arrangement.ArrangementPlaybackStatus
 import studio.dxr.pluginstudio.data.PluginEntity
@@ -93,6 +95,8 @@ import studio.dxr.pluginstudio.model.ClipWaveformState
 import studio.dxr.pluginstudio.playback.GlobalTransportMath
 import studio.dxr.pluginstudio.ui.components.ArrangementClipBlock
 import studio.dxr.pluginstudio.ui.components.ArrangementSelectedClipBar
+import studio.dxr.pluginstudio.ui.components.ArrangementSelectedExportDialog
+import studio.dxr.pluginstudio.ui.components.ArrangementSelectedExportUiState
 import studio.dxr.pluginstudio.ui.components.ArrangementTimelineRuler
 import studio.dxr.pluginstudio.ui.components.ArrangementToolbar
 import studio.dxr.pluginstudio.ui.components.ArrangementTrackHeader
@@ -174,6 +178,16 @@ fun ArrangementScreen(
     onSetTimeSignature: (Int, Int) -> Unit = { _, _ -> },
     onRelinkClip: (String) -> Unit = {},
     onOpenScreenMode: () -> Unit = {},
+    exportUiState: ArrangementSelectedExportUiState = ArrangementSelectedExportUiState(),
+    exportPlan: ArrangementExportPlan? = null,
+    onOpenExportSelectedTracks: () -> Unit = {},
+    onDismissExportSelectedTracks: () -> Unit = {},
+    onToggleExportTrack: (String) -> Unit = {},
+    onSelectAllExportTracks: () -> Unit = {},
+    onDeselectAllExportTracks: () -> Unit = {},
+    onUpdateExportSettings: ((ArrangementExportSettings) -> ArrangementExportSettings) -> Unit = {},
+    onConfirmExportSelectedTracks: () -> Unit = {},
+    onCancelExportSelectedTracks: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -523,7 +537,8 @@ fun ArrangementScreen(
             autoFollowPlayhead = autoFollowPlayhead,
             onToggleAutoFollow = { autoFollowPlayhead = !autoFollowPlayhead },
             timeSignatureLabel = state.timeSignatureLabel,
-            onTimeSignatureChange = onSetTimeSignature
+            onTimeSignatureChange = onSetTimeSignature,
+            onOpenExportSelectedTracks = onOpenExportSelectedTracks
         )
 
         if (state.isImportingWavs) {
@@ -1202,6 +1217,20 @@ fun ArrangementScreen(
                 onAddWavClip(trackId, wav)
                 showLibraryPickerDialog = false
             }
+        )
+    }
+
+    if (exportUiState.isDialogOpen && exportPlan != null) {
+        ArrangementSelectedExportDialog(
+            uiState = exportUiState,
+            plan = exportPlan,
+            onDismiss = onDismissExportSelectedTracks,
+            onToggleTrack = onToggleExportTrack,
+            onSelectAll = onSelectAllExportTracks,
+            onDeselectAll = onDeselectAllExportTracks,
+            onUpdateSettings = onUpdateExportSettings,
+            onStartExport = onConfirmExportSelectedTracks,
+            onCancelExport = onCancelExportSelectedTracks
         )
     }
 }

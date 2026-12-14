@@ -1,5 +1,6 @@
 #include "dxr_autotune_engine.h"
 #include "dxr_audio_decoder.h"
+#include "dxr_audio_encoder.h"
 #include "dxr_pitch_shifter.h"
 
 #include <cassert>
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -483,6 +485,264 @@ int main() {
         ++passed;
     }
 
-    std::cout << "[PASS] Native C++ DXR AutoTune checks passed: " << passed << "/7\n";
+    // 8. Native DXR FLAC Encoder: 16-bit & 24-bit, Mono & Stereo lossless round-trip through dr_flac
+    {
+        struct MemSink {
+            std::vector<uint8_t> bytes;
+            static bool write(void* ud, const uint8_t* data, size_t size) {
+                auto* s = static_cast<MemSink*>(ud);
+                s->bytes.insert(s->bytes.end(), data, data + size);
+                return true;
+            }
+            static bool patch(void* ud, int64_t offset, const uint8_t* data, size_t size) {
+                auto* s = static_cast<MemSink*>(ud);
+                if (offset < 0 || static_cast<size_t>(offset) + size > s->bytes.size()) return false;
+                std::memcpy(s->bytes.data() + offset, data, size);
+                return true;
+            }
+        };
+        struct MemSource {
+            const std::vector<uint8_t>* bytes = nullptr;
+            size_t pos = 0;
+            static size_t read(void* ud, void* dst, size_t n) {
+                auto* s = static_cast<MemSource*>(ud);
+                const size_t avail = s->bytes->size() - s->pos;
+                const size_t take = std::min(avail, n);
+                if (take > 0) {
+                    std::memcpy(dst, s->bytes->data() + s->pos, take);
+                    s->pos += take;
+                }
+                return take;
+            }
+            static bool seek(void* ud, int64_t offset, dxr::autotune::SeekOrigin origin) {
+                auto* s = static_cast<MemSource*>(ud);
+                int64_t next = 0;
+                if (origin == dxr::autotune::SeekOrigin::SET) next = offset;
+                else if (origin == dxr::autotune::SeekOrigin::CUR) next = static_cast<int64_t>(s->pos) + offset;
+                else next = static_cast<int64_t>(s->bytes->size()) + offset;
+                if (next < 0 || next > static_cast<int64_t>(s->bytes->size())) return false;
+                s->pos = static_cast<size_t>(next);
+                return true;
+            }
+            static bool tell(void* ud, int64_t* out) {
+                auto* s = static_cast<MemSource*>(ud);
+                *out = static_cast<int64_t>(s->pos);
+                return true;
+            }
+        };
+
+        const int configs[][3] = {
+            {44100, 2, 16},
+            {48000, 2, 24},
+            {44100, 1, 16},
+            {96000, 2, 24}
+        };
+        for (const auto& c : configs) {
+            const int sr = c[0];
+            const int ch = c[1];
+            const int bps = c[2];
+            const int frames = 10000;  // spans multiple 4096-frame FLAC blocks + partial final block
+            std::vector<float> pcm(static_cast<size_t>(frames * ch));
+            for (int i = 0; i < frames; ++i) {
+                const double t = static_cast<double>(i) / sr;
+                const float l = static_cast<float>(0.55 * std::sin(kTwoPi * 440.0 * t) + 0.15 * std::sin(kTwoPi * 880.0 * t));
+                const float r = static_cast<float>(0.45 * std::sin(kTwoPi * 660.0 * t));
+                pcm[static_cast<size_t>(i * ch)] = l;
+                if (ch == 2) pcm[static_cast<size_t>(i * ch + 1)] = r;
+            }
+
+            MemSink sink;
+            dxr::encoder::DxrFlacEncoder enc;
+            dxr::encoder::AudioEncoderConfig cfg{};
+            cfg.format = dxr::encoder::OutputCodecFormat::FLAC;
+            cfg.sample_rate = sr;
+            cfg.channels = ch;
+            cfg.bits_per_sample = bps;
+            assert(enc.open(cfg, &MemSink::write, &MemSink::patch, &sink));
+            for (int pos = 0; pos < frames; pos += 1024) {
+                const int blk = std::min(1024, frames - pos);
+                assert(enc.encodeInterleavedFloat(pcm.data() + static_cast<size_t>(pos * ch), blk));
+            }
+            assert(enc.finish());
+            assert(sink.bytes.size() > 42);
+            assert(sink.bytes[0] == 'f' && sink.bytes[1] == 'L' && sink.bytes[2] == 'a' && sink.bytes[3] == 'C');
+
+            // Decode back with dr_flac via DxrAudioDecoder
+            MemSource src{&sink.bytes, 0};
+            DxrAudioDecoder dec;
+            assert(dec.openFromCallbacks(AudioCodecFormat::FLAC, &MemSource::read, &MemSource::seek, &MemSource::tell, nullptr, &src, true));
+            const auto info = dec.info();
+            assert(info.format == AudioCodecFormat::FLAC);
+            assert(info.sample_rate == sr);
+            assert(info.channels == ch);
+            assert(info.bits_per_sample == bps);
+            assert(info.total_pcm_frames == frames);
+
+            std::vector<float> decoded(static_cast<size_t>(frames * ch));
+            int64_t got = 0;
+            while (got < frames) {
+                const int64_t r = dec.readInterleavedFloat(decoded.data() + static_cast<size_t>(got * ch), 1024);
+                if (r <= 0) break;
+                got += r;
+            }
+            assert(got == frames);
+
+            double max_err = 0.0;
+            for (size_t i = 0; i < pcm.size(); ++i) {
+                max_err = std::max(max_err, static_cast<double>(std::abs(decoded[i] - pcm[i])));
+            }
+            const double tol = (bps == 16) ? (1.5 / 32768.0) : (2.0 / 8388608.0);
+            assert(max_err <= tol);
+        }
+        std::cout << "[BENCH] Native DXR FLAC Encoder: 16/24-bit Mono/Stereo lossless round-trip verified via dr_flac\n";
+        ++passed;
+    }
+
+    // 9. Native DXR MP3 Encoder: 128/192/256/320 kbps & 32/44.1/48 kHz Mono/Stereo round-trip via dr_mp3
+    {
+        struct MemSink {
+            std::vector<uint8_t> bytes;
+            static bool write(void* ud, const uint8_t* data, size_t size) {
+                auto* s = static_cast<MemSink*>(ud);
+                s->bytes.insert(s->bytes.end(), data, data + size);
+                return true;
+            }
+            static bool patch(void* ud, int64_t offset, const uint8_t* data, size_t size) {
+                auto* s = static_cast<MemSink*>(ud);
+                if (offset < 0 || static_cast<size_t>(offset) + size > s->bytes.size()) return false;
+                std::memcpy(s->bytes.data() + offset, data, size);
+                return true;
+            }
+        };
+        struct MemSource {
+            const std::vector<uint8_t>* bytes = nullptr;
+            size_t pos = 0;
+            static size_t read(void* ud, void* dst, size_t n) {
+                auto* s = static_cast<MemSource*>(ud);
+                const size_t avail = s->bytes->size() - s->pos;
+                const size_t take = std::min(avail, n);
+                if (take > 0) {
+                    std::memcpy(dst, s->bytes->data() + s->pos, take);
+                    s->pos += take;
+                }
+                return take;
+            }
+            static bool seek(void* ud, int64_t offset, dxr::autotune::SeekOrigin origin) {
+                auto* s = static_cast<MemSource*>(ud);
+                int64_t next = 0;
+                if (origin == dxr::autotune::SeekOrigin::SET) next = offset;
+                else if (origin == dxr::autotune::SeekOrigin::CUR) next = static_cast<int64_t>(s->pos) + offset;
+                else next = static_cast<int64_t>(s->bytes->size()) + offset;
+                if (next < 0 || next > static_cast<int64_t>(s->bytes->size())) return false;
+                s->pos = static_cast<size_t>(next);
+                return true;
+            }
+            static bool tell(void* ud, int64_t* out) {
+                auto* s = static_cast<MemSource*>(ud);
+                *out = static_cast<int64_t>(s->pos);
+                return true;
+            }
+        };
+
+        const int configs[][3] = {
+            {44100, 2, 192},
+            {48000, 2, 320},
+            {44100, 1, 128},
+            {32000, 2, 256}
+        };
+        for (const auto& c : configs) {
+            const int sr = c[0];
+            const int ch = c[1];
+            const int kbps = c[2];
+            const int frames = sr;  // 1.0 second
+            std::vector<float> pcm(static_cast<size_t>(frames * ch));
+            for (int i = 0; i < frames; ++i) {
+                const double t = static_cast<double>(i) / sr;
+                const float l = static_cast<float>(0.50 * std::sin(kTwoPi * 440.0 * t));
+                const float r = static_cast<float>(0.40 * std::sin(kTwoPi * 660.0 * t));
+                pcm[static_cast<size_t>(i * ch)] = l;
+                if (ch == 2) pcm[static_cast<size_t>(i * ch + 1)] = r;
+            }
+
+            MemSink sink;
+            dxr::encoder::DxrMp3Encoder enc;
+            dxr::encoder::AudioEncoderConfig cfg{};
+            cfg.format = dxr::encoder::OutputCodecFormat::MP3;
+            cfg.sample_rate = sr;
+            cfg.channels = ch;
+            cfg.bitrate_kbps = kbps;
+            assert(enc.open(cfg, &MemSink::write, &MemSink::patch, &sink));
+            for (int pos = 0; pos < frames; pos += 1024) {
+                const int blk = std::min(1024, frames - pos);
+                assert(enc.encodeInterleavedFloat(pcm.data() + static_cast<size_t>(pos * ch), blk));
+            }
+            assert(enc.finish());
+            assert(sink.bytes.size() > 1024);
+            assert(sink.bytes[0] == 0xFFu && (sink.bytes[1] & 0xE0u) == 0xE0u);
+
+            // Decode back with dr_mp3 via DxrAudioDecoder
+            MemSource src{&sink.bytes, 0};
+            DxrAudioDecoder dec;
+            assert(dec.openFromCallbacks(AudioCodecFormat::MP3, &MemSource::read, &MemSource::seek, &MemSource::tell, nullptr, &src, true));
+            const auto info = dec.info();
+            assert(info.format == AudioCodecFormat::MP3);
+            assert(info.sample_rate == sr);
+            assert(info.channels == ch);
+
+            std::vector<float> decoded;
+            std::vector<float> blk(static_cast<size_t>(1024 * ch));
+            while (true) {
+                const int64_t r = dec.readInterleavedFloat(blk.data(), 1024);
+                if (r <= 0) break;
+                decoded.insert(decoded.end(), blk.begin(), blk.begin() + static_cast<size_t>(r * ch));
+            }
+            const int64_t decoded_frames = static_cast<int64_t>(decoded.size()) / ch;
+            // Verify frame count exactness via Info/LAME gapless trimming
+            assert(std::abs(decoded_frames - frames) <= 64);
+
+            // Measure decoded channel 0 RMS and dominant frequency via Goertzel/YIN
+            std::vector<float> mono_l(static_cast<size_t>(decoded_frames));
+            double sum_sq = 0.0;
+            for (int64_t i = 0; i < decoded_frames; ++i) {
+                const float v = decoded[static_cast<size_t>(i * ch)];
+                mono_l[static_cast<size_t>(i)] = v;
+                if (i >= sr / 4 && i < (sr * 3) / 4) {
+                    sum_sq += static_cast<double>(v) * static_cast<double>(v);
+                }
+            }
+            const double rms_l = std::sqrt(sum_sq / (sr / 2.0));
+            const double expected_rms = 0.50 / std::sqrt(2.0);
+            const double gain_ratio = rms_l / expected_rms;
+
+            // Measure pitch with DXR YIN detector
+            DxrAutoTuneEngine pitch_chk;
+            PitchEngineConfig pcfg{};
+            pcfg.sample_rate = sr;
+            pcfg.hop_size = 512;
+            pitch_chk.configure(pcfg);
+            double freq_sum = 0.0;
+            int freq_cnt = 0;
+            for (int64_t pos = sr / 4; pos + 512 < (sr * 3) / 4; pos += 512) {
+                const auto& r = pitch_chk.processBlock(mono_l.data() + pos, 512);
+                if (r.voiced) {
+                    freq_sum += r.frequency_hz;
+                    ++freq_cnt;
+                }
+            }
+            assert(freq_cnt > 10);
+            const double mean_hz = freq_sum / freq_cnt;
+            std::cout << std::fixed << std::setprecision(2)
+                      << "[BENCH] Native DXR MP3 (" << sr << "Hz " << ch << "ch " << kbps
+                      << "kbps): frames=" << decoded_frames << "/" << frames
+                      << " bytes=" << sink.bytes.size()
+                      << " gain_ratio=" << gain_ratio
+                      << " freq=" << mean_hz << "Hz\n";
+            assert(std::abs(mean_hz - 440.0) < 2.0);
+            assert(gain_ratio > 0.85 && gain_ratio < 1.15);
+        }
+        ++passed;
+    }
+
+    std::cout << "[PASS] Native C++ DXR AutoTune checks passed: " << passed << "/9\n";
     return 0;
 }

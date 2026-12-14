@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.LibraryMusic
@@ -136,6 +137,7 @@ fun ArrangementToolbar(
     onToggleAutoFollow: () -> Unit = {},
     timeSignatureLabel: String = "4/4",
     onTimeSignatureChange: (Int, Int) -> Unit = { _, _ -> },
+    onOpenExportSelectedTracks: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val screenConfig = LocalStudioScreenConfig.current
@@ -337,6 +339,14 @@ fun ArrangementToolbar(
             containerColor = VividVioletContainer,
             onClick = onOpenLibraryPicker,
             testTag = "arrangement_add_clip_button"
+        )
+        ToolbarChipButton(
+            label = "Export Tracks",
+            icon = Icons.Filled.Download,
+            accentColor = StatusSupported,
+            containerColor = StatusSupported.copy(alpha = 0.16f),
+            onClick = onOpenExportSelectedTracks,
+            testTag = "arrangement_export_tracks_button"
         )
     }
 }
