@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "wasapi_audio_backend.h"
+#include "midi_playback_engine.h"
 
 #include <algorithm>
 #include <atomic>
@@ -58,49 +59,6 @@ struct AppState {
 
 AppState g_state;
 
-struct MidiEvent { int note; bool on; };
-class TestToneEngine final : public dxr::core::MixerEngine {
-public:
-    void note_on(int note) noexcept { push(MidiEvent{note,true}); }
-    void note_off(int note) noexcept { push(MidiEvent{note,false}); }
-    void configure_output_format(std::uint32_t rate,std::uint16_t) noexcept override {
-        sample_rate_.store(rate==0?48000:rate,std::memory_order_relaxed);
-    }
-    void process(float* out,std::size_t frames,std::uint16_t channels) noexcept override {
-        if(!out||channels==0)return;
-        consume();
-        const float rate=static_cast<float>(sample_rate_.load(std::memory_order_relaxed));
-        for(std::size_t f=0;f<frames;++f){
-            float mix=0.0f;
-            for(auto& v:voices_){if(!v.active)continue;
-                mix+=std::sin(v.phase)*v.gain;
-                v.phase+=v.step;if(v.phase>=6.28318530718f)v.phase-=6.28318530718f;
-                if(v.releasing){v.gain-=1.0f/(rate*0.08f);if(v.gain<=0.0f)v=Voice{};}
-            }
-            mix=(std::max)(-0.85f,(std::min)(mix,0.85f));
-            for(std::uint16_t c=0;c<channels;++c)out[f*channels+c]=mix;
-        }
-    }
-private:
-    struct Voice{int note=-1;float phase=0,step=0,gain=0;bool active=false,releasing=false;};
-    void push(MidiEvent e) noexcept{
-        const unsigned h=write_.load(std::memory_order_relaxed),n=(h+1u)%events_.size();
-        if(n==read_.load(std::memory_order_acquire))return;
-        events_[h]=e;write_.store(n,std::memory_order_release);
-    }
-    void consume() noexcept{
-        for(;;){unsigned t=read_.load(std::memory_order_relaxed);if(t==write_.load(std::memory_order_acquire))break;
-            MidiEvent e=events_[t];read_.store((t+1u)%events_.size(),std::memory_order_release);
-            if(e.on){Voice* dst=nullptr;for(auto&v:voices_)if(v.active&&v.note==e.note){dst=&v;break;}
-                if(!dst)for(auto&v:voices_)if(!v.active){dst=&v;break;}if(!dst)dst=&voices_[0];
-                float hz=440.0f*std::pow(2.0f,static_cast<float>(e.note-69)/12.0f);
-                *dst=Voice{e.note,0,6.28318530718f*hz/static_cast<float>(sample_rate_.load()),0.16f,true,false};
-            }else for(auto&v:voices_)if(v.active&&v.note==e.note)v.releasing=true;
-        }
-    }
-    std::array<MidiEvent,256> events_{};std::array<Voice,16> voices_{};
-    std::atomic<unsigned> write_{0},read_{0};std::atomic<std::uint32_t> sample_rate_{48000};
-};
 int qwerty_to_midi(WPARAM key,int octave_shift) noexcept{
     int n=-1;
     switch(key){
@@ -114,8 +72,8 @@ int qwerty_to_midi(WPARAM key,int octave_shift) noexcept{
     return (std::max)(0,(std::min)(127,60+octave_shift*12+n));
 }
 
-TestToneEngine g_test_tone;
-dxr::windows::WasapiAudioBackend g_audio_backend(&g_test_tone);
+dxr::windows::MidiPlaybackEngine g_midi_engine;
+dxr::windows::WasapiAudioBackend g_audio_backend(&g_midi_engine);
 bool g_audio_ready = false;
 
 COLORREF C(int r, int g, int b) { return RGB(r, g, b); }
@@ -348,7 +306,16 @@ void Paint(HWND window) {
 
 void Invalidate(HWND window) { InvalidateRect(window, nullptr, TRUE); }
 bool ensure_audio_stream(){return g_audio_ready&&g_audio_backend.start();}
-void release_held_keys(){for(int k=0;k<256;++k)if(g_state.held_notes[k]>=0){g_test_tone.note_off(g_state.held_notes[k]);g_state.held_notes[k]=-1;}}
+void prepare_midi_playback(){
+    std::array<dxr::windows::PlaybackNote,128> notes{};
+    const std::size_t count=static_cast<std::size_t>(g_state.midi_note_count);
+    for(std::size_t i=0;i<count;++i){
+        const MidiNote& note=g_state.midi_notes[i];
+        notes[i]=dxr::windows::PlaybackNote{note.beat,72-note.key,note.length};
+    }
+    g_midi_engine.set_sequence(notes.data(),count,120.0);
+}
+void release_held_keys(){for(int k=0;k<256;++k)if(g_state.held_notes[k]>=0){g_midi_engine.note_off(g_state.held_notes[k]);g_state.held_notes[k]=-1;}}
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
     switch (message) {
@@ -375,10 +342,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         const int x = LOWORD(l_param);
         const int y = HIWORD(l_param);
         if(y>=48&&y<102&&x>=18&&x<82){
-            if(!g_state.playing)g_state.playing=ensure_audio_stream();
-            else{g_audio_backend.stop();g_state.playing=false;}
+            if(!g_state.playing){prepare_midi_playback();g_midi_engine.start_transport();g_state.playing=ensure_audio_stream();}
+            else{g_audio_backend.stop();g_midi_engine.stop_transport();g_state.playing=false;}
         }else if(y>=48&&y<102&&x>=90&&x<148){
-            release_held_keys();g_audio_backend.stop();g_state.playing=false;
+            release_held_keys();g_audio_backend.stop();g_midi_engine.stop_transport();g_state.playing=false;
         }else if(y>=48&&y<102&&x>=156&&x<214){
             g_state.recording=!g_state.recording;
             if(g_state.recording){g_state.recording_start_ms=GetTickCount64();if(!g_state.playing)ensure_audio_stream();}
@@ -419,14 +386,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             if(note>=0&&ensure_audio_stream()){
                 g_state.held_notes[k]=note;g_state.held_start_ms[k]=GetTickCount64();
                 g_state.held_start_beats[k]=g_state.recording?static_cast<int>(((g_state.held_start_ms[k]-g_state.recording_start_ms)*2)/1000):0;
-                g_test_tone.note_on(note);
+                g_midi_engine.note_on(note);
             }
         }return 0;
     }
     case WM_KEYUP: {
         const int k=static_cast<int>(w_param)&0xff;
         if(k<256&&g_state.held_notes[k]>=0){
-            const int note=g_state.held_notes[k];g_test_tone.note_off(note);
+            const int note=g_state.held_notes[k];g_midi_engine.note_off(note);
             if(g_state.recording&&g_state.midi_note_count<static_cast<int>(g_state.midi_notes.size())){
                 const ULONGLONG ms=GetTickCount64()-g_state.held_start_ms[k];
                 const int len=(std::max)(1,static_cast<int>((ms*2+500)/1000));
