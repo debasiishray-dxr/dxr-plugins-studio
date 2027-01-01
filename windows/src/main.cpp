@@ -417,10 +417,10 @@ void Invalidate(HWND window) { InvalidateRect(window, nullptr, TRUE); }
 bool ensure_audio_stream(){return g_audio_ready&&g_audio_backend.start();}
 
 std::wstring utf8_to_wide(const char* value) {
-    if(value==nullptr||value[0]=='\\0')return {};
+    if(value==nullptr||value[0]=='\0')return {};
     const int length=MultiByteToWideChar(CP_UTF8,0,value,-1,nullptr,0);
     if(length<=1)return {};
-    std::wstring result(static_cast<std::size_t>(length),L'\\0');
+    std::wstring result(static_cast<std::size_t>(length),L'\0');
     MultiByteToWideChar(CP_UTF8,0,value,-1,&result[0],length);
     result.resize(static_cast<std::size_t>(length-1));
     return result;
@@ -434,12 +434,12 @@ void refresh_audio_devices() {
     for(std::uint32_t i=0;i<g_audio_device_count;++i)
         if(g_audio_devices[i].is_default){g_audio_device_index=i;break;}
     if(g_audio_device_count==0) {
-        lstrcpynW(g_audio_device_label,L"Default Audio",64);
+        lstrcpynW(g_audio_device_label,L"Default Audio",28);
         g_audio_backend.select_device(L"");
         return;
     }
     std::wstring name=utf8_to_wide(g_audio_devices[g_audio_device_index].name);
-    lstrcpynW(g_audio_device_label,name.empty()?L"Audio Device":name.c_str(),64);
+    lstrcpynW(g_audio_device_label,name.empty()?L"Audio Device":name.c_str(),28);
 }
 void apply_audio_device() {
     if(g_audio_device_count==0||g_audio_devices[g_audio_device_index].is_default) {
