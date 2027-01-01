@@ -415,6 +415,7 @@ void Paint(HWND window) {
 
 void Invalidate(HWND window) { InvalidateRect(window, nullptr, TRUE); }
 bool ensure_audio_stream(){return g_audio_ready&&g_audio_backend.start();}
+void release_held_keys();
 
 std::wstring utf8_to_wide(const char* value) {
     if(value==nullptr||value[0]=='\0')return {};
