@@ -2,7 +2,11 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include "wasapi_audio_backend.h"
+
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <array>
 #include <string>
 
@@ -38,6 +42,35 @@ struct AppState {
 };
 
 AppState g_state;
+
+class TestToneEngine final : public dxr::core::MixerEngine {
+public:
+    void set_enabled(bool enabled) noexcept { enabled_.store(enabled, std::memory_order_relaxed); }
+    void configure_output_format(std::uint32_t sample_rate, std::uint16_t) noexcept override {
+        sample_rate_.store(sample_rate == 0 ? 48000 : sample_rate, std::memory_order_relaxed);
+    }
+    void process(float* output, std::size_t frame_count, std::uint16_t channels) noexcept override {
+        if (output == nullptr || channels == 0) return;
+        const bool enabled = enabled_.load(std::memory_order_relaxed);
+        const std::uint32_t rate = sample_rate_.load(std::memory_order_relaxed);
+        const float increment = 6.28318530718f * 440.0f / static_cast<float>(rate);
+        for (std::size_t frame = 0; frame < frame_count; ++frame) {
+            const float sample = enabled ? std::sinf(phase_) * 0.12f : 0.0f;
+            phase_ += increment;
+            if (phase_ >= 6.28318530718f) phase_ -= 6.28318530718f;
+            for (std::uint16_t channel = 0; channel < channels; ++channel)
+                output[frame * channels + channel] = sample;
+        }
+    }
+private:
+    std::atomic<bool> enabled_{false};
+    std::atomic<std::uint32_t> sample_rate_{48000};
+    float phase_ = 0.0f;
+};
+
+TestToneEngine g_test_tone;
+dxr::windows::WasapiAudioBackend g_audio_backend(&g_test_tone);
+bool g_audio_ready = false;
 
 COLORREF C(int r, int g, int b) { return RGB(r, g, b); }
 
@@ -205,8 +238,8 @@ void DrawFooter(HDC dc, int width, int height) {
     Panel(dc, 0, height - 28, width, 28, C(25, 30, 37));
     Stroke(dc, 0, height - 28, width, height - 28, C(53, 61, 73));
     Text(dc, L"READY", 16, height - 20, C(101, 207, 166), 10, true);
-    Text(dc, L"Windows native build  |  Audio engine integration in progress",
-         90, height - 20, C(125, 139, 156), 10);
+    Text(dc, g_audio_ready ? L"WASAPI READY  |  PLAY = 440 Hz TEST TONE" : L"AUDIO DEVICE UNAVAILABLE",
+         90, height - 20, g_audio_ready ? C(125, 190, 160) : C(226, 145, 112), 10);
     Text(dc, L"DXR STUDIOS", width - 112, height - 20, C(108, 122, 140), 10, true);
 }
 
@@ -242,6 +275,14 @@ void Invalidate(HWND window) { InvalidateRect(window, nullptr, TRUE); }
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
     switch (message) {
+    case WM_CREATE: {
+        dxr::core::AudioFormat format{};
+        format.sample_rate = 48000;
+        format.channels = 2;
+        format.bits_per_sample = 32;
+        g_audio_ready = g_audio_backend.initialize(format);
+        return 0;
+    }
     case WM_PAINT:
         Paint(window);
         return 0;
@@ -257,8 +298,18 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         const int x = LOWORD(l_param);
         const int y = HIWORD(l_param);
         if (y >= 48 && y < 102 && x >= 18 && x < 82) {
-            g_state.playing = !g_state.playing;
+            if (g_audio_ready && !g_state.playing) {
+                g_test_tone.set_enabled(true);
+                g_state.playing = g_audio_backend.start();
+                if (!g_state.playing) g_test_tone.set_enabled(false);
+            } else if (g_state.playing) {
+                g_test_tone.set_enabled(false);
+                g_audio_backend.stop();
+                g_state.playing = false;
+            }
         } else if (y >= 48 && y < 102 && x >= 90 && x < 148) {
+            g_test_tone.set_enabled(false);
+            g_audio_backend.stop();
             g_state.playing = false;
         } else if (y >= 102 && y < 144) {
             if (x >= 202 && x < 330) g_state.view = View::Arrangement;
@@ -280,6 +331,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         return 0;
     }
     case WM_DESTROY:
+        g_test_tone.set_enabled(false);
+        g_audio_backend.shutdown();
+        g_audio_ready = false;
         PostQuitMessage(0);
         return 0;
     default:
