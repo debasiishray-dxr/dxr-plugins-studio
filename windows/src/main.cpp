@@ -35,6 +35,7 @@ struct AppState {
     View view = View::Arrangement;
     bool playing = false;
     bool recording = false;
+    double bpm = 120.0;
     int octave_shift = 0;
     ULONGLONG recording_start_ms = 0;
     std::array<int, 256> held_notes{};
@@ -132,8 +133,16 @@ void DrawTransport(HDC dc, int width) {
     Button(dc, 18, 60, 64, 30, g_state.playing ? L"PAUSE" : L"PLAY", g_state.playing);
     Button(dc, 90, 60, 58, 30, L"STOP");
     Button(dc,156,60,58,30,g_state.recording?L"REC*":L"REC",g_state.recording);
-    Text(dc, L"00:00:00", 244, 65, C(237, 241, 247), 18, true);
-    Text(dc, L"120.00 BPM", 390, 68, C(188, 198, 211), 12, true);
+    const int total_seconds = static_cast<int>(g_midi_engine.position_seconds());
+    wchar_t time_label[16]{};
+    wsprintfW(time_label, L"%02d:%02d:%02d", total_seconds / 3600,
+              (total_seconds / 60) % 60, total_seconds % 60);
+    Text(dc, time_label, 244, 65, C(237, 241, 247), 18, true);
+    Button(dc, 378, 62, 24, 26, L"-");
+    wchar_t bpm_label[24]{};
+    wsprintfW(bpm_label, L"%.2f BPM", g_state.bpm);
+    Text(dc, bpm_label, 410, 68, C(188, 198, 211), 12, true);
+    Button(dc, 500, 62, 24, 26, L"+");
     Text(dc, L"4/4", 500, 68, C(188, 198, 211), 12, true);
     Text(dc, L"48 kHz  |  32-bit float", width - 235, 68, C(130, 146, 163), 11);
 }
@@ -195,7 +204,7 @@ void DrawArrangement(HDC dc, int x, int y, int width, int height) {
         Text(dc, i == 3 ? L"Drum pattern" : L"Pattern 01",
              clip_x + 9, row_y + 25, C(22, 29, 35), 10, true);
     }
-    const int playhead_x = grid_x + 8;
+    const int playhead_x = grid_x + 8 + static_cast<int>(g_midi_engine.position_beats() * 13.5);
     Stroke(dc, playhead_x, y + 30, playhead_x, y + height, C(245, 105, 105));
     Panel(dc, playhead_x - 3, y + 27, 7, 7, C(245, 105, 105));
 }
@@ -252,6 +261,8 @@ void DrawPianoRoll(HDC dc, int x, int y, int width, int height) {
             Text(dc, number, gx + 4, y + rows * row_height + 3, C(150, 163, 180), 9);
         }
     }
+    const int playhead_x = x + key_width + static_cast<int>(g_midi_engine.position_beats() * beat_width);
+    Stroke(dc, playhead_x, y, playhead_x, y + rows * row_height, C(245, 105, 105));
     for (int i = 0; i < g_state.midi_note_count; ++i) {
         const MidiNote& note = g_state.midi_notes[i];
         const int nx = x + key_width + note.beat * beat_width + 2;
@@ -313,7 +324,7 @@ void prepare_midi_playback(){
         const MidiNote& note=g_state.midi_notes[i];
         notes[i]=dxr::windows::PlaybackNote{note.beat,72-note.key,note.length};
     }
-    g_midi_engine.set_sequence(notes.data(),count,120.0);
+    g_midi_engine.set_sequence(notes.data(),count,g_state.bpm);
 }
 void release_held_keys(){for(int k=0;k<256;++k)if(g_state.held_notes[k]>=0){g_midi_engine.note_off(g_state.held_notes[k]);g_state.held_notes[k]=-1;}}
 
@@ -325,10 +336,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         format.channels = 2;
         format.bits_per_sample = 32;
         g_audio_ready = g_audio_backend.initialize(format);
+        SetTimer(window, 1, 50, nullptr);
         return 0;
     }
     case WM_PAINT:
         Paint(window);
+        return 0;
+    case WM_TIMER:
+        Invalidate(window);
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -342,10 +357,20 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         const int x = LOWORD(l_param);
         const int y = HIWORD(l_param);
         if(y>=48&&y<102&&x>=18&&x<82){
-            if(!g_state.playing){prepare_midi_playback();g_midi_engine.start_transport();g_state.playing=ensure_audio_stream();}
-            else{g_audio_backend.stop();g_midi_engine.stop_transport();g_state.playing=false;}
+            if(!g_state.playing){
+                if(g_midi_engine.position_frames()>0) g_midi_engine.resume_transport();
+                else { prepare_midi_playback(); g_midi_engine.start_transport(); }
+                g_state.playing=ensure_audio_stream();
+            } else {
+                g_midi_engine.pause_transport();
+                g_state.playing=false;
+            }
         }else if(y>=48&&y<102&&x>=90&&x<148){
-            release_held_keys();g_audio_backend.stop();g_midi_engine.stop_transport();g_state.playing=false;
+            release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;
+        }else if(y>=48&&y<102&&x>=378&&x<402){
+            g_state.bpm=(std::max)(20.0,g_state.bpm-1.0);g_midi_engine.set_tempo(g_state.bpm);
+        }else if(y>=48&&y<102&&x>=500&&x<526){
+            g_state.bpm=(std::min)(300.0,g_state.bpm+1.0);g_midi_engine.set_tempo(g_state.bpm);
         }else if(y>=48&&y<102&&x>=156&&x<214){
             g_state.recording=!g_state.recording;
             if(g_state.recording){g_state.recording_start_ms=GetTickCount64();if(!g_state.playing)ensure_audio_stream();}
@@ -426,7 +451,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         return 0;
     }
     case WM_DESTROY:
+        KillTimer(window, 1);
         release_held_keys();
+        g_midi_engine.stop_transport();
         g_audio_backend.shutdown();
         g_audio_ready = false;
         PostQuitMessage(0);
