@@ -598,6 +598,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             g_state.bpm=(std::max)(20.0,g_state.bpm-1.0);g_midi_engine.set_tempo(g_state.bpm);
         }else if(y>=48&&y<102&&x>=500&&x<526){
             g_state.bpm=(std::min)(300.0,g_state.bpm+1.0);g_midi_engine.set_tempo(g_state.bpm);
+        }else if(y>=48&&y<102&&x>=590&&x<660){
+            g_state.metronome=!g_state.metronome;
+            g_midi_engine.set_metronome_enabled(g_state.metronome);
         }else if(y>=48&&y<102&&x>=156&&x<214){
             g_state.recording=!g_state.recording;
             if(g_state.recording){g_state.recording_start_ms=GetTickCount64();if(!g_state.playing)ensure_audio_stream();}
