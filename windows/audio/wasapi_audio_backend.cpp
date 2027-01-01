@@ -259,7 +259,11 @@ void WasapiAudioBackend::worker_main() noexcept {
                 started = false;
                 running_.store(false);
             }
-        } else if (wait == WAIT_OBJECT_0 + 2 && started) {
+        } else if (wait == WAIT_OBJECT_0 + 2) {
+            // A render event can remain queued briefly after Stop/Reset.
+            // Consume it without terminating the worker while transport is stopped;
+            // otherwise the next Play request has no worker left to restart WASAPI.
+            if (!started) continue;
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) break;
             const UINT32 available = buffer_frames - padding;
