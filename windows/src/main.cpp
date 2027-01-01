@@ -33,6 +33,13 @@ enum class View { Arrangement, Mixer, PianoRoll };
 struct AppState {
     View view = View::Arrangement;
     bool playing = false;
+    bool recording = false;
+    int octave_shift = 0;
+    ULONGLONG recording_start_ms = 0;
+    std::array<int, 256> held_notes{};
+    std::array<ULONGLONG, 256> held_start_ms{};
+    std::array<int, 256> held_start_beats{};
+    AppState() { held_notes.fill(-1); }
     int selected_track = 0;
     int track_count = 4;
     std::array<MidiNote, 128> midi_notes{};
@@ -51,30 +58,61 @@ struct AppState {
 
 AppState g_state;
 
+struct MidiEvent { int note; bool on; };
 class TestToneEngine final : public dxr::core::MixerEngine {
 public:
-    void set_enabled(bool enabled) noexcept { enabled_.store(enabled, std::memory_order_relaxed); }
-    void configure_output_format(std::uint32_t sample_rate, std::uint16_t) noexcept override {
-        sample_rate_.store(sample_rate == 0 ? 48000 : sample_rate, std::memory_order_relaxed);
+    void note_on(int note) noexcept { push(MidiEvent{note,true}); }
+    void note_off(int note) noexcept { push(MidiEvent{note,false}); }
+    void configure_output_format(std::uint32_t rate,std::uint16_t) noexcept override {
+        sample_rate_.store(rate==0?48000:rate,std::memory_order_relaxed);
     }
-    void process(float* output, std::size_t frame_count, std::uint16_t channels) noexcept override {
-        if (output == nullptr || channels == 0) return;
-        const bool enabled = enabled_.load(std::memory_order_relaxed);
-        const std::uint32_t rate = sample_rate_.load(std::memory_order_relaxed);
-        const float increment = 6.28318530718f * 440.0f / static_cast<float>(rate);
-        for (std::size_t frame = 0; frame < frame_count; ++frame) {
-            const float sample = enabled ? std::sin(phase_) * 0.12f : 0.0f;
-            phase_ += increment;
-            if (phase_ >= 6.28318530718f) phase_ -= 6.28318530718f;
-            for (std::uint16_t channel = 0; channel < channels; ++channel)
-                output[frame * channels + channel] = sample;
+    void process(float* out,std::size_t frames,std::uint16_t channels) noexcept override {
+        if(!out||channels==0)return;
+        consume();
+        const float rate=static_cast<float>(sample_rate_.load(std::memory_order_relaxed));
+        for(std::size_t f=0;f<frames;++f){
+            float mix=0.0f;
+            for(auto& v:voices_){if(!v.active)continue;
+                mix+=std::sin(v.phase)*v.gain;
+                v.phase+=v.step;if(v.phase>=6.28318530718f)v.phase-=6.28318530718f;
+                if(v.releasing){v.gain-=1.0f/(rate*0.08f);if(v.gain<=0.0f)v=Voice{};}
+            }
+            mix=(std::max)(-0.85f,(std::min)(mix,0.85f));
+            for(std::uint16_t c=0;c<channels;++c)out[f*channels+c]=mix;
         }
     }
 private:
-    std::atomic<bool> enabled_{false};
-    std::atomic<std::uint32_t> sample_rate_{48000};
-    float phase_ = 0.0f;
+    struct Voice{int note=-1;float phase=0,step=0,gain=0;bool active=false,releasing=false;};
+    void push(MidiEvent e) noexcept{
+        const unsigned h=write_.load(std::memory_order_relaxed),n=(h+1u)%events_.size();
+        if(n==read_.load(std::memory_order_acquire))return;
+        events_[h]=e;write_.store(n,std::memory_order_release);
+    }
+    void consume() noexcept{
+        for(;;){unsigned t=read_.load(std::memory_order_relaxed);if(t==write_.load(std::memory_order_acquire))break;
+            MidiEvent e=events_[t];read_.store((t+1u)%events_.size(),std::memory_order_release);
+            if(e.on){Voice* dst=nullptr;for(auto&v:voices_)if(v.active&&v.note==e.note){dst=&v;break;}
+                if(!dst)for(auto&v:voices_)if(!v.active){dst=&v;break;}if(!dst)dst=&voices_[0];
+                float hz=440.0f*std::pow(2.0f,static_cast<float>(e.note-69)/12.0f);
+                *dst=Voice{e.note,0,6.28318530718f*hz/static_cast<float>(sample_rate_.load()),0.16f,true,false};
+            }else for(auto&v:voices_)if(v.active&&v.note==e.note)v.releasing=true;
+        }
+    }
+    std::array<MidiEvent,256> events_{};std::array<Voice,16> voices_{};
+    std::atomic<unsigned> write_{0},read_{0};std::atomic<std::uint32_t> sample_rate_{48000};
 };
+int qwerty_to_midi(WPARAM key,int octave_shift) noexcept{
+    int n=-1;
+    switch(key){
+    case 'Z':n=0;break;case 'S':n=1;break;case 'X':n=2;break;case 'D':n=3;break;
+    case 'C':n=4;break;case 'V':n=5;break;case 'G':n=6;break;case 'B':n=7;break;
+    case 'H':n=8;break;case 'N':n=9;break;case 'J':n=10;break;case 'M':n=11;break;
+    case 'Q':n=12;break;case '2':n=13;break;case 'W':n=14;break;case '3':n=15;break;
+    case 'E':n=16;break;case 'R':n=17;break;case '5':n=18;break;case 'T':n=19;break;
+    case '6':n=20;break;case 'Y':n=21;break;case '7':n=22;break;case 'U':n=23;break;
+    default:return -1;}
+    return (std::max)(0,(std::min)(127,60+octave_shift*12+n));
+}
 
 TestToneEngine g_test_tone;
 dxr::windows::WasapiAudioBackend g_audio_backend(&g_test_tone);
@@ -135,7 +173,7 @@ void DrawTransport(HDC dc, int width) {
     Panel(dc, 0, 48, width, 54, C(32, 37, 46));
     Button(dc, 18, 60, 64, 30, g_state.playing ? L"PAUSE" : L"PLAY", g_state.playing);
     Button(dc, 90, 60, 58, 30, L"STOP");
-    Button(dc, 156, 60, 58, 30, L"REC");
+    Button(dc,156,60,58,30,g_state.recording?L"REC*":L"REC",g_state.recording);
     Text(dc, L"00:00:00", 244, 65, C(237, 241, 247), 18, true);
     Text(dc, L"120.00 BPM", 390, 68, C(188, 198, 211), 12, true);
     Text(dc, L"4/4", 500, 68, C(188, 198, 211), 12, true);
@@ -275,7 +313,7 @@ void DrawFooter(HDC dc, int width, int height) {
     Panel(dc, 0, height - 28, width, 28, C(25, 30, 37));
     Stroke(dc, 0, height - 28, width, height - 28, C(53, 61, 73));
     Text(dc, L"READY", 16, height - 20, C(101, 207, 166), 10, true);
-    Text(dc, g_audio_ready ? L"WASAPI READY  |  PLAY = 440 Hz TEST TONE" : L"AUDIO DEVICE UNAVAILABLE",
+    Text(dc, g_audio_ready ? L"WASAPI READY  |  QWERTY MIDI KEYBOARD" : L"AUDIO DEVICE UNAVAILABLE",
          90, height - 20, g_audio_ready ? C(125, 190, 160) : C(226, 145, 112), 10);
     Text(dc, L"DXR STUDIOS", width - 112, height - 20, C(108, 122, 140), 10, true);
 }
@@ -309,6 +347,8 @@ void Paint(HWND window) {
 }
 
 void Invalidate(HWND window) { InvalidateRect(window, nullptr, TRUE); }
+bool ensure_audio_stream(){return g_audio_ready&&g_audio_backend.start();}
+void release_held_keys(){for(int k=0;k<256;++k)if(g_state.held_notes[k]>=0){g_test_tone.note_off(g_state.held_notes[k]);g_state.held_notes[k]=-1;}}
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
     switch (message) {
@@ -334,21 +374,15 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
     case WM_LBUTTONDOWN: {
         const int x = LOWORD(l_param);
         const int y = HIWORD(l_param);
-        if (y >= 48 && y < 102 && x >= 18 && x < 82) {
-            if (g_audio_ready && !g_state.playing) {
-                g_test_tone.set_enabled(true);
-                g_state.playing = g_audio_backend.start();
-                if (!g_state.playing) g_test_tone.set_enabled(false);
-            } else if (g_state.playing) {
-                g_test_tone.set_enabled(false);
-                g_audio_backend.stop();
-                g_state.playing = false;
-            }
-        } else if (y >= 48 && y < 102 && x >= 90 && x < 148) {
-            g_test_tone.set_enabled(false);
-            g_audio_backend.stop();
-            g_state.playing = false;
-        } else if (y >= 102 && y < 144) {
+        if(y>=48&&y<102&&x>=18&&x<82){
+            if(!g_state.playing)g_state.playing=ensure_audio_stream();
+            else{g_audio_backend.stop();g_state.playing=false;}
+        }else if(y>=48&&y<102&&x>=90&&x<148){
+            release_held_keys();g_audio_backend.stop();g_state.playing=false;
+        }else if(y>=48&&y<102&&x>=156&&x<214){
+            g_state.recording=!g_state.recording;
+            if(g_state.recording){g_state.recording_start_ms=GetTickCount64();if(!g_state.playing)ensure_audio_stream();}
+        }else if(y>=102&&y<144){
             if (x >= 202 && x < 330) g_state.view = View::Arrangement;
             else if (x >= 326 && x < 414) g_state.view = View::Mixer;
             else if (x >= 410 && x < 540) g_state.view = View::PianoRoll;
@@ -374,6 +408,35 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         Invalidate(window);
         return 0;
     }
+    case WM_KEYDOWN: {
+        const int k=static_cast<int>(w_param)&0xff;
+        if((GetKeyState(VK_CONTROL)&0x8000)!=0&&(w_param==VK_UP||w_param==VK_DOWN)){
+            g_state.octave_shift=(std::max)(-2,(std::min)(2,g_state.octave_shift+(w_param==VK_UP?1:-1)));
+            Invalidate(window);return 0;
+        }
+        if(k<256&&g_state.held_notes[k]<0&&(l_param&(1LL<<30))==0){
+            const int note=qwerty_to_midi(static_cast<WPARAM>(k),g_state.octave_shift);
+            if(note>=0&&ensure_audio_stream()){
+                g_state.held_notes[k]=note;g_state.held_start_ms[k]=GetTickCount64();
+                g_state.held_start_beats[k]=g_state.recording?static_cast<int>(((g_state.held_start_ms[k]-g_state.recording_start_ms)*2)/1000):0;
+                g_test_tone.note_on(note);
+            }
+        }return 0;
+    }
+    case WM_KEYUP: {
+        const int k=static_cast<int>(w_param)&0xff;
+        if(k<256&&g_state.held_notes[k]>=0){
+            const int note=g_state.held_notes[k];g_test_tone.note_off(note);
+            if(g_state.recording&&g_state.midi_note_count<static_cast<int>(g_state.midi_notes.size())){
+                const ULONGLONG ms=GetTickCount64()-g_state.held_start_ms[k];
+                const int len=(std::max)(1,static_cast<int>((ms*2+500)/1000));
+                const int row=72-note;
+                if(row>=0&&row<14)g_state.midi_notes[g_state.midi_note_count++]=MidiNote{g_state.held_start_beats[k],row,len};
+            }
+            g_state.held_notes[k]=-1;Invalidate(window);
+        }return 0;
+    }
+    case WM_KILLFOCUS: release_held_keys();return 0;
     case WM_RBUTTONDOWN: {
         if (g_state.view == View::PianoRoll) {
             const int x = LOWORD(l_param);
@@ -396,7 +459,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         return 0;
     }
     case WM_DESTROY:
-        g_test_tone.set_enabled(false);
+        release_held_keys();
         g_audio_backend.shutdown();
         g_audio_ready = false;
         PostQuitMessage(0);
