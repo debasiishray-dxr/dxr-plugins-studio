@@ -47,7 +47,7 @@ private:
     std::atomic<bool> transport_playing_{false};
     std::atomic<std::uint64_t> position_frames_{0};
     std::atomic<std::uint64_t> transport_generation_{0};
-    std::atomic<double> bpm_{120.0};
+    std::atomic<std::uint32_t> bpm_milli_{120000};
 };
 
 } // namespace dxr::windows
