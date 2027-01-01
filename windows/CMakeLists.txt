@@ -5,7 +5,7 @@ if(POLICY CMP0091)
 endif()
 
 project(DXRPluginStudioWindows
-    VERSION 0.1.0
+    VERSION 0.2.0
     LANGUAGES CXX
 )
 
@@ -28,14 +28,32 @@ endif()
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../shared-native"
                  "${CMAKE_CURRENT_BINARY_DIR}/shared-native")
 
+add_library(dxr_wasapi STATIC
+    audio/wasapi_audio_backend.cpp
+)
+target_include_directories(dxr_wasapi PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}/audio"
+    "${CMAKE_CURRENT_LIST_DIR}/../shared-native/include"
+)
+target_compile_definitions(dxr_wasapi PRIVATE
+    WINVER=0x0601
+    _WIN32_WINNT=0x0601
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+target_link_libraries(dxr_wasapi PUBLIC dxr_core ole32 uuid avrt)
+if(MSVC)
+    target_compile_options(dxr_wasapi PRIVATE /W4 /permissive-)
+endif()
+
 add_executable(DXRPluginStudio WIN32
     src/main.cpp
 )
-
 target_include_directories(DXRPluginStudio PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/include"
 )
-
 target_compile_definitions(DXRPluginStudio PRIVATE
     WINVER=0x0601
     _WIN32_WINNT=0x0601
@@ -44,10 +62,13 @@ target_compile_definitions(DXRPluginStudio PRIVATE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
 )
-
 target_compile_features(DXRPluginStudio PRIVATE cxx_std_17)
-target_link_libraries(DXRPluginStudio PRIVATE dxr_core user32 gdi32)
-
+target_link_libraries(DXRPluginStudio PRIVATE dxr_core dxr_wasapi user32 gdi32)
 if(MSVC)
     target_compile_options(DXRPluginStudio PRIVATE /W4 /permissive-)
 endif()
+
+enable_testing()
+add_executable(dxr_wasapi_backend_tests audio/wasapi_audio_backend_tests.cpp)
+target_link_libraries(dxr_wasapi_backend_tests PRIVATE dxr_wasapi)
+add_test(NAME dxr_wasapi_backend_tests COMMAND dxr_wasapi_backend_tests)
