@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <algorithm>
 
 int main() {
     dxr::windows::MidiPlaybackEngine engine;
@@ -43,5 +44,22 @@ int main() {
     assert(engine.tempo()==300.0);
     engine.set_tempo(1.0);
     assert(engine.tempo()==20.0);
+
+    dxr::windows::MidiPlaybackEngine soft, loud;
+    soft.configure_output_format(48000,1);
+    loud.configure_output_format(48000,1);
+    const dxr::windows::PlaybackNote soft_note[]={{0,60,1,32}};
+    const dxr::windows::PlaybackNote loud_note[]={{0,60,1,127}};
+    soft.set_sequence(soft_note,1,120.0);
+    loud.set_sequence(loud_note,1,120.0);
+    soft.start_transport();
+    loud.start_transport();
+    std::array<float,256> soft_audio{}, loud_audio{};
+    soft.process(soft_audio.data(),256,1);
+    loud.process(loud_audio.data(),256,1);
+    float soft_peak=0.0f, loud_peak=0.0f;
+    for(float v:soft_audio) soft_peak=(std::max)(soft_peak,std::fabs(v));
+    for(float v:loud_audio) loud_peak=(std::max)(loud_peak,std::fabs(v));
+    assert(loud_peak>soft_peak*3.0f);
     return 0;
 }
