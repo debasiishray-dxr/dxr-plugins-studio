@@ -220,9 +220,11 @@ void WasapiAudioBackend::worker_main() noexcept {
     if (SUCCEEDED(hr)) hr = client->SetEventHandle(audio_event);
     if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&render));
     std::vector<float> mixed;
+    UINT32 buffer_frames = 0;
+    if (SUCCEEDED(hr)) hr = client->GetBufferSize(&buffer_frames);
     if (SUCCEEDED(hr)) {
         try {
-            mixed.resize(static_cast<std::size_t>(client->GetBufferSize()) * mix_format->nChannels);
+            mixed.resize(static_cast<std::size_t>(buffer_frames) * mix_format->nChannels);
         } catch (...) {
             hr = E_OUTOFMEMORY;
         }
@@ -251,7 +253,7 @@ void WasapiAudioBackend::worker_main() noexcept {
         } else if (wait == WAIT_OBJECT_0 + 3 && started) {
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) break;
-            const UINT32 available = client->GetBufferSize() - padding;
+            const UINT32 available = buffer_frames - padding;
             if (available == 0) continue;
             BYTE* output = nullptr;
             if (FAILED(render->GetBuffer(available, &output))) break;
