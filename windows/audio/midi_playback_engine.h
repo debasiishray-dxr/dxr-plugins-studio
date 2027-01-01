@@ -17,6 +17,8 @@ public:
     void note_off(int note) noexcept;
     void set_sequence(const PlaybackNote* notes, std::size_t count, double bpm) noexcept;
     void set_tempo(double bpm) noexcept;
+    void set_metronome_enabled(bool enabled) noexcept;
+    bool metronome_enabled() const noexcept;
     double tempo() const noexcept;
     void start_transport() noexcept;
     void pause_transport() noexcept;
@@ -48,6 +50,9 @@ private:
     std::atomic<std::uint64_t> position_frames_{0};
     std::atomic<std::uint64_t> transport_generation_{0};
     std::atomic<std::uint32_t> bpm_milli_{120000};
+    std::atomic<bool> metronome_enabled_{false};
+    float metronome_phase_=0.0f, metronome_step_=0.0f;
+    std::uint32_t metronome_remaining_=0, metronome_total_=0;
 };
 
 } // namespace dxr::windows
