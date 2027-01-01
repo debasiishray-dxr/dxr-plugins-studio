@@ -47,9 +47,35 @@ jobs:
           if (!(Test-Path $exe)) {
             throw "DXRPluginStudio.exe was not produced."
           }
-          $headers = dumpbin /headers $exe | Out-String
-          if ($headers -notmatch "14C machine") {
-            throw "Expected a 32-bit x86 PE executable (machine 0x14C)."
+
+          $stream = [System.IO.File]::OpenRead($exe)
+          $reader = $null
+          try {
+            $reader = [System.IO.BinaryReader]::new($stream)
+            if ($reader.ReadUInt16() -ne 0x5A4D) {
+              throw "Invalid DOS MZ signature."
+            }
+
+            $stream.Position = 0x3C
+            $peOffset = $reader.ReadInt32()
+            if ($peOffset -lt 0 -or $peOffset -gt ($stream.Length - 6)) {
+              throw "Invalid PE header offset."
+            }
+
+            $stream.Position = $peOffset
+            $signature = $reader.ReadBytes(4)
+            if ($signature.Length -ne 4 -or $signature[0] -ne 0x50 -or $signature[1] -ne 0x45 -or $signature[2] -ne 0 -or $signature[3] -ne 0) {
+              throw "Invalid PE signature."
+            }
+
+            $machine = $reader.ReadUInt16()
+            if ($machine -ne 0x014C) {
+              throw ("Expected x86 PE machine 0x014C, got 0x{0:X4}." -f $machine)
+            }
+            Write-Host "Verified 32-bit x86 PE executable (machine 0x014C)."
+          }
+          finally {
+            if ($reader) { $reader.Dispose() } else { $stream.Dispose() }
           }
 
       - name: Upload Windows x86 artifact
