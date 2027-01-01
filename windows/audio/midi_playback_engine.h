@@ -9,11 +9,11 @@
 
 namespace dxr::windows {
 
-struct PlaybackNote final { int beat = 0; int key = 60; int length = 1; };
+struct PlaybackNote final { int beat = 0; int key = 60; int length = 1; int velocity = 100; };
 
 class MidiPlaybackEngine final : public dxr::core::MixerEngine {
 public:
-    void note_on(int note) noexcept;
+    void note_on(int note, int velocity = 100) noexcept;
     void note_off(int note) noexcept;
     void set_sequence(const PlaybackNote* notes, std::size_t count, double bpm) noexcept;
     void set_tempo(double bpm) noexcept;
@@ -31,11 +31,11 @@ public:
     void process(float* output, std::size_t frames, std::uint16_t channels) noexcept override;
 
 private:
-    struct Event { int note; bool on; };
+    struct Event { int note; int velocity; bool on; };
     struct Voice { int note=-1; float phase=0.0f, step=0.0f, gain=0.0f; bool active=false, releasing=false; };
-    struct AtomicNote { std::atomic<int> beat{0}, key{60}, length{1}; };
+    struct AtomicNote { std::atomic<int> beat{0}, key{60}, length{1}, velocity{100}; };
     void consume_live_events() noexcept;
-    void trigger_note(int note) noexcept;
+    void trigger_note(int note, int velocity = 100) noexcept;
     void release_note(int note) noexcept;
 
     std::array<Event,256> events_{};

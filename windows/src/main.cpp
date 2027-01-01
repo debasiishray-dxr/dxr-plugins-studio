@@ -27,9 +27,10 @@ struct MidiNote {
     int beat;
     int key;
     int length;
+    int velocity = 100;
 };
 
-enum class NoteDragMode { None, Move, Resize };
+enum class NoteDragMode { None, Move, Resize, Velocity };
 
 enum class View { Arrangement, Mixer, PianoRoll };
 
@@ -55,6 +56,7 @@ struct AppState {
     int drag_original_beat = 0;
     int drag_original_key = 0;
     int drag_original_length = 1;
+    int drag_original_velocity = 100;
     std::array<Track, 8> tracks{{
         {L"Audio 01", RGB(66, 164, 190), false, false},
         {L"MIDI 01", RGB(151, 112, 218), false, false},
@@ -239,9 +241,9 @@ void DrawMixer(HDC dc, int x, int y, int width, int height) {
 void DrawPianoRoll(HDC dc, int x, int y, int width, int height) {
     Panel(dc, x, y, width, height, C(25, 30, 38));
     const int key_width = 54;
-    const int row_height = 28;
+    const int row_height = 24;
     const int beat_width = 42;
-    const int rows = (std::min)(14, (height - 34) / row_height);
+    const int rows = (std::min)(14, (height - 70) / row_height);
     const int beats = (std::max)(1, (width - key_width) / beat_width);
 
     for (int key = 0; key < rows; ++key) {
@@ -283,7 +285,21 @@ void DrawPianoRoll(HDC dc, int x, int y, int width, int height) {
         if (i == g_state.selected_note)
             Stroke(dc, nx + nw - 2, ny, nx + nw - 2, ny + row_height - 8, C(245, 226, 130));
     }
-    Text(dc, L"CLICK EMPTY: ADD   DRAG NOTE: MOVE   DRAG RIGHT EDGE: RESIZE   RIGHT CLICK: DELETE",
+    const int velocity_top = y + rows * row_height + 16;
+    const int velocity_bottom = y + height - 40;
+    const int velocity_height = (std::max)(1, velocity_bottom - velocity_top);
+    Panel(dc, x + key_width, velocity_top, width - key_width, velocity_height, C(29, 35, 44));
+    Text(dc, L"VELOCITY", x + key_width + 8, velocity_top + 3, C(137, 151, 169), 9, true);
+    for (int i = 0; i < g_state.midi_note_count; ++i) {
+        const MidiNote& note = g_state.midi_notes[i];
+        const int bar_x = x + key_width + note.beat * beat_width + 6;
+        const int bar_height = (std::max)(2, (velocity_height - 20) * note.velocity / 127);
+        if (bar_x + 14 < x + width) {
+            Panel(dc, bar_x, velocity_bottom - bar_height, 12, bar_height,
+                  i == g_state.selected_note ? C(91, 211, 178) : C(151, 112, 218));
+        }
+    }
+    Text(dc, L"CLICK EMPTY: ADD   DRAG NOTE: MOVE   DRAG EDGE: RESIZE   DRAG VELOCITY BAR: ADJUST",
          x + key_width + 12, y + height - 17, C(137, 151, 169), 9, true);
     wchar_t count_label[48]{};
     wsprintfW(count_label, L"NOTES: %d", g_state.midi_note_count);
@@ -334,7 +350,7 @@ void prepare_midi_playback(){
     const std::size_t count=static_cast<std::size_t>(g_state.midi_note_count);
     for(std::size_t i=0;i<count;++i){
         const MidiNote& note=g_state.midi_notes[i];
-        notes[i]=dxr::windows::PlaybackNote{note.beat,72-note.key,note.length};
+        notes[i]=dxr::windows::PlaybackNote{note.beat,72-note.key,note.length,note.velocity};
     }
     g_midi_engine.set_sequence(notes.data(),count,g_state.bpm);
 }
@@ -394,16 +410,39 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 ++g_state.track_count;
                 g_state.selected_track = g_state.track_count - 1;
             }
+        } else if (g_state.view == View::PianoRoll && x >= 244 && y >= 144 + 14 * 24 + 16) {
+            RECT client{};
+            GetClientRect(window, &client);
+            const int velocity_top = 144 + 14 * 24 + 16;
+            const int velocity_bottom = client.bottom - 68;
+            g_state.selected_note = -1;
+            if (y < velocity_bottom) {
+                for (int i = g_state.midi_note_count - 1; i >= 0; --i) {
+                    const int bar_x = 244 + g_state.midi_notes[i].beat * 42 + 6;
+                    if (x >= bar_x - 2 && x <= bar_x + 14) {
+                        g_state.selected_note = i;
+                        g_state.note_drag_mode = NoteDragMode::Velocity;
+                        g_state.drag_start_x = x;
+                        g_state.drag_start_y = y;
+                        g_state.drag_original_velocity = g_state.midi_notes[i].velocity;
+                        SetCapture(window);
+                        const int range = (std::max)(1, velocity_bottom - velocity_top);
+                        g_state.midi_notes[i].velocity = (std::max)(1, (std::min)(127,
+                            (velocity_bottom - y) * 127 / range));
+                        break;
+                    }
+                }
+            }
         } else if (g_state.view == View::PianoRoll && x >= 244 && y >= 144 &&
-                   y < 144 + 14 * 28) {
+                   y < 144 + 14 * 24) {
             g_state.selected_note = -1;
             g_state.note_drag_mode = NoteDragMode::None;
             for (int i = g_state.midi_note_count - 1; i >= 0; --i) {
                 const MidiNote& note = g_state.midi_notes[i];
                 const int left = 244 + note.beat * 42 + 2;
                 const int right = 244 + (note.beat + note.length) * 42 - 2;
-                const int top = 144 + note.key * 28 + 4;
-                const int bottom = top + 20;
+                const int top = 144 + note.key * 24 + 4;
+                const int bottom = top + 16;
                 if (x >= left && x <= right && y >= top && y <= bottom) {
                     g_state.selected_note = i;
                     g_state.drag_start_x = x;
@@ -419,7 +458,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             }
             if (g_state.selected_note < 0) {
                 const int beat = (x - 244) / 42;
-                const int key = (y - 144) / 28;
+                const int key = (y - 144) / 24;
                 if (beat >= 0 && beat < 64 && key >= 0 && key < 14 &&
                     g_state.midi_note_count < static_cast<int>(g_state.midi_notes.size())) {
                     g_state.selected_note = g_state.midi_note_count;
@@ -446,16 +485,24 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             const int dx = x - g_state.drag_start_x;
             const int dy = y - g_state.drag_start_y;
             const int beat_delta = dx >= 0 ? (dx + 21) / 42 : (dx - 21) / 42;
-            const int key_delta = dy >= 0 ? (dy + 14) / 28 : (dy - 14) / 28;
+            const int key_delta = dy >= 0 ? (dy + 12) / 24 : (dy - 12) / 24;
             MidiNote& note = g_state.midi_notes[g_state.selected_note];
             if (g_state.note_drag_mode == NoteDragMode::Move) {
                 note.beat = (std::max)(0, (std::min)(64 - note.length,
                     g_state.drag_original_beat + beat_delta));
                 note.key = (std::max)(0, (std::min)(13,
                     g_state.drag_original_key + key_delta));
-            } else {
+            } else if (g_state.note_drag_mode == NoteDragMode::Resize) {
                 note.length = (std::max)(1, (std::min)(64 - g_state.drag_original_beat,
                     g_state.drag_original_length + beat_delta));
+            } else if (g_state.note_drag_mode == NoteDragMode::Velocity) {
+                RECT client{};
+                GetClientRect(window, &client);
+                const int velocity_top = 144 + 14 * 24 + 16;
+                const int velocity_bottom = client.bottom - 68;
+                const int range = (std::max)(1, velocity_bottom - velocity_top);
+                note.velocity = (std::max)(1, (std::min)(127,
+                    (velocity_bottom - y) * 127 / range));
             }
             Invalidate(window);
         }
@@ -507,7 +554,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             const int y = HIWORD(l_param);
             if (x >= 244 && y >= 144) {
                 const int beat = (x - 244) / 42;
-                const int key = (y - 144) / 28;
+                const int key = (y - 144) / 24;
                 for (int i = g_state.midi_note_count - 1; i >= 0; --i) {
                     const MidiNote& note = g_state.midi_notes[i];
                     if (note.key == key && beat >= note.beat && beat < note.beat + note.length) {
