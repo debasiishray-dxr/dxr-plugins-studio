@@ -393,7 +393,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
     case WM_KEYUP: {
         const int k=static_cast<int>(w_param)&0xff;
         if(k<256&&g_state.held_notes[k]>=0){
-            const int note=g_state.held_notes[k];g_test_tone.note_off(note);
+            const int note=g_state.held_notes[k];g_midi_engine.note_off(note);
             if(g_state.recording&&g_state.midi_note_count<static_cast<int>(g_state.midi_notes.size())){
                 const ULONGLONG ms=GetTickCount64()-g_state.held_start_ms[k];
                 const int len=(std::max)(1,static_cast<int>((ms*2+500)/1000));
