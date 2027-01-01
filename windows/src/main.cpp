@@ -5,6 +5,7 @@
 #include "wasapi_audio_backend.h"
 #include "midi_playback_engine.h"
 #include "project_file.h"
+#include "midi_file.h"
 #include <commdlg.h>
 
 #include <algorithm>
@@ -140,7 +141,7 @@ void DrawHeader(HDC dc, int width) {
     Text(dc, L"DXR", 20, 12, C(91, 211, 178), 21, true);
     Text(dc, L"PLUGIN STUDIO", 67, 17, C(232, 236, 242), 12, true);
     Text(dc, L"FILE     EDIT     VIEW     TRACK     TOOLS     HELP", 250, 18, C(154, 163, 176), 11);
-    Text(dc, L"CTRL+O OPEN  |  CTRL+S SAVE", 650, 18, C(118, 190, 164), 10, true);
+    Text(dc, L"CTRL+O OPEN  |  CTRL+S SAVE  |  CTRL+I MIDI IN  |  CTRL+E MIDI OUT", 610, 18, C(118, 190, 164), 9, true);
     Text(dc, L"WINDOWS x86  |  LOCAL PROJECT", width - 260, 18, C(116, 130, 147), 10, true);
 }
 
@@ -395,15 +396,10 @@ bool load_project_file(HWND window) {
     wchar_t path[MAX_PATH]{};
     const wchar_t filter[]=L"DXR Project (*.dxrproj)\0*.dxrproj\0All Files (*.*)\0*.*\0\0";
     OPENFILENAMEW dialog{};
-    dialog.lStructSize=sizeof(dialog);
-    dialog.hwndOwner=window;
-    dialog.lpstrFilter=filter;
-    dialog.lpstrFile=path;
-    dialog.nMaxFile=MAX_PATH;
-    dialog.lpstrDefExt=L"dxrproj";
+    dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=window;dialog.lpstrFilter=filter;
+    dialog.lpstrFile=path;dialog.nMaxFile=MAX_PATH;dialog.lpstrDefExt=L"dxrproj";
     dialog.Flags=OFN_EXPLORER|OFN_PATHMUSTEXIST|OFN_FILEMUSTEXIST;
     if(!GetOpenFileNameW(&dialog)) return false;
-
     std::ifstream file(path,std::ios::binary|std::ios::ate);
     if(!file) return false;
     const std::streamoff length=file.tellg();
@@ -414,21 +410,70 @@ bool load_project_file(HWND window) {
     if(!file.good()) return false;
     dxr::windows::ProjectData project{};
     if(!dxr::windows::decode_project(bytes.data(),bytes.size(),project)) return false;
-
-    release_held_keys();
-    g_midi_engine.stop_transport();
-    g_state.playing=false;
-    g_state.recording=false;
-    g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;
-    g_midi_engine.set_tempo(g_state.bpm);
-    g_state.midi_note_count=static_cast<int>(project.note_count);
-    g_state.selected_note=-1;
+    release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;
+    g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;g_midi_engine.set_tempo(g_state.bpm);
+    g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;
     for(std::uint32_t i=0;i<project.note_count;++i) {
         const auto& note=project.notes[i];
         g_state.midi_notes[i]=MidiNote{note.beat,note.key,note.length,note.velocity};
     }
     Invalidate(window);
     MessageBoxW(window,L"DXR project loaded successfully.",L"DXR Plugin Studio",MB_OK|MB_ICONINFORMATION);
+    return true;
+}
+
+bool export_midi_file(HWND window) {
+    wchar_t path[MAX_PATH]=L"Untitled.mid";
+    const wchar_t filter[]=L"MIDI Files (*.mid)\0*.mid\0All Files (*.*)\0*.*\0\0";
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=window;dialog.lpstrFilter=filter;
+    dialog.lpstrFile=path;dialog.nMaxFile=MAX_PATH;dialog.lpstrDefExt=L"mid";
+    dialog.Flags=OFN_EXPLORER|OFN_PATHMUSTEXIST|OFN_OVERWRITEPROMPT;
+    if(!GetSaveFileNameW(&dialog)) return false;
+    dxr::windows::ProjectData project{};
+    project.bpm_milli=static_cast<std::uint32_t>(g_state.bpm*1000.0+0.5);
+    project.note_count=static_cast<std::uint32_t>(g_state.midi_note_count);
+    for(std::uint32_t i=0;i<project.note_count;++i) {
+        const MidiNote& note=g_state.midi_notes[i];
+        project.notes[i]={note.beat,note.key,note.length,note.velocity};
+    }
+    std::vector<std::uint8_t> bytes;
+    if(!dxr::windows::encode_standard_midi(project,bytes)) return false;
+    std::ofstream file(path,std::ios::binary|std::ios::trunc);
+    if(!file) return false;
+    file.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+    if(!file.good()) return false;
+    MessageBoxW(window,L"Standard MIDI file exported successfully.",L"DXR Plugin Studio",MB_OK|MB_ICONINFORMATION);
+    return true;
+}
+
+bool import_midi_file(HWND window) {
+    wchar_t path[MAX_PATH]{};
+    const wchar_t filter[]=L"MIDI Files (*.mid;*.midi)\0*.mid;*.midi\0All Files (*.*)\0*.*\0\0";
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=window;dialog.lpstrFilter=filter;
+    dialog.lpstrFile=path;dialog.nMaxFile=MAX_PATH;dialog.lpstrDefExt=L"mid";
+    dialog.Flags=OFN_EXPLORER|OFN_PATHMUSTEXIST|OFN_FILEMUSTEXIST;
+    if(!GetOpenFileNameW(&dialog)) return false;
+    std::ifstream file(path,std::ios::binary|std::ios::ate);
+    if(!file) return false;
+    const std::streamoff length=file.tellg();
+    if(length<14||length>16*1024*1024) return false;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+    file.seekg(0,std::ios::beg);
+    file.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+    if(!file.good()) return false;
+    dxr::windows::ProjectData project{};
+    if(!dxr::windows::decode_standard_midi(bytes.data(),bytes.size(),project)) return false;
+    release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;
+    g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;g_midi_engine.set_tempo(g_state.bpm);
+    g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;
+    for(std::uint32_t i=0;i<project.note_count;++i) {
+        const auto& note=project.notes[i];
+        g_state.midi_notes[i]=MidiNote{note.beat,note.key,note.length,note.velocity};
+    }
+    Invalidate(window);
+    MessageBoxW(window,L"MIDI file imported successfully.",L"DXR Plugin Studio",MB_OK|MB_ICONINFORMATION);
     return true;
 }
 
@@ -595,6 +640,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         if((GetKeyState(VK_CONTROL)&0x8000)!=0) {
             if(w_param=='S'||w_param=='s') { save_project_file(window); return 0; }
             if(w_param=='O'||w_param=='o') { load_project_file(window); return 0; }
+            if(w_param=='E'||w_param=='e') { export_midi_file(window); return 0; }
+            if(w_param=='I'||w_param=='i') { import_midi_file(window); return 0; }
         }
         const int k=static_cast<int>(w_param)&0xff;
         if((GetKeyState(VK_CONTROL)&0x8000)!=0&&(w_param==VK_UP||w_param==VK_DOWN)){
