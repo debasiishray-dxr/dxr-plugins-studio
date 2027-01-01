@@ -37,6 +37,7 @@ public:
 class MixerEngine {
 public:
     virtual ~MixerEngine() = default;
+    virtual void configure_output_format(std::uint32_t, std::uint16_t) noexcept {}
     virtual void process(float* interleaved_output,
                          std::size_t frame_count,
                          std::uint16_t channels) noexcept = 0;

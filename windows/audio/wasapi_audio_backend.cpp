@@ -211,6 +211,8 @@ void WasapiAudioBackend::worker_main() noexcept {
                                             reinterpret_cast<void**>(client.GetAddressOf()));
     if (SUCCEEDED(hr)) hr = client->GetMixFormat(&mix_format);
     if (SUCCEEDED(hr) && !supported_format(mix_format)) hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+    if (SUCCEEDED(hr)) engine_->configure_output_format(mix_format->nSamplesPerSec,
+                                                        mix_format->nChannels);
     if (SUCCEEDED(hr)) {
         audio_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!audio_event) hr = HRESULT_FROM_WIN32(GetLastError());
