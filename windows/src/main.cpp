@@ -7,6 +7,7 @@
 #include "project_file.h"
 #include "midi_file.h"
 #include "wav_export.h"
+#include "recording_timing.h"
 #include <commdlg.h>
 
 #include <algorithm>
@@ -56,6 +57,7 @@ struct AppState {
     std::array<int, 256> held_notes{};
     std::array<ULONGLONG, 256> held_start_ms{};
     std::array<int, 256> held_start_beats{};
+    std::array<double, 256> held_start_bpm{};
     AppState() { held_notes.fill(-1); }
     int selected_track = 0;
     int track_count = 4;
@@ -732,7 +734,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             const int note=qwerty_to_midi(static_cast<WPARAM>(k),g_state.octave_shift);
             if(note>=0&&ensure_audio_stream()){
                 g_state.held_notes[k]=note;g_state.held_start_ms[k]=GetTickCount64();
-                g_state.held_start_beats[k]=g_state.recording?static_cast<int>(((g_state.held_start_ms[k]-g_state.recording_start_ms)*2)/1000):0;
+                g_state.held_start_bpm[k]=g_state.bpm;
+                if(g_state.recording) {
+                    if(g_midi_engine.position_frames()>0)
+                        g_state.held_start_beats[k]=(std::min)(63,static_cast<int>(std::floor(g_midi_engine.position_beats()+0.5)));
+                    else
+                        g_state.held_start_beats[k]=dxr::windows::quantize_recording_start_beat(
+                            g_state.held_start_ms[k]-g_state.recording_start_ms,g_state.held_start_bpm[k]);
+                } else g_state.held_start_beats[k]=0;
                 g_midi_engine.note_on(note);
             }
         }return 0;
@@ -743,7 +752,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             const int note=g_state.held_notes[k];g_midi_engine.note_off(note);
             if(g_state.recording&&g_state.midi_note_count<static_cast<int>(g_state.midi_notes.size())){
                 const ULONGLONG ms=GetTickCount64()-g_state.held_start_ms[k];
-                const int len=(std::max)(1,static_cast<int>((ms*2+500)/1000));
+                const int len=(std::min)(64-g_state.held_start_beats[k],dxr::windows::quantize_recording_length_beats(ms,g_state.held_start_bpm[k]));
                 const int row=72-note;
                 if(row>=0&&row<14)g_state.midi_notes[g_state.midi_note_count++]=MidiNote{g_state.held_start_beats[k],row,len};
             }

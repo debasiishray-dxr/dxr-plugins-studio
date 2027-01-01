@@ -88,6 +88,7 @@ add_executable(DXRPluginStudio WIN32
 )
 target_include_directories(DXRPluginStudio PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/include"
+    "${CMAKE_CURRENT_LIST_DIR}/editor"
 )
 target_compile_definitions(DXRPluginStudio PRIVATE
     WINVER=0x0601
@@ -119,3 +120,6 @@ add_test(NAME dxr_midi_file_tests COMMAND dxr_midi_file_tests)
 add_executable(dxr_wav_export_tests audio/wav_export_tests.cpp)
 target_link_libraries(dxr_wav_export_tests PRIVATE dxr_wav_export)
 add_test(NAME dxr_wav_export_tests COMMAND dxr_wav_export_tests)
+add_executable(dxr_recording_timing_tests editor/recording_timing_tests.cpp)
+target_include_directories(dxr_recording_timing_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/editor")
+add_test(NAME dxr_recording_timing_tests COMMAND dxr_recording_timing_tests)
