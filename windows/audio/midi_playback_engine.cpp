@@ -59,6 +59,10 @@ double MidiPlaybackEngine::position_beats() const noexcept {
     const double frames_per_beat=static_cast<double>(sample_rate_.load(std::memory_order_relaxed))*60.0/tempo();
     return frames_per_beat>0.0?static_cast<double>(position_frames())/frames_per_beat:0.0;
 }
+double MidiPlaybackEngine::position_seconds() const noexcept {
+    const std::uint32_t rate=sample_rate_.load(std::memory_order_relaxed);
+    return rate?static_cast<double>(position_frames())/rate:0.0;
+}
 void MidiPlaybackEngine::configure_output_format(std::uint32_t rate,std::uint16_t) noexcept {
     sample_rate_.store(rate?rate:48000,std::memory_order_relaxed);
 }
