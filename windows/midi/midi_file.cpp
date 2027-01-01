@@ -105,7 +105,7 @@ bool decode_standard_midi(const std::uint8_t* b,std::size_t size,ProjectData& ou
         }
         p+=8+length;
     }
-    if(parsed==0)return false;
+    if(parsed!=tracks)return false;
     output=decoded;return true;
 }
 } // namespace dxr::windows
