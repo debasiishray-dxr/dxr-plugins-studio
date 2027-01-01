@@ -88,6 +88,7 @@ add_executable(DXRPluginStudio WIN32
 )
 target_include_directories(DXRPluginStudio PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/include"
+    "${CMAKE_CURRENT_LIST_DIR}/editor"
 )
 target_compile_definitions(DXRPluginStudio PRIVATE
     WINVER=0x0601
