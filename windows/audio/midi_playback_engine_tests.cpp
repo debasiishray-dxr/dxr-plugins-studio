@@ -45,6 +45,19 @@ int main() {
     engine.set_tempo(1.0);
     assert(engine.tempo()==20.0);
 
+    dxr::windows::MidiPlaybackEngine click;
+    click.configure_output_format(48000,1);
+    click.set_metronome_enabled(true);
+    if(!click.metronome_enabled()) return 10;
+    click.start_transport();
+    std::array<float,2048> click_audio{};
+    click.process(click_audio.data(),2048,1);
+    bool click_audible=false;
+    for(float v:click_audio) if(std::fabs(v)>0.0001f){click_audible=true;break;}
+    if(!click_audible) return 11;
+    click.set_metronome_enabled(false);
+    if(click.metronome_enabled()) return 12;
+
     dxr::windows::MidiPlaybackEngine soft, loud;
     soft.configure_output_format(48000,1);
     loud.configure_output_format(48000,1);
