@@ -50,18 +50,6 @@ if(MSVC)
     target_compile_options(dxr_midi_file PRIVATE /W4 /permissive-)
 endif()
 
-add_library(dxr_wav_export STATIC
-    audio/wav_export.cpp
-)
-target_include_directories(dxr_wav_export PUBLIC
-    "${CMAKE_CURRENT_LIST_DIR}/audio"
-    "${CMAKE_CURRENT_LIST_DIR}/project"
-)
-target_link_libraries(dxr_wav_export PUBLIC dxr_wasapi dxr_project)
-if(MSVC)
-    target_compile_options(dxr_wav_export PRIVATE /W4 /permissive-)
-endif()
-
 add_library(dxr_wasapi STATIC
     audio/wasapi_audio_backend.cpp
     audio/midi_playback_engine.cpp
@@ -81,6 +69,18 @@ target_compile_definitions(dxr_wasapi PRIVATE
 target_link_libraries(dxr_wasapi PUBLIC dxr_core ole32 uuid avrt)
 if(MSVC)
     target_compile_options(dxr_wasapi PRIVATE /W4 /permissive-)
+endif()
+
+add_library(dxr_wav_export STATIC
+    audio/wav_export.cpp
+)
+target_include_directories(dxr_wav_export PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}/audio"
+    "${CMAKE_CURRENT_LIST_DIR}/project"
+)
+target_link_libraries(dxr_wav_export PUBLIC dxr_wasapi dxr_project)
+if(MSVC)
+    target_compile_options(dxr_wav_export PRIVATE /W4 /permissive-)
 endif()
 
 add_executable(DXRPluginStudio WIN32
