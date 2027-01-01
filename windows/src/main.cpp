@@ -29,6 +29,8 @@ struct MidiNote {
     int length;
 };
 
+enum class NoteDragMode { None, Move, Resize };
+
 enum class View { Arrangement, Mixer, PianoRoll };
 
 struct AppState {
@@ -46,6 +48,13 @@ struct AppState {
     int track_count = 4;
     std::array<MidiNote, 128> midi_notes{};
     int midi_note_count = 0;
+    int selected_note = -1;
+    NoteDragMode note_drag_mode = NoteDragMode::None;
+    int drag_start_x = 0;
+    int drag_start_y = 0;
+    int drag_original_beat = 0;
+    int drag_original_key = 0;
+    int drag_original_length = 1;
     std::array<Track, 8> tracks{{
         {L"Audio 01", RGB(66, 164, 190), false, false},
         {L"MIDI 01", RGB(151, 112, 218), false, false},
@@ -268,10 +277,13 @@ void DrawPianoRoll(HDC dc, int x, int y, int width, int height) {
         const int nx = x + key_width + note.beat * beat_width + 2;
         const int ny = y + note.key * row_height + 4;
         const int nw = note.length * beat_width - 4;
-        Panel(dc, nx, ny, nw, row_height - 8, C(151, 112, 218));
+        Panel(dc, nx, ny, nw, row_height - 8,
+              i == g_state.selected_note ? C(91, 211, 178) : C(151, 112, 218));
         Panel(dc, nx + 3, ny + 3, (std::max)(1, nw - 6), 2, C(220, 205, 245));
+        if (i == g_state.selected_note)
+            Stroke(dc, nx + nw - 2, ny, nx + nw - 2, ny + row_height - 8, C(245, 226, 130));
     }
-    Text(dc, L"LEFT CLICK: ADD 1-BEAT NOTE    RIGHT CLICK: DELETE NOTE",
+    Text(dc, L"CLICK EMPTY: ADD   DRAG NOTE: MOVE   DRAG RIGHT EDGE: RESIZE   RIGHT CLICK: DELETE",
          x + key_width + 12, y + height - 17, C(137, 151, 169), 9, true);
     wchar_t count_label[48]{};
     wsprintfW(count_label, L"NOTES: %d", g_state.midi_note_count);
@@ -382,12 +394,37 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 ++g_state.track_count;
                 g_state.selected_track = g_state.track_count - 1;
             }
-        } else if (g_state.view == View::PianoRoll && x >= 244 && y >= 144) {
-            const int beat = (x - 244) / 42;
-            const int key = (y - 144) / 28;
-            if (beat >= 0 && beat < 64 && key >= 0 && key < 14 &&
-                g_state.midi_note_count < static_cast<int>(g_state.midi_notes.size())) {
-                g_state.midi_notes[g_state.midi_note_count++] = MidiNote{beat, key, 1};
+        } else if (g_state.view == View::PianoRoll && x >= 244 && y >= 144 &&
+                   y < 144 + 14 * 28) {
+            g_state.selected_note = -1;
+            g_state.note_drag_mode = NoteDragMode::None;
+            for (int i = g_state.midi_note_count - 1; i >= 0; --i) {
+                const MidiNote& note = g_state.midi_notes[i];
+                const int left = 244 + note.beat * 42 + 2;
+                const int right = 244 + (note.beat + note.length) * 42 - 2;
+                const int top = 144 + note.key * 28 + 4;
+                const int bottom = top + 20;
+                if (x >= left && x <= right && y >= top && y <= bottom) {
+                    g_state.selected_note = i;
+                    g_state.drag_start_x = x;
+                    g_state.drag_start_y = y;
+                    g_state.drag_original_beat = note.beat;
+                    g_state.drag_original_key = note.key;
+                    g_state.drag_original_length = note.length;
+                    g_state.note_drag_mode = (x >= right - 8)
+                        ? NoteDragMode::Resize : NoteDragMode::Move;
+                    SetCapture(window);
+                    break;
+                }
+            }
+            if (g_state.selected_note < 0) {
+                const int beat = (x - 244) / 42;
+                const int key = (y - 144) / 28;
+                if (beat >= 0 && beat < 64 && key >= 0 && key < 14 &&
+                    g_state.midi_note_count < static_cast<int>(g_state.midi_notes.size())) {
+                    g_state.selected_note = g_state.midi_note_count;
+                    g_state.midi_notes[g_state.midi_note_count++] = MidiNote{beat, key, 1};
+                }
             }
         } else if (g_state.view == View::Arrangement && x >= 190 && y >= 180) {
             const int row = (y - 180) / 62;
@@ -400,6 +437,37 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         Invalidate(window);
         return 0;
     }
+    case WM_MOUSEMOVE: {
+        if (GetCapture() == window && g_state.selected_note >= 0 &&
+            g_state.selected_note < g_state.midi_note_count &&
+            g_state.note_drag_mode != NoteDragMode::None) {
+            const int x = static_cast<short>(LOWORD(l_param));
+            const int y = static_cast<short>(HIWORD(l_param));
+            const int dx = x - g_state.drag_start_x;
+            const int dy = y - g_state.drag_start_y;
+            const int beat_delta = dx >= 0 ? (dx + 21) / 42 : (dx - 21) / 42;
+            const int key_delta = dy >= 0 ? (dy + 14) / 28 : (dy - 14) / 28;
+            MidiNote& note = g_state.midi_notes[g_state.selected_note];
+            if (g_state.note_drag_mode == NoteDragMode::Move) {
+                note.beat = (std::max)(0, (std::min)(64 - note.length,
+                    g_state.drag_original_beat + beat_delta));
+                note.key = (std::max)(0, (std::min)(13,
+                    g_state.drag_original_key + key_delta));
+            } else {
+                note.length = (std::max)(1, (std::min)(64 - g_state.drag_original_beat,
+                    g_state.drag_original_length + beat_delta));
+            }
+            Invalidate(window);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (GetCapture() == window) {
+            ReleaseCapture();
+            g_state.note_drag_mode = NoteDragMode::None;
+            Invalidate(window);
+        }
+        return 0;
     case WM_KEYDOWN: {
         const int k=static_cast<int>(w_param)&0xff;
         if((GetKeyState(VK_CONTROL)&0x8000)!=0&&(w_param==VK_UP||w_param==VK_DOWN)){
@@ -428,7 +496,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             g_state.held_notes[k]=-1;Invalidate(window);
         }return 0;
     }
-    case WM_KILLFOCUS: release_held_keys();return 0;
+    case WM_KILLFOCUS:
+        release_held_keys();
+        g_state.note_drag_mode = NoteDragMode::None;
+        if (GetCapture() == window) ReleaseCapture();
+        return 0;
     case WM_RBUTTONDOWN: {
         if (g_state.view == View::PianoRoll) {
             const int x = LOWORD(l_param);
@@ -442,6 +514,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                         for (int j = i; j + 1 < g_state.midi_note_count; ++j)
                             g_state.midi_notes[j] = g_state.midi_notes[j + 1];
                         --g_state.midi_note_count;
+                        g_state.selected_note = -1;
                         break;
                     }
                 }
