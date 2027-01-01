@@ -449,7 +449,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             const int key_delta = dy >= 0 ? (dy + 14) / 28 : (dy - 14) / 28;
             MidiNote& note = g_state.midi_notes[g_state.selected_note];
             if (g_state.note_drag_mode == NoteDragMode::Move) {
-                note.beat = (std::max)(0, (std::min)(63,
+                note.beat = (std::max)(0, (std::min)(64 - note.length,
                     g_state.drag_original_beat + beat_delta));
                 note.key = (std::max)(0, (std::min)(13,
                     g_state.drag_original_key + key_delta));
