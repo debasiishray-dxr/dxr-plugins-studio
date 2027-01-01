@@ -71,6 +71,18 @@ if(MSVC)
     target_compile_options(dxr_wasapi PRIVATE /W4 /permissive-)
 endif()
 
+add_library(dxr_wav_export STATIC
+    audio/wav_export.cpp
+)
+target_include_directories(dxr_wav_export PUBLIC
+    "${CMAKE_CURRENT_LIST_DIR}/audio"
+    "${CMAKE_CURRENT_LIST_DIR}/project"
+)
+target_link_libraries(dxr_wav_export PUBLIC dxr_wasapi dxr_project)
+if(MSVC)
+    target_compile_options(dxr_wav_export PRIVATE /W4 /permissive-)
+endif()
+
 add_executable(DXRPluginStudio WIN32
     src/main.cpp
 )
@@ -86,7 +98,7 @@ target_compile_definitions(DXRPluginStudio PRIVATE
     WIN32_LEAN_AND_MEAN
 )
 target_compile_features(DXRPluginStudio PRIVATE cxx_std_17)
-target_link_libraries(DXRPluginStudio PRIVATE dxr_core dxr_wasapi dxr_project dxr_midi_file user32 gdi32 comdlg32)
+target_link_libraries(DXRPluginStudio PRIVATE dxr_core dxr_wasapi dxr_project dxr_midi_file dxr_wav_export user32 gdi32 comdlg32)
 if(MSVC)
     target_compile_options(DXRPluginStudio PRIVATE /W4 /permissive-)
 endif()
@@ -104,3 +116,6 @@ add_test(NAME dxr_project_file_tests COMMAND dxr_project_file_tests)
 add_executable(dxr_midi_file_tests midi/midi_file_tests.cpp)
 target_link_libraries(dxr_midi_file_tests PRIVATE dxr_midi_file)
 add_test(NAME dxr_midi_file_tests COMMAND dxr_midi_file_tests)
+add_executable(dxr_wav_export_tests audio/wav_export_tests.cpp)
+target_link_libraries(dxr_wav_export_tests PRIVATE dxr_wav_export)
+add_test(NAME dxr_wav_export_tests COMMAND dxr_wav_export_tests)
