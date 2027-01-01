@@ -516,7 +516,7 @@ bool import_midi_file(HWND window) {
     if(!dxr::windows::decode_standard_midi(bytes.data(),bytes.size(),project)) return false;
     release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;
     g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;g_midi_engine.set_tempo(g_state.bpm);
-    g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;
+    g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;clear_edit_history();
     for(std::uint32_t i=0;i<project.note_count;++i) {
         const auto& note=project.notes[i];
         g_state.midi_notes[i]=MidiNote{note.beat,note.key,note.length,note.velocity};
