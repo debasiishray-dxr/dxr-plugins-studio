@@ -11,5 +11,10 @@ int main(){
     if(quantize_recording_length_beats(1000,120.0)!=2)return 7;
     if(quantize_recording_length_beats(0,120.0)!=1)return 8;
     if(quantize_recording_length_beats(10000000,300.0)!=64)return 9;
+    if(dxr::windows::count_in_complete(3.99))return 10;
+    if(!dxr::windows::count_in_complete(4.0))return 11;
+    if(dxr::windows::quantize_playhead_recording_beat(4.49,4.0)!=0)return 12;
+    if(dxr::windows::quantize_playhead_recording_beat(4.51,4.0)!=1)return 13;
+    if(dxr::windows::quantize_playhead_recording_beat(100.0,4.0)!=63)return 14;
     return 0;
 }

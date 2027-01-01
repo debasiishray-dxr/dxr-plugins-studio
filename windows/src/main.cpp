@@ -53,6 +53,9 @@ struct AppState {
     bool recording = false;
     double bpm = 120.0;
     bool metronome = false;
+    bool count_in_enabled = false;
+    bool count_in_active = false;
+    double recording_origin_beat = 0.0;
     int octave_shift = 0;
     ULONGLONG recording_start_ms = 0;
     std::array<int, 256> held_notes{};
@@ -201,7 +204,7 @@ void DrawTransport(HDC dc, int width) {
     Panel(dc, 0, 48, width, 54, C(32, 37, 46));
     Button(dc, 18, 60, 64, 30, g_state.playing ? L"PAUSE" : L"PLAY", g_state.playing);
     Button(dc, 90, 60, 58, 30, L"STOP");
-    Button(dc,156,60,58,30,g_state.recording?L"REC*":L"REC",g_state.recording);
+    Button(dc,156,60,58,30,g_state.count_in_active?L"COUNT...":(g_state.recording?L"REC*":L"REC"),g_state.recording||g_state.count_in_active);
     const int total_seconds = static_cast<int>(g_midi_engine.position_seconds());
     wchar_t time_label[16]{};
     wsprintfW(time_label, L"%02d:%02d:%02d", total_seconds / 3600,
@@ -214,6 +217,7 @@ void DrawTransport(HDC dc, int width) {
     Button(dc, 500, 62, 24, 26, L"+");
     Button(dc, 590, 62, 70, 26, L"METRO", g_state.metronome);
     Text(dc, L"4/4", 680, 68, C(188, 198, 211), 12, true);
+    Button(dc, 750, 62, 82, 26, L"COUNT-IN", g_state.count_in_enabled);
     Text(dc, L"48 kHz  |  32-bit float", width - 235, 68, C(130, 146, 163), 11);
 }
 
@@ -463,7 +467,7 @@ bool load_project_file(HWND window) {
     if(!file.good()) return false;
     dxr::windows::ProjectData project{};
     if(!dxr::windows::decode_project(bytes.data(),bytes.size(),project)) return false;
-    release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;
+    release_held_keys();g_state.count_in_active=false;g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;g_midi_engine.set_metronome_enabled(g_state.metronome);
     g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;g_midi_engine.set_tempo(g_state.bpm);
     g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;clear_edit_history();
     for(std::uint32_t i=0;i<project.note_count;++i) {
@@ -518,7 +522,7 @@ bool import_midi_file(HWND window) {
     if(!file.good()) return false;
     dxr::windows::ProjectData project{};
     if(!dxr::windows::decode_standard_midi(bytes.data(),bytes.size(),project)) return false;
-    release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;
+    release_held_keys();g_state.count_in_active=false;g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;g_midi_engine.set_metronome_enabled(g_state.metronome);
     g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;g_midi_engine.set_tempo(g_state.bpm);
     g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;clear_edit_history();
     for(std::uint32_t i=0;i<project.note_count;++i) {
@@ -570,6 +574,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         Paint(window);
         return 0;
     case WM_TIMER:
+        if(g_state.count_in_active&&dxr::windows::count_in_complete(g_midi_engine.position_beats(),4)){
+            g_state.count_in_active=false;g_state.recording=true;
+            g_state.recording_start_ms=GetTickCount64();g_state.recording_origin_beat=4.0;
+            g_midi_engine.set_metronome_enabled(g_state.metronome);
+        }
         Invalidate(window);
         return 0;
     case WM_ERASEBKGND:
@@ -593,17 +602,43 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 g_state.playing=false;
             }
         }else if(y>=48&&y<102&&x>=90&&x<148){
-            release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;
+            release_held_keys();g_state.count_in_active=false;g_state.recording=false;
+            g_midi_engine.stop_transport();g_state.playing=false;
+            g_midi_engine.set_metronome_enabled(g_state.metronome);
         }else if(y>=48&&y<102&&x>=378&&x<402){
             g_state.bpm=(std::max)(20.0,g_state.bpm-1.0);g_midi_engine.set_tempo(g_state.bpm);
         }else if(y>=48&&y<102&&x>=500&&x<526){
             g_state.bpm=(std::min)(300.0,g_state.bpm+1.0);g_midi_engine.set_tempo(g_state.bpm);
         }else if(y>=48&&y<102&&x>=590&&x<660){
             g_state.metronome=!g_state.metronome;
-            g_midi_engine.set_metronome_enabled(g_state.metronome);
+            g_midi_engine.set_metronome_enabled(g_state.metronome||g_state.count_in_active);
+        }else if(y>=48&&y<102&&x>=750&&x<832){
+            g_state.count_in_enabled=!g_state.count_in_enabled;
+            if(!g_state.count_in_enabled&&g_state.count_in_active){
+                g_state.count_in_active=false;g_state.recording=false;g_state.playing=false;
+                g_midi_engine.stop_transport();g_midi_engine.set_metronome_enabled(g_state.metronome);
+            }
         }else if(y>=48&&y<102&&x>=156&&x<214){
-            g_state.recording=!g_state.recording;
-            if(g_state.recording){g_state.recording_start_ms=GetTickCount64();if(!g_state.playing)ensure_audio_stream();}
+            if(g_state.count_in_active){
+                g_state.count_in_active=false;g_state.recording=false;g_state.playing=false;
+                g_midi_engine.stop_transport();g_midi_engine.set_metronome_enabled(g_state.metronome);
+            }else if(g_state.recording){
+                g_state.recording=false;
+            }else if(g_state.count_in_enabled&&!g_state.playing&&g_midi_engine.position_frames()==0){
+                g_state.count_in_active=true;g_state.recording=false;g_state.recording_origin_beat=4.0;
+                g_midi_engine.set_sequence(nullptr,0,g_state.bpm);
+                g_midi_engine.set_metronome_enabled(true);
+                g_midi_engine.start_transport();
+                g_state.playing=ensure_audio_stream();
+                if(!g_state.playing){
+                    g_state.count_in_active=false;g_midi_engine.stop_transport();
+                    g_midi_engine.set_metronome_enabled(g_state.metronome);
+                }
+            }else{
+                g_state.recording=true;g_state.recording_start_ms=GetTickCount64();
+                g_state.recording_origin_beat=0.0;
+                if(!g_state.playing)ensure_audio_stream();
+            }
         }else if(y>=102&&y<144){
             if (x >= 202 && x < 330) g_state.view = View::Arrangement;
             else if (x >= 326 && x < 414) g_state.view = View::Mixer;
@@ -742,7 +777,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 g_state.held_start_bpm[k]=g_state.bpm;
                 if(g_state.recording) {
                     if(g_midi_engine.position_frames()>0)
-                        g_state.held_start_beats[k]=(std::min)(63,static_cast<int>(std::floor(g_midi_engine.position_beats()+0.5)));
+                        g_state.held_start_beats[k]=dxr::windows::quantize_playhead_recording_beat(g_midi_engine.position_beats(),g_state.recording_origin_beat);
                     else
                         g_state.held_start_beats[k]=dxr::windows::quantize_recording_start_beat(
                             g_state.held_start_ms[k]-g_state.recording_start_ms,g_state.held_start_bpm[k]);
@@ -795,6 +830,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
     case WM_DESTROY:
         KillTimer(window, 1);
         release_held_keys();
+        g_state.count_in_active=false;g_state.recording=false;
         g_midi_engine.stop_transport();
         g_audio_backend.shutdown();
         g_audio_ready = false;
