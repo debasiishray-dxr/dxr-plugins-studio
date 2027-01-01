@@ -467,7 +467,7 @@ bool load_project_file(HWND window) {
     if(!file.good()) return false;
     dxr::windows::ProjectData project{};
     if(!dxr::windows::decode_project(bytes.data(),bytes.size(),project)) return false;
-    release_held_keys();g_state.count_in_active=false;g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;
+    release_held_keys();g_state.count_in_active=false;g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;g_midi_engine.set_metronome_enabled(g_state.metronome);
     g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;g_midi_engine.set_tempo(g_state.bpm);
     g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;clear_edit_history();
     for(std::uint32_t i=0;i<project.note_count;++i) {
@@ -522,7 +522,7 @@ bool import_midi_file(HWND window) {
     if(!file.good()) return false;
     dxr::windows::ProjectData project{};
     if(!dxr::windows::decode_standard_midi(bytes.data(),bytes.size(),project)) return false;
-    release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;
+    release_held_keys();g_state.count_in_active=false;g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;g_midi_engine.set_metronome_enabled(g_state.metronome);
     g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;g_midi_engine.set_tempo(g_state.bpm);
     g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;clear_edit_history();
     for(std::uint32_t i=0;i<project.note_count;++i) {
