@@ -102,7 +102,7 @@ void MidiPlaybackEngine::process(float* output,std::size_t frames,std::uint16_t 
             for(std::size_t i=0;i<count;++i) {
                 const int beat=sequence_[i].beat.load(std::memory_order_relaxed);
                 const int key=sequence_[i].key.load(std::memory_order_relaxed);
-                const int length=sequence_[i].length.load(std::memory_order_relaxed);
+                const int length=(std::max)(1,sequence_[i].length.load(std::memory_order_relaxed));
                 const std::uint64_t begin=static_cast<std::uint64_t>(beat*frames_per_beat);
                 const std::uint64_t end=static_cast<std::uint64_t>((beat+length)*frames_per_beat);
                 if(cursor==begin) trigger_note(key);
