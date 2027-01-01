@@ -6,18 +6,18 @@
 namespace dxr::windows {
 namespace { constexpr float kTau=6.28318530718f; }
 
-void MidiPlaybackEngine::note_on(int note) noexcept {
+void MidiPlaybackEngine::note_on(int note, int velocity) noexcept {
     const unsigned head=write_.load(std::memory_order_relaxed);
     const unsigned next=(head+1u)%static_cast<unsigned>(events_.size());
     if(next==read_.load(std::memory_order_acquire)) return;
-    events_[head]=Event{note,true};
+    events_[head]=Event{note,(std::max)(1,(std::min)(127,velocity)),true};
     write_.store(next,std::memory_order_release);
 }
 void MidiPlaybackEngine::note_off(int note) noexcept {
     const unsigned head=write_.load(std::memory_order_relaxed);
     const unsigned next=(head+1u)%static_cast<unsigned>(events_.size());
     if(next==read_.load(std::memory_order_acquire)) return;
-    events_[head]=Event{note,false};
+    events_[head]=Event{note,0,false};
     write_.store(next,std::memory_order_release);
 }
 void MidiPlaybackEngine::set_sequence(const PlaybackNote* notes,std::size_t count,double bpm) noexcept {
@@ -26,6 +26,7 @@ void MidiPlaybackEngine::set_sequence(const PlaybackNote* notes,std::size_t coun
         sequence_[i].beat.store((std::max)(0,notes[i].beat),std::memory_order_relaxed);
         sequence_[i].key.store((std::max)(0,(std::min)(127,notes[i].key)),std::memory_order_relaxed);
         sequence_[i].length.store((std::max)(1,notes[i].length),std::memory_order_relaxed);
+        sequence_[i].velocity.store((std::max)(1,(std::min)(127,notes[i].velocity)),std::memory_order_relaxed);
     }
     sequence_count_.store(bounded,std::memory_order_release);
     set_tempo(bpm);
@@ -67,14 +68,15 @@ double MidiPlaybackEngine::position_seconds() const noexcept {
 void MidiPlaybackEngine::configure_output_format(std::uint32_t rate,std::uint16_t) noexcept {
     sample_rate_.store(rate?rate:48000,std::memory_order_relaxed);
 }
-void MidiPlaybackEngine::trigger_note(int note) noexcept {
+void MidiPlaybackEngine::trigger_note(int note, int velocity) noexcept {
     Voice* target=nullptr;
     for(auto& v:voices_) if(v.active&&v.note==note){target=&v;break;}
     if(!target) for(auto& v:voices_) if(!v.active){target=&v;break;}
     if(!target) target=&voices_[0];
     const float rate=static_cast<float>(sample_rate_.load(std::memory_order_relaxed));
     const float hz=440.0f*std::pow(2.0f,static_cast<float>(note-69)/12.0f);
-    *target=Voice{note,0.0f,kTau*hz/rate,0.16f,true,false};
+    const float gain=0.16f*static_cast<float>((std::max)(1,(std::min)(127,velocity)))/127.0f;
+    *target=Voice{note,0.0f,kTau*hz/rate,gain,true,false};
 }
 void MidiPlaybackEngine::release_note(int note) noexcept {
     for(auto& v:voices_) if(v.active&&v.note==note)v.releasing=true;
@@ -85,7 +87,7 @@ void MidiPlaybackEngine::consume_live_events() noexcept {
         if(tail==write_.load(std::memory_order_acquire)) break;
         const Event event=events_[tail];
         read_.store((tail+1u)%static_cast<unsigned>(events_.size()),std::memory_order_release);
-        if(event.on) trigger_note(event.note); else release_note(event.note);
+        if(event.on) trigger_note(event.note,event.velocity); else release_note(event.note);
     }
 }
 void MidiPlaybackEngine::process(float* output,std::size_t frames,std::uint16_t channels) noexcept {
@@ -103,9 +105,10 @@ void MidiPlaybackEngine::process(float* output,std::size_t frames,std::uint16_t 
                 const int beat=sequence_[i].beat.load(std::memory_order_relaxed);
                 const int key=sequence_[i].key.load(std::memory_order_relaxed);
                 const int length=(std::max)(1,sequence_[i].length.load(std::memory_order_relaxed));
+                const int velocity=sequence_[i].velocity.load(std::memory_order_relaxed);
                 const std::uint64_t begin=static_cast<std::uint64_t>(beat*frames_per_beat);
                 const std::uint64_t end=static_cast<std::uint64_t>((beat+length)*frames_per_beat);
-                if(cursor==begin) trigger_note(key);
+                if(cursor==begin) trigger_note(key,velocity);
                 if(cursor==end) release_note(key);
             }
             ++cursor;
