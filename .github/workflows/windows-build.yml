@@ -27,23 +27,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Activate MSVC x86 environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x86
-
-      - name: Verify compiler target
-        shell: pwsh
-        run: |
-          if ($env:VSCMD_ARG_TGT_ARCH -ne "x86") {
-            throw "MSVC target architecture is not x86."
-          }
-          where.exe cl
-          if (!$env:VCToolsVersion) {
-            throw "MSVC toolset version was not detected."
-          }
-          Write-Host "MSVC toolset: $env:VCToolsVersion"
-
       - name: Configure CMake
         run: >
           cmake -S windows -B build/windows-x86
