@@ -25,6 +25,7 @@ public:
     bool is_playing() const noexcept;
     std::uint64_t position_frames() const noexcept;
     double position_beats() const noexcept;
+    double position_seconds() const noexcept;
 
     void configure_output_format(std::uint32_t rate, std::uint16_t channels) noexcept override;
     void process(float* output, std::size_t frames, std::uint16_t channels) noexcept override;
