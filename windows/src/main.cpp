@@ -52,6 +52,7 @@ struct AppState {
     bool playing = false;
     bool recording = false;
     double bpm = 120.0;
+    bool metronome = false;
     int octave_shift = 0;
     ULONGLONG recording_start_ms = 0;
     std::array<int, 256> held_notes{};
@@ -211,7 +212,8 @@ void DrawTransport(HDC dc, int width) {
     wsprintfW(bpm_label, L"%.2f BPM", g_state.bpm);
     Text(dc, bpm_label, 410, 68, C(188, 198, 211), 12, true);
     Button(dc, 500, 62, 24, 26, L"+");
-    Text(dc, L"4/4", 540, 68, C(188, 198, 211), 12, true);
+    Button(dc, 590, 62, 70, 26, L"METRO", g_state.metronome);
+    Text(dc, L"4/4", 680, 68, C(188, 198, 211), 12, true);
     Text(dc, L"48 kHz  |  32-bit float", width - 235, 68, C(130, 146, 163), 11);
 }
 
@@ -596,6 +598,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             g_state.bpm=(std::max)(20.0,g_state.bpm-1.0);g_midi_engine.set_tempo(g_state.bpm);
         }else if(y>=48&&y<102&&x>=500&&x<526){
             g_state.bpm=(std::min)(300.0,g_state.bpm+1.0);g_midi_engine.set_tempo(g_state.bpm);
+        }else if(y>=48&&y<102&&x>=590&&x<660){
+            g_state.metronome=!g_state.metronome;
+            g_midi_engine.set_metronome_enabled(g_state.metronome);
         }else if(y>=48&&y<102&&x>=156&&x<214){
             g_state.recording=!g_state.recording;
             if(g_state.recording){g_state.recording_start_ms=GetTickCount64();if(!g_state.playing)ensure_audio_stream();}

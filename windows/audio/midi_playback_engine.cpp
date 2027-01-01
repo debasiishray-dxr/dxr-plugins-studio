@@ -37,6 +37,8 @@ void MidiPlaybackEngine::set_tempo(double bpm) noexcept {
     bpm_milli_.store(static_cast<std::uint32_t>(bounded*1000.0+0.5),std::memory_order_release);
 }
 double MidiPlaybackEngine::tempo() const noexcept { return static_cast<double>(bpm_milli_.load(std::memory_order_acquire))/1000.0; }
+void MidiPlaybackEngine::set_metronome_enabled(bool enabled) noexcept { metronome_enabled_.store(enabled,std::memory_order_release); }
+bool MidiPlaybackEngine::metronome_enabled() const noexcept { return metronome_enabled_.load(std::memory_order_acquire); }
 void MidiPlaybackEngine::start_transport() noexcept {
     transport_generation_.fetch_add(1,std::memory_order_acq_rel);
     position_frames_.store(0,std::memory_order_release);
@@ -101,6 +103,17 @@ void MidiPlaybackEngine::process(float* output,std::size_t frames,std::uint16_t 
     for(std::size_t frame=0;frame<frames;++frame) {
         consume_live_events();
         if(playing) {
+            if(metronome_enabled_.load(std::memory_order_relaxed)) {
+                const std::uint64_t beat_index=static_cast<std::uint64_t>(static_cast<double>(cursor)/frames_per_beat);
+                const std::uint64_t beat_frame=static_cast<std::uint64_t>(std::floor(beat_index*frames_per_beat+0.5));
+                if(cursor==beat_frame) {
+                    metronome_phase_=0.0f;
+                    metronome_total_=(std::max)(1u,rate/40u);
+                    metronome_remaining_=metronome_total_;
+                    const float frequency=(beat_index%4u)==0u?2200.0f:1600.0f;
+                    metronome_step_=kTau*frequency/static_cast<float>(rate);
+                }
+            }
             for(std::size_t i=0;i<count;++i) {
                 const int beat=sequence_[i].beat.load(std::memory_order_relaxed);
                 const int key=sequence_[i].key.load(std::memory_order_relaxed);
@@ -114,6 +127,14 @@ void MidiPlaybackEngine::process(float* output,std::size_t frames,std::uint16_t 
             ++cursor;
         }
         float mix=0.0f;
+        if(!metronome_enabled_.load(std::memory_order_relaxed)) metronome_remaining_=0;
+        if(metronome_remaining_>0&&metronome_total_>0) {
+            const float envelope=static_cast<float>(metronome_remaining_)/static_cast<float>(metronome_total_);
+            mix+=std::sin(metronome_phase_)*0.22f*envelope;
+            metronome_phase_+=metronome_step_;
+            if(metronome_phase_>=kTau)metronome_phase_-=kTau;
+            --metronome_remaining_;
+        }
         for(auto& voice:voices_) {
             if(!voice.active) continue;
             mix+=std::sin(voice.phase)*voice.gain;
