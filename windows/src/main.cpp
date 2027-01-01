@@ -441,8 +441,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         if (GetCapture() == window && g_state.selected_note >= 0 &&
             g_state.selected_note < g_state.midi_note_count &&
             g_state.note_drag_mode != NoteDragMode::None) {
-            const int x = GET_X_LPARAM(l_param);
-            const int y = GET_Y_LPARAM(l_param);
+            const int x = static_cast<short>(LOWORD(l_param));
+            const int y = static_cast<short>(HIWORD(l_param));
             const int dx = x - g_state.drag_start_x;
             const int dy = y - g_state.drag_start_y;
             const int beat_delta = dx >= 0 ? (dx + 21) / 42 : (dx - 21) / 42;
@@ -496,7 +496,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             g_state.held_notes[k]=-1;Invalidate(window);
         }return 0;
     }
-    case WM_KILLFOCUS: release_held_keys();return 0;
+    case WM_KILLFOCUS:
+        release_held_keys();
+        g_state.note_drag_mode = NoteDragMode::None;
+        if (GetCapture() == window) ReleaseCapture();
+        return 0;
     case WM_RBUTTONDOWN: {
         if (g_state.view == View::PianoRoll) {
             const int x = LOWORD(l_param);
