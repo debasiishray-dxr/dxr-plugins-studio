@@ -219,6 +219,14 @@ void WasapiAudioBackend::worker_main() noexcept {
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix_format, nullptr);
     if (SUCCEEDED(hr)) hr = client->SetEventHandle(audio_event);
     if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&render));
+    std::vector<float> mixed;
+    if (SUCCEEDED(hr)) {
+        try {
+            mixed.resize(static_cast<std::size_t>(client->GetBufferSize()) * mix_format->nChannels);
+        } catch (...) {
+            hr = E_OUTOFMEMORY;
+        }
+    }
     startup_result_.store(hr);
     SetEvent(static_cast<HANDLE>(startup_event_));
     if (FAILED(hr)) {
@@ -233,7 +241,6 @@ void WasapiAudioBackend::worker_main() noexcept {
     bool started = false;
     const UINT32 channels = mix_format->nChannels;
     const UINT32 bytes_per_sample = mix_format->wBitsPerSample / 8;
-    const UINT32 frame_bytes = mix_format->nBlockAlign;
     while (true) {
         const DWORD wait = WaitForMultipleObjects(4, waits, FALSE, INFINITE);
         if (wait == WAIT_OBJECT_0) break;
@@ -249,12 +256,11 @@ void WasapiAudioBackend::worker_main() noexcept {
             BYTE* output = nullptr;
             if (FAILED(render->GetBuffer(available, &output))) break;
             const std::size_t samples = static_cast<std::size_t>(available) * channels;
-            std::vector<float> mixed(samples, 0.0f);
+            std::fill(mixed.begin(), mixed.begin() + samples, 0.0f);
             engine_->process(mixed.data(), available, static_cast<std::uint16_t>(channels));
             for (std::size_t i = 0; i < samples; ++i)
                 write_sample(output + i * bytes_per_sample, mixed[i], mix_format);
             if (FAILED(render->ReleaseBuffer(available, 0))) break;
-            (void)frame_bytes;
         } else {
             break;
         }
