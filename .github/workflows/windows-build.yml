@@ -55,7 +55,7 @@ jobs:
         run: cmake --build build/windows-x86 --config Release --parallel 2
 
       - name: Run native contract tests
-        run: ctest --test-dir build/windows-x86/shared-native -C Release --output-on-failure
+        run: ctest --test-dir build/windows-x86 -C Release --output-on-failure
 
       - name: Verify PE32 executable
         shell: pwsh
