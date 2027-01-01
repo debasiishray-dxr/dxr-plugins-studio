@@ -30,6 +30,7 @@ add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../shared-native"
 
 add_library(dxr_wasapi STATIC
     audio/wasapi_audio_backend.cpp
+    audio/midi_playback_engine.cpp
 )
 target_include_directories(dxr_wasapi PUBLIC
     "${CMAKE_CURRENT_LIST_DIR}/audio"
@@ -72,3 +73,6 @@ enable_testing()
 add_executable(dxr_wasapi_backend_tests audio/wasapi_audio_backend_tests.cpp)
 target_link_libraries(dxr_wasapi_backend_tests PRIVATE dxr_wasapi)
 add_test(NAME dxr_wasapi_backend_tests COMMAND dxr_wasapi_backend_tests)
+add_executable(dxr_midi_playback_tests audio/midi_playback_engine_tests.cpp)
+target_link_libraries(dxr_midi_playback_tests PRIVATE dxr_wasapi)
+add_test(NAME dxr_midi_playback_tests COMMAND dxr_midi_playback_tests)
