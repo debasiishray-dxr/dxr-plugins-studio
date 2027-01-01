@@ -452,7 +452,7 @@ void apply_audio_device() {
 }
 void cycle_audio_device(HWND window) {
     if(g_audio_device_count<2)return;
-    const bool was_playing=g_state.playing;
+    const bool was_playing=g_state.playing&&!g_state.count_in_active;
     if(was_playing)g_midi_engine.pause_transport();
     g_state.playing=false;
     if(g_state.count_in_active) {
