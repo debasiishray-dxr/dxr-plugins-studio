@@ -737,7 +737,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 g_state.held_start_bpm[k]=g_state.bpm;
                 if(g_state.recording) {
                     if(g_midi_engine.position_frames()>0)
-                        g_state.held_start_beats[k]=static_cast<int>(std::floor(g_midi_engine.position_beats()+0.5));
+                        g_state.held_start_beats[k]=(std::min)(63,static_cast<int>(std::floor(g_midi_engine.position_beats()+0.5)));
                     else
                         g_state.held_start_beats[k]=dxr::windows::quantize_recording_start_beat(
                             g_state.held_start_ms[k]-g_state.recording_start_ms,g_state.held_start_bpm[k]);
@@ -752,7 +752,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             const int note=g_state.held_notes[k];g_midi_engine.note_off(note);
             if(g_state.recording&&g_state.midi_note_count<static_cast<int>(g_state.midi_notes.size())){
                 const ULONGLONG ms=GetTickCount64()-g_state.held_start_ms[k];
-                const int len=dxr::windows::quantize_recording_length_beats(ms,g_state.held_start_bpm[k]);
+                const int len=(std::min)(64-g_state.held_start_beats[k],dxr::windows::quantize_recording_length_beats(ms,g_state.held_start_bpm[k]));
                 const int row=72-note;
                 if(row>=0&&row<14)g_state.midi_notes[g_state.midi_note_count++]=MidiNote{g_state.held_start_beats[k],row,len};
             }
