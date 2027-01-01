@@ -55,7 +55,7 @@ public:
         const std::uint32_t rate = sample_rate_.load(std::memory_order_relaxed);
         const float increment = 6.28318530718f * 440.0f / static_cast<float>(rate);
         for (std::size_t frame = 0; frame < frame_count; ++frame) {
-            const float sample = enabled ? std::sinf(phase_) * 0.12f : 0.0f;
+            const float sample = enabled ? std::sin(phase_) * 0.12f : 0.0f;
             phase_ += increment;
             if (phase_ >= 6.28318530718f) phase_ -= 6.28318530718f;
             for (std::uint16_t channel = 0; channel < channels; ++channel)
