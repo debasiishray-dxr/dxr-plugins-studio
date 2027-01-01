@@ -38,6 +38,12 @@ struct MidiNote {
 
 enum class NoteDragMode { None, Move, Resize, Velocity };
 
+struct EditSnapshot {
+    std::array<MidiNote,128> notes{};
+    int note_count=0;
+    int selected_note=-1;
+};
+
 enum class View { Arrangement, Mixer, PianoRoll };
 
 struct AppState {
@@ -63,6 +69,10 @@ struct AppState {
     int drag_original_key = 0;
     int drag_original_length = 1;
     int drag_original_velocity = 100;
+    std::array<EditSnapshot,32> undo_stack{};
+    std::array<EditSnapshot,32> redo_stack{};
+    int undo_count=0;
+    int redo_count=0;
     std::array<Track, 8> tracks{{
         {L"Audio 01", RGB(66, 164, 190), false, false},
         {L"MIDI 01", RGB(151, 112, 218), false, false},
@@ -76,6 +86,44 @@ struct AppState {
 };
 
 AppState g_state;
+
+EditSnapshot capture_edit() {
+    EditSnapshot snapshot{};
+    snapshot.notes=g_state.midi_notes;
+    snapshot.note_count=g_state.midi_note_count;
+    snapshot.selected_note=g_state.selected_note;
+    return snapshot;
+}
+void push_history(std::array<EditSnapshot,32>& stack,int& count,const EditSnapshot& snapshot) {
+    if(count==static_cast<int>(stack.size())) {
+        for(int i=1;i<count;++i) stack[i-1]=stack[i];
+        --count;
+    }
+    stack[count++]=snapshot;
+}
+void push_undo() {
+    push_history(g_state.undo_stack,g_state.undo_count,capture_edit());
+    g_state.redo_count=0;
+}
+void restore_edit(const EditSnapshot& snapshot) {
+    g_state.midi_notes=snapshot.notes;
+    g_state.midi_note_count=snapshot.note_count;
+    g_state.selected_note=snapshot.selected_note>=0&&snapshot.selected_note<snapshot.note_count
+        ?snapshot.selected_note:-1;
+}
+void clear_edit_history() { g_state.undo_count=0;g_state.redo_count=0; }
+void undo_edit(HWND window) {
+    if(g_state.undo_count==0)return;
+    push_history(g_state.redo_stack,g_state.redo_count,capture_edit());
+    restore_edit(g_state.undo_stack[--g_state.undo_count]);
+    InvalidateRect(window,nullptr,TRUE);
+}
+void redo_edit(HWND window) {
+    if(g_state.redo_count==0)return;
+    push_history(g_state.undo_stack,g_state.undo_count,capture_edit());
+    restore_edit(g_state.redo_stack[--g_state.redo_count]);
+    InvalidateRect(window,nullptr,TRUE);
+}
 
 int qwerty_to_midi(WPARAM key,int octave_shift) noexcept{
     int n=-1;
@@ -413,7 +461,7 @@ bool load_project_file(HWND window) {
     if(!dxr::windows::decode_project(bytes.data(),bytes.size(),project)) return false;
     release_held_keys();g_midi_engine.stop_transport();g_state.playing=false;g_state.recording=false;
     g_state.bpm=static_cast<double>(project.bpm_milli)/1000.0;g_midi_engine.set_tempo(g_state.bpm);
-    g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;
+    g_state.midi_note_count=static_cast<int>(project.note_count);g_state.selected_note=-1;clear_edit_history();
     for(std::uint32_t i=0;i<project.note_count;++i) {
         const auto& note=project.notes[i];
         g_state.midi_notes[i]=MidiNote{note.beat,note.key,note.length,note.velocity};
@@ -567,6 +615,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 for (int i = g_state.midi_note_count - 1; i >= 0; --i) {
                     const int bar_x = 244 + g_state.midi_notes[i].beat * 42 + 6;
                     if (x >= bar_x - 2 && x <= bar_x + 14) {
+                        push_undo();
                         g_state.selected_note = i;
                         g_state.note_drag_mode = NoteDragMode::Velocity;
                         g_state.drag_start_x = x;
@@ -591,6 +640,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 const int top = 144 + note.key * 24 + 4;
                 const int bottom = top + 16;
                 if (x >= left && x <= right && y >= top && y <= bottom) {
+                    push_undo();
                     g_state.selected_note = i;
                     g_state.drag_start_x = x;
                     g_state.drag_start_y = y;
@@ -608,6 +658,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 const int key = (y - 144) / 24;
                 if (beat >= 0 && beat < 64 && key >= 0 && key < 14 &&
                     g_state.midi_note_count < static_cast<int>(g_state.midi_notes.size())) {
+                    push_undo();
                     g_state.selected_note = g_state.midi_note_count;
                     g_state.midi_notes[g_state.midi_note_count++] = MidiNote{beat, key, 1};
                 }
@@ -664,6 +715,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         return 0;
     case WM_KEYDOWN: {
         if((GetKeyState(VK_CONTROL)&0x8000)!=0) {
+            if(w_param=='Z'||w_param=='z') { undo_edit(window); return 0; }
+            if(w_param=='Y'||w_param=='y') { redo_edit(window); return 0; }
             if(w_param=='S'||w_param=='s') { save_project_file(window); return 0; }
             if(w_param=='O'||w_param=='o') { load_project_file(window); return 0; }
             if(w_param=='E'||w_param=='e') { export_midi_file(window); return 0; }
@@ -712,6 +765,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 for (int i = g_state.midi_note_count - 1; i >= 0; --i) {
                     const MidiNote& note = g_state.midi_notes[i];
                     if (note.key == key && beat >= note.beat && beat < note.beat + note.length) {
+                        push_undo();
                         for (int j = i; j + 1 < g_state.midi_note_count; ++j)
                             g_state.midi_notes[j] = g_state.midi_notes[j + 1];
                         --g_state.midi_note_count;
