@@ -22,6 +22,12 @@ struct Track {
     bool solo;
 };
 
+struct MidiNote {
+    int beat;
+    int key;
+    int length;
+};
+
 enum class View { Arrangement, Mixer, PianoRoll };
 
 struct AppState {
@@ -29,6 +35,8 @@ struct AppState {
     bool playing = false;
     int selected_track = 0;
     int track_count = 4;
+    std::array<MidiNote, 128> midi_notes{};
+    int midi_note_count = 0;
     std::array<Track, 8> tracks{{
         {L"Audio 01", RGB(66, 164, 190), false, false},
         {L"MIDI 01", RGB(151, 112, 218), false, false},
@@ -217,21 +225,50 @@ void DrawMixer(HDC dc, int x, int y, int width, int height) {
 void DrawPianoRoll(HDC dc, int x, int y, int width, int height) {
     Panel(dc, x, y, width, height, C(25, 30, 38));
     const int key_width = 54;
-    for (int key = 0; key < 14; ++key) {
-        int ky = y + key * 28;
-        Panel(dc, x, ky, key_width, 27, key % 2 == 0 ? C(209, 216, 224) : C(169, 179, 191));
-        Stroke(dc, x, ky + 27, x + width, ky + 27, C(54, 64, 77));
+    const int row_height = 28;
+    const int beat_width = 42;
+    const int rows = (std::min)(14, (height - 34) / row_height);
+    const int beats = (std::max)(1, (width - key_width) / beat_width);
+
+    for (int key = 0; key < rows; ++key) {
+        const int ky = y + key * row_height;
+        const bool black_key = (key % 7 == 1 || key % 7 == 3 || key % 7 == 6);
+        Panel(dc, x, ky, key_width - 1, row_height - 1,
+              black_key ? C(116, 126, 140) : C(209, 216, 224));
+        wchar_t label[16]{};
+        wsprintfW(label, L"%s%d", (key % 7 == 0 ? L"C" : key % 7 == 1 ? L"C#" :
+            key % 7 == 2 ? L"D" : key % 7 == 3 ? L"D#" :
+            key % 7 == 4 ? L"E" : key % 7 == 5 ? L"F" : L"G"), 5 - key / 7);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, black_key ? C(242, 245, 249) : C(35, 42, 51));
+        Text(dc, label, x + 8, ky + 7, black_key ? C(242, 245, 249) : C(35, 42, 51), 10, true);
+        Fill(dc, RECT{x + key_width, ky, x + width, ky + row_height - 1},
+             key % 2 == 0 ? C(31, 37, 46) : C(27, 33, 41));
+        Stroke(dc, x + key_width, ky + row_height - 1, x + width, ky + row_height - 1, C(54, 64, 77));
     }
-    for (int beat = 0; beat < 20; ++beat) {
-        int gx = x + key_width + beat * 42;
-        Stroke(dc, gx, y, gx, y + height, beat % 4 == 0 ? C(91, 103, 120) : C(48, 57, 70));
+    for (int beat = 0; beat <= beats; ++beat) {
+        const int gx = x + key_width + beat * beat_width;
+        Stroke(dc, gx, y, gx, y + rows * row_height,
+               beat % 4 == 0 ? C(100, 115, 135) : C(52, 62, 76));
+        if (beat < beats) {
+            wchar_t number[8]{};
+            wsprintfW(number, L"%d", beat + 1);
+            Text(dc, number, gx + 4, y + rows * row_height + 3, C(150, 163, 180), 9);
+        }
     }
-    Panel(dc, x + key_width + 18, y + 35, 104, 18, C(151, 112, 218));
-    Panel(dc, x + key_width + 76, y + 91, 130, 18, C(151, 112, 218));
-    Panel(dc, x + key_width + 166, y + 147, 82, 18, C(151, 112, 218));
-    Panel(dc, x + key_width + 240, y + 63, 110, 18, C(151, 112, 218));
-    Text(dc, L"PIANO ROLL  -  MIDI NOTE EDITOR", x + key_width + 12, y + height - 25,
-         C(137, 151, 169), 10, true);
+    for (int i = 0; i < g_state.midi_note_count; ++i) {
+        const MidiNote& note = g_state.midi_notes[i];
+        const int nx = x + key_width + note.beat * beat_width + 2;
+        const int ny = y + note.key * row_height + 4;
+        const int nw = note.length * beat_width - 4;
+        Panel(dc, nx, ny, nw, row_height - 8, C(151, 112, 218));
+        Panel(dc, nx + 3, ny + 3, (std::max)(1, nw - 6), 2, C(220, 205, 245));
+    }
+    Text(dc, L"LEFT CLICK: ADD 1-BEAT NOTE    RIGHT CLICK: DELETE NOTE",
+         x + key_width + 12, y + height - 17, C(137, 151, 169), 9, true);
+    wchar_t count_label[48]{};
+    wsprintfW(count_label, L"NOTES: %d", g_state.midi_note_count);
+    Text(dc, count_label, x + 8, y + height - 17, C(137, 151, 169), 9, true);
 }
 
 void DrawFooter(HDC dc, int width, int height) {
@@ -319,6 +356,13 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 ++g_state.track_count;
                 g_state.selected_track = g_state.track_count - 1;
             }
+        } else if (g_state.view == View::PianoRoll && x >= 244 && y >= 144) {
+            const int beat = (x - 244) / 42;
+            const int key = (y - 144) / 28;
+            if (beat >= 0 && beat < 64 && key >= 0 && key < 14 &&
+                g_state.midi_note_count < static_cast<int>(g_state.midi_notes.size())) {
+                g_state.midi_notes[g_state.midi_note_count++] = MidiNote{beat, key, 1};
+            }
         } else if (g_state.view == View::Arrangement && x >= 190 && y >= 180) {
             const int row = (y - 180) / 62;
             if (row >= 0 && row < g_state.track_count) {
@@ -328,6 +372,27 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             }
         }
         Invalidate(window);
+        return 0;
+    }
+    case WM_RBUTTONDOWN: {
+        if (g_state.view == View::PianoRoll) {
+            const int x = LOWORD(l_param);
+            const int y = HIWORD(l_param);
+            if (x >= 244 && y >= 144) {
+                const int beat = (x - 244) / 42;
+                const int key = (y - 144) / 28;
+                for (int i = g_state.midi_note_count - 1; i >= 0; --i) {
+                    const MidiNote& note = g_state.midi_notes[i];
+                    if (note.key == key && beat >= note.beat && beat < note.beat + note.length) {
+                        for (int j = i; j + 1 < g_state.midi_note_count; ++j)
+                            g_state.midi_notes[j] = g_state.midi_notes[j + 1];
+                        --g_state.midi_note_count;
+                        break;
+                    }
+                }
+                Invalidate(window);
+            }
+        }
         return 0;
     }
     case WM_DESTROY:

@@ -143,9 +143,8 @@ bool WasapiAudioBackend::initialize(const dxr::core::AudioFormat& format) {
     requested_format_ = format;
     startup_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     shutdown_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    start_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    stop_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!startup_event_ || !shutdown_event_ || !start_event_ || !stop_event_) {
+    control_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!startup_event_ || !shutdown_event_ || !control_event_) {
         set_error(error_, sizeof(error_), "Could not create WASAPI control events.");
         shutdown();
         return false;
@@ -165,21 +164,23 @@ bool WasapiAudioBackend::initialize(const dxr::core::AudioFormat& format) {
 
 bool WasapiAudioBackend::start() {
     if (!initialized_.load()) return false;
-    SetEvent(static_cast<HANDLE>(start_event_));
+    requested_running_.store(true, std::memory_order_release);
+    SetEvent(static_cast<HANDLE>(control_event_));
     return true;
 }
 void WasapiAudioBackend::stop() noexcept {
-    if (worker_.joinable() && stop_event_) SetEvent(static_cast<HANDLE>(stop_event_));
+    requested_running_.store(false, std::memory_order_release);
+    if (worker_.joinable() && control_event_) SetEvent(static_cast<HANDLE>(control_event_));
 }
 void WasapiAudioBackend::shutdown() noexcept {
+    requested_running_.store(false, std::memory_order_release);
     if (shutdown_event_) SetEvent(static_cast<HANDLE>(shutdown_event_));
     if (worker_.joinable()) worker_.join();
     initialized_.store(false);
     running_.store(false);
     HANDLE* events[] = {reinterpret_cast<HANDLE*>(&startup_event_),
                         reinterpret_cast<HANDLE*>(&shutdown_event_),
-                        reinterpret_cast<HANDLE*>(&start_event_),
-                        reinterpret_cast<HANDLE*>(&stop_event_)};
+                        reinterpret_cast<HANDLE*>(&control_event_)};
     for (auto event : events) {
         if (*event) CloseHandle(*event);
         *event = nullptr;
@@ -240,19 +241,25 @@ void WasapiAudioBackend::worker_main() noexcept {
         return;
     }
 
-    HANDLE waits[] = {static_cast<HANDLE>(shutdown_event_), static_cast<HANDLE>(start_event_),
-                      static_cast<HANDLE>(stop_event_), audio_event};
+    HANDLE waits[] = {static_cast<HANDLE>(shutdown_event_),
+                      static_cast<HANDLE>(control_event_), audio_event};
     bool started = false;
     const UINT32 channels = mix_format->nChannels;
     const UINT32 bytes_per_sample = mix_format->wBitsPerSample / 8;
     while (true) {
-        const DWORD wait = WaitForMultipleObjects(4, waits, FALSE, INFINITE);
+        const DWORD wait = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
         if (wait == WAIT_OBJECT_0) break;
         if (wait == WAIT_OBJECT_0 + 1) {
-            if (!started && SUCCEEDED(client->Start())) { started = true; running_.store(true); }
-        } else if (wait == WAIT_OBJECT_0 + 2) {
-            if (started) { client->Stop(); client->Reset(); started = false; running_.store(false); }
-        } else if (wait == WAIT_OBJECT_0 + 3 && started) {
+            const bool should_run = requested_running_.load(std::memory_order_acquire);
+            if (should_run && !started) {
+                if (SUCCEEDED(client->Start())) { started = true; running_.store(true); }
+            } else if (!should_run && started) {
+                client->Stop();
+                client->Reset();
+                started = false;
+                running_.store(false);
+            }
+        } else if (wait == WAIT_OBJECT_0 + 2 && started) {
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) break;
             const UINT32 available = buffer_frames - padding;

@@ -38,10 +38,10 @@ private:
     std::thread worker_;
     void* startup_event_ = nullptr;
     void* shutdown_event_ = nullptr;
-    void* start_event_ = nullptr;
-    void* stop_event_ = nullptr;
+    void* control_event_ = nullptr;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> requested_running_{false};
     std::atomic<long> startup_result_{0};
     char error_[256]{};
 };
