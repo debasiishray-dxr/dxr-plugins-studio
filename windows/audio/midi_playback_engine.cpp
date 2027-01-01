@@ -32,9 +32,10 @@ void MidiPlaybackEngine::set_sequence(const PlaybackNote* notes,std::size_t coun
     stop_transport();
 }
 void MidiPlaybackEngine::set_tempo(double bpm) noexcept {
-    bpm_.store((std::max)(20.0,(std::min)(300.0,bpm)),std::memory_order_release);
+    const double bounded=(std::max)(20.0,(std::min)(300.0,bpm));
+    bpm_milli_.store(static_cast<std::uint32_t>(bounded*1000.0+0.5),std::memory_order_release);
 }
-double MidiPlaybackEngine::tempo() const noexcept { return bpm_.load(std::memory_order_acquire); }
+double MidiPlaybackEngine::tempo() const noexcept { return static_cast<double>(bpm_milli_.load(std::memory_order_acquire))/1000.0; }
 void MidiPlaybackEngine::start_transport() noexcept {
     transport_generation_.fetch_add(1,std::memory_order_acq_rel);
     position_frames_.store(0,std::memory_order_release);
