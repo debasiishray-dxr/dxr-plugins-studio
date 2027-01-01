@@ -147,6 +147,10 @@ int qwerty_to_midi(WPARAM key,int octave_shift) noexcept{
 dxr::windows::MidiPlaybackEngine g_midi_engine;
 dxr::windows::WasapiAudioBackend g_audio_backend(&g_midi_engine);
 bool g_audio_ready = false;
+std::array<dxr::core::AudioDeviceInfo,16> g_audio_devices{};
+std::uint32_t g_audio_device_count=0;
+std::uint32_t g_audio_device_index=0;
+wchar_t g_audio_device_label[64]=L"Default Audio";
 
 COLORREF C(int r, int g, int b) { return RGB(r, g, b); }
 
@@ -218,6 +222,7 @@ void DrawTransport(HDC dc, int width) {
     Button(dc, 590, 62, 70, 26, L"METRO", g_state.metronome);
     Text(dc, L"4/4", 680, 68, C(188, 198, 211), 12, true);
     Button(dc, 750, 62, 82, 26, L"COUNT-IN", g_state.count_in_enabled);
+    Button(dc, 850, 62, 86, 26, L"OUTPUT");
     Text(dc, L"48 kHz  |  32-bit float", width - 235, 68, C(130, 146, 163), 11);
 }
 
@@ -373,8 +378,10 @@ void DrawFooter(HDC dc, int width, int height) {
     Panel(dc, 0, height - 28, width, 28, C(25, 30, 37));
     Stroke(dc, 0, height - 28, width, height - 28, C(53, 61, 73));
     Text(dc, L"READY", 16, height - 20, C(101, 207, 166), 10, true);
-    Text(dc, g_audio_ready ? L"WASAPI READY  |  QWERTY MIDI KEYBOARD" : L"AUDIO DEVICE UNAVAILABLE",
+    Text(dc, g_audio_ready ? L"WASAPI READY" : L"AUDIO DEVICE UNAVAILABLE",
          90, height - 20, g_audio_ready ? C(125, 190, 160) : C(226, 145, 112), 10);
+    Text(dc, g_audio_device_label, 225, height - 20, C(157, 177, 195), 10);
+    Text(dc, L"QWERTY MIDI KEYBOARD", 420, height - 20, C(125, 190, 160), 10);
     Text(dc, L"DXR STUDIOS", width - 112, height - 20, C(108, 122, 140), 10, true);
 }
 
@@ -408,6 +415,67 @@ void Paint(HWND window) {
 
 void Invalidate(HWND window) { InvalidateRect(window, nullptr, TRUE); }
 bool ensure_audio_stream(){return g_audio_ready&&g_audio_backend.start();}
+void release_held_keys();
+
+std::wstring utf8_to_wide(const char* value) {
+    if(value==nullptr||value[0]=='\0')return {};
+    const int length=MultiByteToWideChar(CP_UTF8,0,value,-1,nullptr,0);
+    if(length<=1)return {};
+    std::wstring result(static_cast<std::size_t>(length),L'\0');
+    MultiByteToWideChar(CP_UTF8,0,value,-1,&result[0],length);
+    result.resize(static_cast<std::size_t>(length-1));
+    return result;
+}
+void refresh_audio_devices() {
+    std::uint32_t count=0;
+    dxr::windows::WasapiAudioBackend::enumerate_output_devices(
+        g_audio_devices.data(),static_cast<std::uint32_t>(g_audio_devices.size()),&count);
+    g_audio_device_count=(std::min)(count,static_cast<std::uint32_t>(g_audio_devices.size()));
+    g_audio_device_index=0;
+    for(std::uint32_t i=0;i<g_audio_device_count;++i)
+        if(g_audio_devices[i].is_default){g_audio_device_index=i;break;}
+    if(g_audio_device_count==0) {
+        lstrcpynW(g_audio_device_label,L"Default Audio",28);
+        g_audio_backend.select_device(L"");
+        return;
+    }
+    std::wstring name=utf8_to_wide(g_audio_devices[g_audio_device_index].name);
+    lstrcpynW(g_audio_device_label,name.empty()?L"Audio Device":name.c_str(),28);
+}
+void apply_audio_device() {
+    if(g_audio_device_count==0||g_audio_devices[g_audio_device_index].is_default) {
+        g_audio_backend.select_device(L"");
+        return;
+    }
+    const std::wstring id=utf8_to_wide(g_audio_devices[g_audio_device_index].id);
+    g_audio_backend.select_device(id.c_str());
+}
+void cycle_audio_device(HWND window) {
+    if(g_audio_device_count<2)return;
+    const bool was_playing=g_state.playing&&!g_state.count_in_active;
+    if(was_playing)g_midi_engine.pause_transport();
+    g_state.playing=false;
+    if(g_state.count_in_active) {
+        g_state.count_in_active=false;g_state.recording=false;g_midi_engine.stop_transport();
+        g_midi_engine.set_metronome_enabled(g_state.metronome);
+    }
+    release_held_keys();
+    g_audio_backend.shutdown();
+    g_audio_device_index=(g_audio_device_index+1)%g_audio_device_count;
+    std::wstring name=utf8_to_wide(g_audio_devices[g_audio_device_index].name);
+    lstrcpynW(g_audio_device_label,name.empty()?L"Audio Device":name.c_str(),64);
+    apply_audio_device();
+    dxr::core::AudioFormat format{};
+    format.sample_rate=48000;format.channels=2;format.bits_per_sample=32;
+    g_audio_ready=g_audio_backend.initialize(format);
+    if(g_audio_ready&&was_playing) {
+        g_midi_engine.resume_transport();
+        g_state.playing=ensure_audio_stream();
+    } else if(g_audio_ready&&g_state.recording) {
+        ensure_audio_stream();
+    }
+    Invalidate(window);
+}
 void prepare_midi_playback(){
     std::array<dxr::windows::PlaybackNote,128> notes{};
     const std::size_t count=static_cast<std::size_t>(g_state.midi_note_count);
@@ -566,6 +634,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         format.sample_rate = 48000;
         format.channels = 2;
         format.bits_per_sample = 32;
+        refresh_audio_devices();
+        apply_audio_device();
         g_audio_ready = g_audio_backend.initialize(format);
         SetTimer(window, 1, 50, nullptr);
         return 0;
@@ -612,6 +682,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         }else if(y>=48&&y<102&&x>=590&&x<660){
             g_state.metronome=!g_state.metronome;
             g_midi_engine.set_metronome_enabled(g_state.metronome||g_state.count_in_active);
+        }else if(y>=48&&y<102&&x>=850&&x<936){
+            cycle_audio_device(window);
         }else if(y>=48&&y<102&&x>=750&&x<832){
             g_state.count_in_enabled=!g_state.count_in_enabled;
             if(!g_state.count_in_enabled&&g_state.count_in_active){
