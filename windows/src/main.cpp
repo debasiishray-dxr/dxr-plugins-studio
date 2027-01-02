@@ -75,6 +75,7 @@ struct AppState {
     std::array<double, 256> held_start_bpm{};
     AppState() { held_notes.fill(-1); }
     int selected_track = 0;
+    int selected_browser_item = 0;
     int track_count = 4;
     std::array<MidiNote, 128> midi_notes{};
     int midi_note_count = 0;
@@ -308,9 +309,9 @@ void DrawSidebar(HDC dc, int y, int height) {
     Text(dc, L"BROWSER", 18, y + 88, C(130, 145, 162), 10, true);
     const wchar_t* items[] = {L"  Instruments", L"  Audio Files", L"  Samples", L"  Presets", L"  Projects"};
     for (int i = 0; i < 5; ++i) {
-        if (i == 0) Panel(dc, 8, y + 111 + i * 34, 174, 29, C(48, 61, 69));
+        if (i == g_state.selected_browser_item) Panel(dc, 8, y + 111 + i * 34, 174, 29, C(48, 61, 69));
         Text(dc, items[i], 18, y + 118 + i * 34,
-             i == 0 ? C(113, 211, 181) : C(178, 187, 199), 12);
+             i == g_state.selected_browser_item ? accent_color() : C(178, 187, 199), 12);
     }
     Stroke(dc, 14, y + 300, 176, y + 300, C(54, 62, 74));
     Text(dc, L"MASTER", 18, y + 318, C(130, 145, 162), 10, true);
@@ -891,6 +892,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 g_state.recording_origin_beat=0.0;
                 if(!g_state.playing)ensure_audio_stream();
             }
+        }else if (x >= 8 && x < 182 && y >= 213 && y < 383) {
+            const int item = (y - 213) / 34;
+            if (item >= 0 && item < 5) g_state.selected_browser_item = item;
         }else if(y>=102&&y<144){
             if (x >= 202 && x < 330) g_state.view = View::Arrangement;
             else if (x >= 326 && x < 414) g_state.view = View::Mixer;
