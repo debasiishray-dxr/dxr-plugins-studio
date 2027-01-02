@@ -313,7 +313,14 @@ void DrawSidebar(HDC dc, int y, int height) {
         Text(dc, items[i], 18, y + 118 + i * 34,
              i == g_state.selected_browser_item ? accent_color() : C(178, 187, 199), 12);
     }
-    Stroke(dc, 14, y + 300, 176, y + 300, C(54, 62, 74));
+    const wchar_t* browser_hint[] = {
+        L"VST instruments", L"WAV / audio files", L"Sample library",
+        L"Plugin presets", L"DXR projects"
+    };
+    Text(dc, L"SELECTED CATEGORY", 18, y + 286, C(119, 137, 155), 8, true);
+    Text(dc, browser_hint[g_state.selected_browser_item], 18, y + 300,
+         accent_color(), 10, true);
+    Stroke(dc, 14, y + 320, 176, y + 320, C(54, 62, 74));
     Text(dc, L"MASTER", 18, y + 318, C(130, 145, 162), 10, true);
     Panel(dc, 18, y + 344, 150, 7, C(49, 57, 69));
     Panel(dc, 18, y + 344, 112, 7, C(69, 177, 142));
@@ -894,7 +901,13 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             }
         }else if (x >= 8 && x < 182 && y >= 213 && y < 383) {
             const int item = (y - 213) / 34;
-            if (item >= 0 && item < 5) g_state.selected_browser_item = item;
+            if (item >= 0 && item < 5 && item != g_state.selected_browser_item) {
+                g_state.selected_browser_item = item;
+                const wchar_t* category[] = {L"Instruments",L"Audio Files",L"Samples",L"Presets",L"Projects"};
+                wchar_t message[96]{};
+                wsprintfW(message,L"Browser category selected: %s.",category[item]);
+                console_log(message);
+            }
         }else if(y>=102&&y<144){
             if (x >= 202 && x < 330) g_state.view = View::Arrangement;
             else if (x >= 326 && x < 414) g_state.view = View::Mixer;
