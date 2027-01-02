@@ -76,6 +76,7 @@ struct AppState {
     AppState() { held_notes.fill(-1); }
     int selected_track = 0;
     int selected_browser_item = 0;
+    wchar_t project_name[64] = L"Untitled Project";
     int track_count = 4;
     std::array<MidiNote, 128> midi_notes{};
     int midi_note_count = 0;
@@ -304,7 +305,7 @@ void DrawTransport(HDC dc, int width) {
 void DrawSidebar(HDC dc, int y, int height) {
     Panel(dc, 0, y, 190, height, C(29, 34, 42));
     Text(dc, L"PROJECT", 18, y + 18, C(130, 145, 162), 10, true);
-    Text(dc, L"Untitled Project", 18, y + 43, C(229, 234, 241), 13, true);
+    Text(dc, g_state.project_name, 18, y + 43, C(229, 234, 241), 13, true);
     Stroke(dc, 14, y + 70, 176, y + 70, C(54, 62, 74));
     Text(dc, L"BROWSER", 18, y + 88, C(130, 145, 162), 10, true);
     const wchar_t* items[] = {L"  Instruments", L"  Audio Files", L"  Samples", L"  Presets", L"  Projects"};
@@ -636,6 +637,15 @@ void prepare_midi_playback(){
 }
 void release_held_keys(){for(int k=0;k<256;++k)if(g_state.held_notes[k]>=0){g_midi_engine.note_off(g_state.held_notes[k]);g_state.held_notes[k]=-1;}}
 
+void update_project_name(const wchar_t* path) {
+    const wchar_t* name=path;
+    for(const wchar_t* p=path;*p;++p) if(*p==L'\\\\'||*p==L'/') name=p+1;
+    lstrcpynW(g_state.project_name,name,static_cast<int>(sizeof(g_state.project_name)/sizeof(g_state.project_name[0])));
+    const wchar_t* suffix=wcsrchr(g_state.project_name,L'.');
+    if(suffix&&_wcsicmp(suffix,L".dxrproj")==0) *const_cast<wchar_t*>(suffix)=L'\\0';
+    if(g_state.project_name[0]==L'\\0') lstrcpynW(g_state.project_name,L"Untitled Project",64);
+}
+
 bool save_project_file(HWND window) {
     wchar_t path[MAX_PATH]=L"Untitled.dxrproj";
     const wchar_t filter[]=L"DXR Project (*.dxrproj)\0*.dxrproj\0All Files (*.*)\0*.*\0\0";
@@ -662,6 +672,9 @@ bool save_project_file(HWND window) {
     if(!file) return false;
     file.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
     if(!file.good()) return false;
+    update_project_name(path);
+    console_log(L"Project saved successfully.");
+    Invalidate(window);
     MessageBoxW(window,L"DXR project saved successfully.",L"DXR Plugin Studio",MB_OK|MB_ICONINFORMATION);
     return true;
 }
@@ -691,6 +704,8 @@ bool load_project_file(HWND window) {
         const auto& note=project.notes[i];
         g_state.midi_notes[i]=MidiNote{note.beat,note.key,note.length,note.velocity};
     }
+    update_project_name(path);
+    console_log(L"Project loaded successfully.");
     Invalidate(window);
     MessageBoxW(window,L"DXR project loaded successfully.",L"DXR Plugin Studio",MB_OK|MB_ICONINFORMATION);
     return true;
