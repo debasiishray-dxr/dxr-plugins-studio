@@ -196,7 +196,7 @@ void ui_preferences_path(wchar_t* path, DWORD capacity) {
     DWORD n=GetModuleFileNameW(nullptr,path,capacity);
     if(n==0||n>=capacity) { lstrcpynW(path,L"DXRPluginStudio.ini",capacity); return; }
     wchar_t* slash=wcsrchr(path,L'\\');
-    if(slash) *(slash+1)=L'\\0';
+    if(slash) *(slash+1)=L'\0';
     else path[0]=L'\\0';
     lstrcatW(path,L"DXRPluginStudio.ini");
 }
@@ -639,7 +639,7 @@ void release_held_keys(){for(int k=0;k<256;++k)if(g_state.held_notes[k]>=0){g_mi
 
 void update_project_name(const wchar_t* path) {
     const wchar_t* name=path;
-    for(const wchar_t* p=path;*p;++p) if(*p==L'\\\\'||*p==L'/') name=p+1;
+    for(const wchar_t* p=path;*p;++p) if(*p==L'\\'||*p==L'/') name=p+1;
     lstrcpynW(g_state.project_name,name,static_cast<int>(sizeof(g_state.project_name)/sizeof(g_state.project_name[0])));
     const wchar_t* suffix=wcsrchr(g_state.project_name,L'.');
     if(suffix&&_wcsicmp(suffix,L".dxrproj")==0) *const_cast<wchar_t*>(suffix)=L'\\0';
