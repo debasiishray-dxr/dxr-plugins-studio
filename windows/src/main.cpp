@@ -746,6 +746,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         refresh_audio_devices();
         apply_audio_device();
         g_audio_ready = g_audio_backend.initialize(format);
+        console_log(g_audio_ready ? ConsoleLevel::Info : ConsoleLevel::Warning,
+            g_audio_ready ? L"Audio backend initialized." : L"Audio device unavailable; UI remains available.");
         SetTimer(window, 1, 50, nullptr);
         return 0;
     }
