@@ -197,7 +197,7 @@ void ui_preferences_path(wchar_t* path, DWORD capacity) {
     if(n==0||n>=capacity) { lstrcpynW(path,L"DXRPluginStudio.ini",capacity); return; }
     wchar_t* slash=wcsrchr(path,L'\\');
     if(slash) *(slash+1)=L'\0';
-    else path[0]=L'\\0';
+    else path[0]=L'\0';
     lstrcatW(path,L"DXRPluginStudio.ini");
 }
 void load_ui_preferences() {
