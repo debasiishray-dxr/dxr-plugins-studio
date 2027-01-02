@@ -76,6 +76,7 @@ struct AppState {
     AppState() { held_notes.fill(-1); }
     int selected_track = 0;
     int selected_browser_item = 0;
+    wchar_t project_name[64] = L"Untitled Project";
     int track_count = 4;
     std::array<MidiNote, 128> midi_notes{};
     int midi_note_count = 0;
@@ -195,8 +196,8 @@ void ui_preferences_path(wchar_t* path, DWORD capacity) {
     DWORD n=GetModuleFileNameW(nullptr,path,capacity);
     if(n==0||n>=capacity) { lstrcpynW(path,L"DXRPluginStudio.ini",capacity); return; }
     wchar_t* slash=wcsrchr(path,L'\\');
-    if(slash) *(slash+1)=L'\\0';
-    else path[0]=L'\\0';
+    if(slash) *(slash+1)=L'\0';
+    else path[0]=L'\0';
     lstrcatW(path,L"DXRPluginStudio.ini");
 }
 void load_ui_preferences() {
@@ -304,7 +305,7 @@ void DrawTransport(HDC dc, int width) {
 void DrawSidebar(HDC dc, int y, int height) {
     Panel(dc, 0, y, 190, height, C(29, 34, 42));
     Text(dc, L"PROJECT", 18, y + 18, C(130, 145, 162), 10, true);
-    Text(dc, L"Untitled Project", 18, y + 43, C(229, 234, 241), 13, true);
+    Text(dc, g_state.project_name, 18, y + 43, C(229, 234, 241), 13, true);
     Stroke(dc, 14, y + 70, 176, y + 70, C(54, 62, 74));
     Text(dc, L"BROWSER", 18, y + 88, C(130, 145, 162), 10, true);
     const wchar_t* items[] = {L"  Instruments", L"  Audio Files", L"  Samples", L"  Presets", L"  Projects"};
@@ -313,7 +314,14 @@ void DrawSidebar(HDC dc, int y, int height) {
         Text(dc, items[i], 18, y + 118 + i * 34,
              i == g_state.selected_browser_item ? accent_color() : C(178, 187, 199), 12);
     }
-    Stroke(dc, 14, y + 300, 176, y + 300, C(54, 62, 74));
+    const wchar_t* browser_hint[] = {
+        L"VST instruments", L"WAV / audio files", L"Sample library",
+        L"Plugin presets", L"DXR projects"
+    };
+    Text(dc, L"SELECTED CATEGORY", 18, y + 286, C(119, 137, 155), 8, true);
+    Text(dc, browser_hint[g_state.selected_browser_item], 18, y + 300,
+         accent_color(), 10, true);
+    Stroke(dc, 14, y + 320, 176, y + 320, C(54, 62, 74));
     Text(dc, L"MASTER", 18, y + 318, C(130, 145, 162), 10, true);
     Panel(dc, 18, y + 344, 150, 7, C(49, 57, 69));
     Panel(dc, 18, y + 344, 112, 7, C(69, 177, 142));
@@ -629,6 +637,15 @@ void prepare_midi_playback(){
 }
 void release_held_keys(){for(int k=0;k<256;++k)if(g_state.held_notes[k]>=0){g_midi_engine.note_off(g_state.held_notes[k]);g_state.held_notes[k]=-1;}}
 
+void update_project_name(const wchar_t* path) {
+    const wchar_t* name=path;
+    for(const wchar_t* p=path;*p;++p) if(*p==L'\\'||*p==L'/') name=p+1;
+    lstrcpynW(g_state.project_name,name,static_cast<int>(sizeof(g_state.project_name)/sizeof(g_state.project_name[0])));
+    const wchar_t* suffix=wcsrchr(g_state.project_name,L'.');
+    if(suffix&&_wcsicmp(suffix,L".dxrproj")==0) *const_cast<wchar_t*>(suffix)=L'\\0';
+    if(g_state.project_name[0]==L'\\0') lstrcpynW(g_state.project_name,L"Untitled Project",64);
+}
+
 bool save_project_file(HWND window) {
     wchar_t path[MAX_PATH]=L"Untitled.dxrproj";
     const wchar_t filter[]=L"DXR Project (*.dxrproj)\0*.dxrproj\0All Files (*.*)\0*.*\0\0";
@@ -655,6 +672,9 @@ bool save_project_file(HWND window) {
     if(!file) return false;
     file.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
     if(!file.good()) return false;
+    update_project_name(path);
+    console_log(L"Project saved successfully.");
+    Invalidate(window);
     MessageBoxW(window,L"DXR project saved successfully.",L"DXR Plugin Studio",MB_OK|MB_ICONINFORMATION);
     return true;
 }
@@ -684,6 +704,8 @@ bool load_project_file(HWND window) {
         const auto& note=project.notes[i];
         g_state.midi_notes[i]=MidiNote{note.beat,note.key,note.length,note.velocity};
     }
+    update_project_name(path);
+    console_log(L"Project loaded successfully.");
     Invalidate(window);
     MessageBoxW(window,L"DXR project loaded successfully.",L"DXR Plugin Studio",MB_OK|MB_ICONINFORMATION);
     return true;
@@ -894,7 +916,13 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             }
         }else if (x >= 8 && x < 182 && y >= 213 && y < 383) {
             const int item = (y - 213) / 34;
-            if (item >= 0 && item < 5) g_state.selected_browser_item = item;
+            if (item >= 0 && item < 5 && item != g_state.selected_browser_item) {
+                g_state.selected_browser_item = item;
+                const wchar_t* category[] = {L"Instruments",L"Audio Files",L"Samples",L"Presets",L"Projects"};
+                wchar_t message[96]{};
+                wsprintfW(message,L"Browser category selected: %s.",category[item]);
+                console_log(message);
+            }
         }else if(y>=102&&y<144){
             if (x >= 202 && x < 330) g_state.view = View::Arrangement;
             else if (x >= 326 && x < 414) g_state.view = View::Mixer;
