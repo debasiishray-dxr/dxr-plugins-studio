@@ -274,7 +274,7 @@ void DrawHeader(HDC dc, int width) {
     Text(dc, L"DXR", 20, 12, C(91, 211, 178), 21, true);
     Text(dc, L"PLUGIN STUDIO", 67, 17, C(232, 236, 242), 12, true);
     Text(dc, L"FILE     EDIT     VIEW     TRACK     TOOLS     HELP", 250, 18, C(154, 163, 176), 11);
-    Text(dc, L"CTRL+O OPEN  |  CTRL+S SAVE  |  CTRL+I MIDI IN  |  CTRL+E MIDI OUT  |  CTRL+R WAV", 570, 18, C(118, 190, 164), 9, true);
+    Text(dc, L"CTRL+O OPEN  CTRL+S SAVE  CTRL+I IN  CTRL+E OUT  CTRL+R WAV", 570, 18, C(118, 190, 164), 9, true);
     Text(dc, L"WINDOWS x86  |  LOCAL PROJECT", width - 260, 18, C(116, 130, 147), 10, true);
 }
 
@@ -492,33 +492,68 @@ void DrawFooter(HDC dc, int width, int height) {
 
 void Paint(HWND window) {
     PAINTSTRUCT ps{};
-    HDC dc = BeginPaint(window, &ps);
+    HDC target = BeginPaint(window, &ps);
     RECT client{};
     GetClientRect(window, &client);
-    const int width = client.right;
-    const int height = client.bottom;
-    Panel(dc, 0, 0, width, height, C(24, 29, 36));
-    DrawHeader(dc, width);
-    DrawTransport(dc, width);
+    const int pixel_width = client.right;
+    const int pixel_height = client.bottom;
+    if (pixel_width <= 0 || pixel_height <= 0) { EndPaint(window, &ps); return; }
+
+    // Render the complete interface into an off-screen surface, then present it
+    // in one BitBlt. This prevents the 50 ms transport refresh from exposing
+    // intermediate GDI drawing operations as visible flicker.
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, pixel_width, pixel_height);
+    HGDIOBJ previous_bitmap = SelectObject(buffer, bitmap);
+    RECT full{0, 0, pixel_width, pixel_height};
+    Fill(buffer, full, C(24, 29, 36));
+
+    // The UI is authored on a 1180x760 design surface. Uniform scaling keeps
+    // text, controls, panels and hit targets proportional when the window is
+    // resized, rather than letting fixed coordinates collide.
+    constexpr int design_width = 1180;
+    constexpr int design_height = 760;
+    const double scale = (std::min)(pixel_width / static_cast<double>(design_width),
+                                    pixel_height / static_cast<double>(design_height));
+    const int offset_x = (pixel_width - static_cast<int>(design_width * scale)) / 2;
+    const int offset_y = (pixel_height - static_cast<int>(design_height * scale)) / 2;
+    SetGraphicsMode(buffer, GM_ADVANCED);
+    XFORM transform{};
+    transform.eM11 = static_cast<FLOAT>(scale);
+    transform.eM22 = static_cast<FLOAT>(scale);
+    transform.eDx = static_cast<FLOAT>(offset_x);
+    transform.eDy = static_cast<FLOAT>(offset_y);
+    SetWorldTransform(buffer, &transform);
+
+    const int width = design_width;
+    const int height = design_height;
+    Panel(buffer, 0, 0, width, height, C(24, 29, 36));
+    DrawHeader(buffer, width);
+    DrawTransport(buffer, width);
     const int content_y = 102;
     const int content_h = (std::max)(180, height - content_y - 28);
-    DrawSidebar(dc, content_y, content_h);
+    DrawSidebar(buffer, content_y, content_h);
     const int main_x = 190;
-    DrawTabs(dc, main_x, content_y);
+    DrawTabs(buffer, main_x, content_y);
     const int view_y = content_y + 42;
     const int view_h = (std::max)(120, height - view_y - 28 - (g_state.console_visible ? 132 : 0));
     const int view_w = (std::max)(400, width - main_x);
     if (g_state.view == View::Arrangement)
-        DrawArrangement(dc, main_x, view_y, view_w, view_h);
+        DrawArrangement(buffer, main_x, view_y, view_w, view_h);
     else if (g_state.view == View::Mixer)
-        DrawMixer(dc, main_x, view_y, view_w, view_h);
+        DrawMixer(buffer, main_x, view_y, view_w, view_h);
     else
-        DrawPianoRoll(dc, main_x, view_y, view_w, view_h);
-    if (g_state.console_visible) DrawConsole(dc, width, height);
-    DrawFooter(dc, width, height);
+        DrawPianoRoll(buffer, main_x, view_y, view_w, view_h);
+    if (g_state.console_visible) DrawConsole(buffer, width, height);
+    DrawFooter(buffer, width, height);
+
+    ModifyWorldTransform(buffer, nullptr, MWT_IDENTITY);
+    BitBlt(target, 0, 0, pixel_width, pixel_height, buffer, 0, 0, SRCCOPY);
+    SelectObject(buffer, previous_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(buffer);
     EndPaint(window, &ps);
 }
-
 void Invalidate(HWND window) { InvalidateRect(window, nullptr, TRUE); }
 bool ensure_audio_stream(){return g_audio_ready&&g_audio_backend.start();}
 void release_held_keys();
@@ -734,6 +769,26 @@ bool export_wav_file(HWND window) {
 }
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
+    // Mouse coordinates are converted back to the 1180x760 design space used
+    // by the drawing and hit-testing code, keeping controls clickable at any size.
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+        message == WM_MOUSEMOVE || message == WM_RBUTTONDOWN) {
+        RECT client{};
+        GetClientRect(window, &client);
+        if (client.right > 0 && client.bottom > 0) {
+            constexpr double design_width = 1180.0;
+            constexpr double design_height = 760.0;
+            const double scale = (std::min)(client.right / design_width,
+                                            client.bottom / design_height);
+            const double offset_x = (client.right - design_width * scale) / 2.0;
+            const double offset_y = (client.bottom - design_height * scale) / 2.0;
+            const int screen_x = static_cast<short>(LOWORD(l_param));
+            const int screen_y = static_cast<short>(HIWORD(l_param));
+            const int logical_x = static_cast<int>((screen_x - offset_x) / scale + 0.5);
+            const int logical_y = static_cast<int>((screen_y - offset_y) / scale + 0.5);
+            l_param = MAKELPARAM(static_cast<WORD>(logical_x), static_cast<WORD>(logical_y));
+        }
+    }
     switch (message) {
     case WM_CREATE: {
         load_ui_preferences();
