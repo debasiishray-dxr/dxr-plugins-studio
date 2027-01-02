@@ -46,9 +46,15 @@ struct EditSnapshot {
 };
 
 enum class View { Arrangement, Mixer, PianoRoll };
+enum class Theme { DxrDark, Light, Midnight };
+struct ConsoleEntry { wchar_t message[112]{}; };
 
 struct AppState {
     View view = View::Arrangement;
+    Theme theme = Theme::DxrDark;
+    bool console_visible = true;
+    std::array<ConsoleEntry, 32> console{};
+    int console_count = 0;
     bool playing = false;
     bool recording = false;
     double bpm = 120.0;
@@ -152,7 +158,28 @@ std::uint32_t g_audio_device_count=0;
 std::uint32_t g_audio_device_index=0;
 wchar_t g_audio_device_label[64]=L"Default Audio";
 
-COLORREF C(int r, int g, int b) { return RGB(r, g, b); }
+void console_log(const wchar_t* message) {
+    if (g_state.console_count == static_cast<int>(g_state.console.size())) {
+        for (int i = 1; i < g_state.console_count; ++i) g_state.console[i - 1] = g_state.console[i];
+        --g_state.console_count;
+    }
+    lstrcpynW(g_state.console[g_state.console_count++].message, message, 112);
+}
+COLORREF C(int r, int g, int b) {
+    if (g_state.theme == Theme::DxrDark) return RGB(r, g, b);
+    const int brightness = (r * 30 + g * 59 + b * 11) / 100;
+    const int saturation = (std::max)({r, g, b}) - (std::min)({r, g, b});
+    if (g_state.theme == Theme::Light) {
+        if (brightness < 85 && saturation < 90) return RGB(238, 241, 245);
+        if (brightness > 205 && saturation < 90) return RGB(48, 55, 66);
+        if (brightness < 65) return RGB(222, 227, 234);
+    } else {
+        if (brightness < 85 && saturation < 90) return RGB(12, 15, 23);
+        if (brightness > 205 && saturation < 90) return RGB(232, 238, 248);
+        if (brightness < 65) return RGB(25, 31, 43);
+    }
+    return RGB(r, g, b);
+}
 
 void Fill(HDC dc, const RECT& r, COLORREF color) {
     HBRUSH brush = CreateSolidBrush(color);
@@ -251,6 +278,8 @@ void DrawTabs(HDC dc, int x, int y) {
     Button(dc, x + 136, y + 6, 76, 30, L"MIXER", g_state.view == View::Mixer);
     Button(dc, x + 220, y + 6, 104, 30, L"PIANO ROLL", g_state.view == View::PianoRoll);
     Button(dc, x + 344, y + 6, 96, 30, L"+ ADD TRACK");
+    Button(dc, x + 454, y + 6, 88, 30, L"CONSOLE", g_state.console_visible);
+    Button(dc, x + 552, y + 6, 76, 30, L"THEME");
 }
 
 void DrawArrangement(HDC dc, int x, int y, int width, int height) {
@@ -374,6 +403,22 @@ void DrawPianoRoll(HDC dc, int x, int y, int width, int height) {
     Text(dc, count_label, x + 8, y + height - 17, C(137, 151, 169), 9, true);
 }
 
+void DrawConsole(HDC dc, int width, int height) {
+    const int top = height - 160;
+    Panel(dc, 190, top, width - 190, 132, C(29, 34, 42));
+    Stroke(dc, 190, top, width, top, C(65, 76, 91));
+    Text(dc, L"DXR CONSOLE", 208, top + 10, C(111, 211, 180), 10, true);
+    Text(dc, L"APPLICATION EVENTS  |  BUILD STATUS  |  WARNINGS", 320, top + 10, C(139, 151, 168), 9);
+    Button(dc, width - 146, top + 5, 58, 22, L"CLEAR");
+    Button(dc, width - 80, top + 5, 64, 22, L"HIDE");
+    const int visible = (std::min)(4, g_state.console_count);
+    for (int i = 0; i < visible; ++i)
+        Text(dc, g_state.console[g_state.console_count - visible + i].message,
+             210, top + 38 + i * 20, C(170, 184, 199), 10);
+    if (visible == 0) Text(dc, L"Console is ready. Application messages will appear here.",
+                           210, top + 42, C(135, 148, 164), 10);
+}
+
 void DrawFooter(HDC dc, int width, int height) {
     Panel(dc, 0, height - 28, width, 28, C(25, 30, 37));
     Stroke(dc, 0, height - 28, width, height - 28, C(53, 61, 73));
@@ -401,7 +446,7 @@ void Paint(HWND window) {
     const int main_x = 190;
     DrawTabs(dc, main_x, content_y);
     const int view_y = content_y + 42;
-    const int view_h = (std::max)(120, height - view_y - 28);
+    const int view_h = (std::max)(120, height - view_y - 28 - (g_state.console_visible ? 132 : 0));
     const int view_w = (std::max)(400, width - main_x);
     if (g_state.view == View::Arrangement)
         DrawArrangement(dc, main_x, view_y, view_w, view_h);
@@ -409,6 +454,7 @@ void Paint(HWND window) {
         DrawMixer(dc, main_x, view_y, view_w, view_h);
     else
         DrawPianoRoll(dc, main_x, view_y, view_w, view_h);
+    if (g_state.console_visible) DrawConsole(dc, width, height);
     DrawFooter(dc, width, height);
     EndPaint(window, &ps);
 }
@@ -630,6 +676,8 @@ bool export_wav_file(HWND window) {
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
     switch (message) {
     case WM_CREATE: {
+        console_log(L"DXR Plugin Studio Windows x86 interface initialized.");
+        console_log(L"Console panel ready. UI changes do not require audio hardware.");
         dxr::core::AudioFormat format{};
         format.sample_rate = 48000;
         format.channels = 2;
@@ -662,6 +710,16 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
     case WM_LBUTTONDOWN: {
         const int x = LOWORD(l_param);
         const int y = HIWORD(l_param);
+        if (g_state.console_visible) {
+            RECT client{}; GetClientRect(window, &client);
+            const int top = client.bottom - 160;
+            if (y >= top + 5 && y < top + 27 && x >= client.right - 146 && x < client.right - 88) {
+                g_state.console_count = 0; Invalidate(window); return 0;
+            }
+            if (y >= top + 5 && y < top + 27 && x >= client.right - 80) {
+                g_state.console_visible = false; Invalidate(window); return 0;
+            }
+        }
         if(y>=48&&y<102&&x>=18&&x<82){
             if(!g_state.playing){
                 if(g_midi_engine.position_frames()>0) g_midi_engine.resume_transport();
@@ -718,6 +776,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             else if (x >= 534 && x < 650 && g_state.track_count < 8) {
                 ++g_state.track_count;
                 g_state.selected_track = g_state.track_count - 1;
+                console_log(L"Track added to the arrangement.");
+            } else if (x >= 644 && x < 738) {
+                g_state.console_visible = !g_state.console_visible;
+            } else if (x >= 742 && x < 828) {
+                g_state.theme = g_state.theme == Theme::DxrDark ? Theme::Light :
+                    (g_state.theme == Theme::Light ? Theme::Midnight : Theme::DxrDark);
+                console_log(g_state.theme == Theme::Light ? L"Theme changed: Light." :
+                    (g_state.theme == Theme::Midnight ? L"Theme changed: Midnight." : L"Theme changed: DXR Dark."));
             }
         } else if (g_state.view == View::PianoRoll && x >= 244 && y >= 144 + 14 * 24 + 16) {
             RECT client{};
