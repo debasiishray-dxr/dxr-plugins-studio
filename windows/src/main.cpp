@@ -47,11 +47,16 @@ struct EditSnapshot {
 
 enum class View { Arrangement, Mixer, PianoRoll };
 enum class Theme { DxrDark, Light, Midnight };
-struct ConsoleEntry { wchar_t message[112]{}; };
+enum class Accent { Mint, Blue, Purple, Amber };
+enum class ConsoleLevel { Info, Warning, Error };
+enum class ConsoleFilter { All, Info, Warning, Error };
+struct ConsoleEntry { wchar_t message[112]{}; ConsoleLevel level=ConsoleLevel::Info; };
 
 struct AppState {
     View view = View::Arrangement;
     Theme theme = Theme::DxrDark;
+    Accent accent = Accent::Mint;
+    ConsoleFilter console_filter = ConsoleFilter::All;
     bool console_visible = true;
     std::array<ConsoleEntry, 32> console{};
     int console_count = 0;
@@ -158,12 +163,54 @@ std::uint32_t g_audio_device_count=0;
 std::uint32_t g_audio_device_index=0;
 wchar_t g_audio_device_label[64]=L"Default Audio";
 
-void console_log(const wchar_t* message) {
+void console_log(ConsoleLevel level, const wchar_t* message) {
     if (g_state.console_count == static_cast<int>(g_state.console.size())) {
         for (int i = 1; i < g_state.console_count; ++i) g_state.console[i - 1] = g_state.console[i];
         --g_state.console_count;
     }
-    lstrcpynW(g_state.console[g_state.console_count++].message, message, 112);
+    ConsoleEntry& entry=g_state.console[g_state.console_count++];
+    entry.level=level;
+    lstrcpynW(entry.message,message,112);
+}
+void console_log(const wchar_t* message) { console_log(ConsoleLevel::Info,message); }
+
+COLORREF accent_color() {
+    switch(g_state.accent) {
+    case Accent::Blue: return RGB(75,155,245);
+    case Accent::Purple: return RGB(166,112,235);
+    case Accent::Amber: return RGB(235,166,65);
+    default: return RGB(75,205,165);
+    }
+}
+const wchar_t* accent_name() {
+    switch(g_state.accent) {
+    case Accent::Blue:return L"BLUE";
+    case Accent::Purple:return L"PURPLE";
+    case Accent::Amber:return L"AMBER";
+    default:return L"MINT";
+    }
+}
+void ui_preferences_path(wchar_t* path, DWORD capacity) {
+    DWORD n=GetModuleFileNameW(nullptr,path,capacity);
+    if(n==0||n>=capacity) { lstrcpynW(path,L"DXRPluginStudio.ini",capacity); return; }
+    wchar_t* slash=wcsrchr(path,L'\\');
+    if(slash) *(slash+1)=L'\\0';
+    else path[0]=L'\\0';
+    lstrcatW(path,L"DXRPluginStudio.ini");
+}
+void load_ui_preferences() {
+    wchar_t path[MAX_PATH]{};ui_preferences_path(path,MAX_PATH);
+    g_state.theme=static_cast<Theme>((std::min)(2,(int)GetPrivateProfileIntW(L"UI",L"Theme",0,path)));
+    g_state.accent=static_cast<Accent>((std::min)(3,(int)GetPrivateProfileIntW(L"UI",L"Accent",0,path)));
+    g_state.console_filter=static_cast<ConsoleFilter>((std::min)(3,(int)GetPrivateProfileIntW(L"UI",L"ConsoleFilter",0,path)));
+    g_state.console_visible=GetPrivateProfileIntW(L"UI",L"ConsoleVisible",1,path)!=0;
+}
+void save_ui_preferences() {
+    wchar_t path[MAX_PATH]{},value[16]{};ui_preferences_path(path,MAX_PATH);
+    wsprintfW(value,L"%d",(int)g_state.theme);WritePrivateProfileStringW(L"UI",L"Theme",value,path);
+    wsprintfW(value,L"%d",(int)g_state.accent);WritePrivateProfileStringW(L"UI",L"Accent",value,path);
+    wsprintfW(value,L"%d",(int)g_state.console_filter);WritePrivateProfileStringW(L"UI",L"ConsoleFilter",value,path);
+    wsprintfW(value,L"%d",g_state.console_visible?1:0);WritePrivateProfileStringW(L"UI",L"ConsoleVisible",value,path);
 }
 COLORREF C(int r, int g, int b) {
     if (g_state.theme == Theme::DxrDark) return RGB(r, g, b);
@@ -217,7 +264,7 @@ void Stroke(HDC dc, int x1, int y1, int x2, int y2, COLORREF color) {
 
 void Button(HDC dc, int x, int y, int w, int h, const wchar_t* label,
             bool active = false) {
-    Panel(dc, x, y, w, h, active ? C(43, 112, 104) : C(48, 54, 65));
+    Panel(dc, x, y, w, h, active ? accent_color() : C(48, 54, 65));
     Text(dc, label, x + 10, y + 6, active ? C(235, 255, 250) : C(205, 211, 220), 12, true);
 }
 
@@ -273,13 +320,14 @@ void DrawSidebar(HDC dc, int y, int height) {
 }
 
 void DrawTabs(HDC dc, int x, int y) {
-    Panel(dc, x, y, 700, 42, C(34, 40, 49));
+    Panel(dc, x, y, 710, 42, C(34, 40, 49));
     Button(dc, x + 12, y + 6, 116, 30, L"ARRANGEMENT", g_state.view == View::Arrangement);
     Button(dc, x + 136, y + 6, 76, 30, L"MIXER", g_state.view == View::Mixer);
     Button(dc, x + 220, y + 6, 104, 30, L"PIANO ROLL", g_state.view == View::PianoRoll);
     Button(dc, x + 344, y + 6, 96, 30, L"+ ADD TRACK");
     Button(dc, x + 454, y + 6, 88, 30, L"CONSOLE", g_state.console_visible);
     Button(dc, x + 552, y + 6, 76, 30, L"THEME");
+    Button(dc, x + 636, y + 6, 68, 30, L"ACCENT");
 }
 
 void DrawArrangement(HDC dc, int x, int y, int width, int height) {
@@ -407,16 +455,28 @@ void DrawConsole(HDC dc, int width, int height) {
     const int top = height - 160;
     Panel(dc, 190, top, width - 190, 132, C(29, 34, 42));
     Stroke(dc, 190, top, width, top, C(65, 76, 91));
-    Text(dc, L"DXR CONSOLE", 208, top + 10, C(111, 211, 180), 10, true);
-    Text(dc, L"APPLICATION EVENTS  |  BUILD STATUS  |  WARNINGS", 320, top + 10, C(139, 151, 168), 9);
+    Text(dc, L"DXR CONSOLE", 208, top + 10, accent_color(), 10, true);
+    const wchar_t* filter_name=g_state.console_filter==ConsoleFilter::All?L"ALL":
+        (g_state.console_filter==ConsoleFilter::Info?L"INFO":
+        (g_state.console_filter==ConsoleFilter::Warning?L"WARN":L"ERROR"));
+    Button(dc, 300, top + 5, 72, 22, filter_name);
+    Text(dc, L"APPLICATION EVENTS", 382, top + 10, C(139, 151, 168), 9);
     Button(dc, width - 146, top + 5, 58, 22, L"CLEAR");
     Button(dc, width - 80, top + 5, 64, 22, L"HIDE");
-    const int visible = (std::min)(4, g_state.console_count);
-    for (int i = 0; i < visible; ++i)
-        Text(dc, g_state.console[g_state.console_count - visible + i].message,
-             210, top + 38 + i * 20, C(170, 184, 199), 10);
-    if (visible == 0) Text(dc, L"Console is ready. Application messages will appear here.",
-                           210, top + 42, C(135, 148, 164), 10);
+    int visible=0;
+    for(int i=g_state.console_count-1;i>=0&&visible<4;--i) {
+        const ConsoleEntry& entry=g_state.console[i];
+        if(g_state.console_filter!=ConsoleFilter::All &&
+           (int)entry.level!=(int)g_state.console_filter-1) continue;
+        const wchar_t* tag=entry.level==ConsoleLevel::Error?L"[ERROR]":
+            (entry.level==ConsoleLevel::Warning?L"[WARN]":L"[INFO]");
+        const COLORREF level_color=entry.level==ConsoleLevel::Error?RGB(240,105,105):
+            (entry.level==ConsoleLevel::Warning?RGB(235,174,75):RGB(100,190,160));
+        Text(dc,tag,210,top+38+visible*20,level_color,10,true);
+        Text(dc,entry.message,270,top+38+visible*20,C(170,184,199),10);
+        ++visible;
+    }
+    if(visible==0) Text(dc,L"No messages for this filter.",210,top+42,C(135,148,164),10);
 }
 
 void DrawFooter(HDC dc, int width, int height) {
@@ -676,8 +736,9 @@ bool export_wav_file(HWND window) {
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
     switch (message) {
     case WM_CREATE: {
+        load_ui_preferences();
         console_log(L"DXR Plugin Studio Windows x86 interface initialized.");
-        console_log(L"Console panel ready. UI changes do not require audio hardware.");
+        console_log(L"Console panel ready. UI preferences are stored locally.");
         dxr::core::AudioFormat format{};
         format.sample_rate = 48000;
         format.channels = 2;
@@ -685,6 +746,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         refresh_audio_devices();
         apply_audio_device();
         g_audio_ready = g_audio_backend.initialize(format);
+        console_log(g_audio_ready ? ConsoleLevel::Info : ConsoleLevel::Warning,
+            g_audio_ready ? L"Audio backend initialized." : L"Audio device unavailable; UI remains available.");
         SetTimer(window, 1, 50, nullptr);
         return 0;
     }
@@ -716,8 +779,12 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
             if (y >= top + 5 && y < top + 27 && x >= client.right - 146 && x < client.right - 88) {
                 g_state.console_count = 0; Invalidate(window); return 0;
             }
+            if (y >= top + 5 && y < top + 27 && x >= 300 && x < 372) {
+                g_state.console_filter=static_cast<ConsoleFilter>(((int)g_state.console_filter+1)%4);
+                save_ui_preferences();Invalidate(window);return 0;
+            }
             if (y >= top + 5 && y < top + 27 && x >= client.right - 80) {
-                g_state.console_visible = false; Invalidate(window); return 0;
+                g_state.console_visible = false; save_ui_preferences(); Invalidate(window); return 0;
             }
         }
         if(y>=48&&y<102&&x>=18&&x<82){
@@ -779,11 +846,17 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 console_log(L"Track added to the arrangement.");
             } else if (x >= 644 && x < 738) {
                 g_state.console_visible = !g_state.console_visible;
+                save_ui_preferences();
             } else if (x >= 742 && x < 828) {
                 g_state.theme = g_state.theme == Theme::DxrDark ? Theme::Light :
                     (g_state.theme == Theme::Light ? Theme::Midnight : Theme::DxrDark);
                 console_log(g_state.theme == Theme::Light ? L"Theme changed: Light." :
                     (g_state.theme == Theme::Midnight ? L"Theme changed: Midnight." : L"Theme changed: DXR Dark."));
+                save_ui_preferences();
+            } else if (x >= 826 && x < 894) {
+                g_state.accent=static_cast<Accent>(((int)g_state.accent+1)%4);
+                wchar_t message[64]{};wsprintfW(message,L"Accent preset changed: %s.",accent_name());
+                console_log(message);save_ui_preferences();
             }
         } else if (g_state.view == View::PianoRoll && x >= 244 && y >= 144 + 14 * 24 + 16) {
             RECT client{};
@@ -972,6 +1045,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
         g_midi_engine.stop_transport();
         g_audio_backend.shutdown();
         g_audio_ready = false;
+        save_ui_preferences();
         PostQuitMessage(0);
         return 0;
     default:
