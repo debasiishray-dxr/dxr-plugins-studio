@@ -1020,8 +1020,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                 const int channel=(x-202)/channel_w;
                 if(channel>=0&&channel<g_state.track_count) {
                     const int local_x=(x-202)-channel*channel_w;
-                    if(local_x>=0&&local_x<35) g_state.tracks[channel].muted=!g_state.tracks[channel].muted;
-                    else if(local_x>=32&&local_x<68) g_state.tracks[channel].solo=!g_state.tracks[channel].solo;
+                    if(local_x>=7&&local_x<35) g_state.tracks[channel].muted=!g_state.tracks[channel].muted;
+                    else if(local_x>=39&&local_x<67) g_state.tracks[channel].solo=!g_state.tracks[channel].solo;
                 }
             }
         } else if (g_state.view == View::Arrangement && x >= 190 && y >= 180) {
