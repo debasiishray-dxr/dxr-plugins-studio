@@ -322,10 +322,10 @@ void DrawSidebar(HDC dc, int y, int height) {
     Text(dc, browser_hint[g_state.selected_browser_item], 18, y + 300,
          accent_color(), 10, true);
     Stroke(dc, 14, y + 320, 176, y + 320, C(54, 62, 74));
-    Text(dc, L"MASTER", 18, y + 318, C(130, 145, 162), 10, true);
-    Panel(dc, 18, y + 344, 150, 7, C(49, 57, 69));
-    Panel(dc, 18, y + 344, 112, 7, C(69, 177, 142));
-    Text(dc, L"OUTPUT  -6.0 dB", 18, y + 361, C(159, 171, 185), 10);
+    Text(dc, L"MASTER", 18, y + 332, C(130, 145, 162), 10, true);
+    Panel(dc, 18, y + 354, 150, 7, C(49, 57, 69));
+    Panel(dc, 18, y + 354, 112, 7, C(69, 177, 142));
+    Text(dc, L"OUTPUT  -6.0 dB", 18, y + 371, C(159, 171, 185), 10);
 }
 
 void DrawTabs(HDC dc, int x, int y) {
@@ -388,7 +388,12 @@ void DrawMixer(HDC dc, int x, int y, int width, int height) {
         Panel(dc, cx + 31, y + 64, 10, height - 150, C(22, 27, 34));
         Panel(dc, cx + 31, y + height - 126, 10, 66, C(72, 179, 140));
         Text(dc, L"0.0", cx + 8, y + height - 48, C(164, 176, 190), 10);
-        Button(dc, cx + 7, y + height - 25, 28, 20, L"M");
+        if(i<count-1) {
+            Button(dc,cx+7,y+height-25,28,20,g_state.tracks[i].muted?L"M":L"m",g_state.tracks[i].muted);
+            Button(dc,cx+39,y+height-25,28,20,g_state.tracks[i].solo?L"S":L"s",g_state.tracks[i].solo);
+        } else {
+            Text(dc,L"MASTER",cx+8,y+height-25,C(137,151,169),9,true);
+        }
     }
 }
 
@@ -1001,6 +1006,22 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM w_param, LPAR
                     push_undo();
                     g_state.selected_note = g_state.midi_note_count;
                     g_state.midi_notes[g_state.midi_note_count++] = MidiNote{beat, key, 1};
+                }
+            }
+        } else if (g_state.view == View::Mixer && x >= 190 && y >= 144) {
+            RECT client{}; GetClientRect(window,&client);
+            const int width=client.right;
+            const int height=client.bottom;
+            const int view_height=height-144-28-(g_state.console_visible?132:0);
+            const int count=g_state.track_count+1;
+            const int channel_w=(std::max)(92,(width-190-24)/count);
+            const int row_y=144+view_height-25;
+            if(y>=row_y&&y<row_y+20) {
+                const int channel=(x-202)/channel_w;
+                if(channel>=0&&channel<g_state.track_count) {
+                    const int local_x=(x-202)-channel*channel_w;
+                    if(local_x>=7&&local_x<35) g_state.tracks[channel].muted=!g_state.tracks[channel].muted;
+                    else if(local_x>=39&&local_x<67) g_state.tracks[channel].solo=!g_state.tracks[channel].solo;
                 }
             }
         } else if (g_state.view == View::Arrangement && x >= 190 && y >= 180) {
